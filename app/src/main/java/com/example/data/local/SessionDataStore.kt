@@ -1,0 +1,135 @@
+package com.example.data.local
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.model.AppRole
+import com.example.domain.model.UserSessionProfile
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+
+private val Context.chahDataStore: DataStore<Preferences> by preferencesDataStore(name = "chahsamosa_prefs")
+
+class SessionDataStore(private val context: Context) {
+
+    private object Keys {
+        val ACCESS_TOKEN = stringPreferencesKey("access_token")
+        val REFRESH_TOKEN = stringPreferencesKey("refresh_token")
+        val SESSION_ID = stringPreferencesKey("session_id")
+        val USER_ID = stringPreferencesKey("user_id")
+        val USER_NAME = stringPreferencesKey("user_name")
+        val USER_EMAIL = stringPreferencesKey("user_email")
+        val USER_ROLES = stringPreferencesKey("user_roles")
+        val ACTIVE_WORKSPACE = stringPreferencesKey("active_workspace")
+        val SELECTED_ZONE_ID = stringPreferencesKey("selected_zone_id")
+        val BOOTSTRAP_ETAG = stringPreferencesKey("bootstrap_etag")
+        val BOOTSTRAP_JSON = stringPreferencesKey("bootstrap_json")
+    }
+
+    val sessionFlow: Flow<UserSessionProfile?> = context.chahDataStore.data.map { prefs ->
+        val userId = prefs[Keys.USER_ID] ?: return@map null
+        val accessToken = prefs[Keys.ACCESS_TOKEN] ?: return@map null
+        if (accessToken.isBlank()) return@map null
+        val roles = (prefs[Keys.USER_ROLES] ?: "CUSTOMER")
+            .split(",")
+            .filter { it.isNotBlank() }
+            .map { AppRole.fromWire(it) }
+            .ifEmpty { listOf(AppRole.CUSTOMER) }
+        val activeWorkspace = prefs[Keys.ACTIVE_WORKSPACE]?.let { AppRole.fromWire(it) }
+            ?.takeIf { it in roles }
+            ?: roles.first()
+
+        UserSessionProfile(
+            userId = userId,
+            fullName = prefs[Keys.USER_NAME].orEmpty(),
+            email = prefs[Keys.USER_EMAIL].orEmpty(),
+            roles = roles,
+            sessionId = prefs[Keys.SESSION_ID].orEmpty(),
+            activeWorkspace = activeWorkspace,
+        )
+    }
+
+    val selectedZoneIdFlow: Flow<String> = context.chahDataStore.data.map { prefs ->
+        prefs[Keys.SELECTED_ZONE_ID] ?: "zone_blr_hsr"
+    }
+
+    suspend fun getAccessToken(): String? = context.chahDataStore.data.first()[Keys.ACCESS_TOKEN]
+
+    suspend fun getRefreshToken(): String? = context.chahDataStore.data.first()[Keys.REFRESH_TOKEN]
+
+    suspend fun getBootstrapEtag(): String? = context.chahDataStore.data.first()[Keys.BOOTSTRAP_ETAG]
+
+    suspend fun getCachedBootstrapJson(): String? = context.chahDataStore.data.first()[Keys.BOOTSTRAP_JSON]
+
+    suspend fun saveAuthSession(
+        accessToken: String,
+        refreshToken: String,
+        sessionId: String,
+        userId: String,
+        fullName: String,
+        email: String,
+        roles: List<AppRole>,
+    ) {
+        val defaultWorkspace = when {
+            AppRole.VENDOR in roles && AppRole.CUSTOMER !in roles -> AppRole.VENDOR
+            AppRole.OPS_ADMIN in roles && roles.size == 1 -> AppRole.OPS_ADMIN
+            AppRole.VENDOR in roles -> AppRole.VENDOR
+            else -> AppRole.CUSTOMER
+        }
+        context.chahDataStore.edit { prefs ->
+            prefs[Keys.ACCESS_TOKEN] = accessToken
+            prefs[Keys.REFRESH_TOKEN] = refreshToken
+            prefs[Keys.SESSION_ID] = sessionId
+            prefs[Keys.USER_ID] = userId
+            prefs[Keys.USER_NAME] = fullName
+            prefs[Keys.USER_EMAIL] = email
+            prefs[Keys.USER_ROLES] = roles.joinToString(",") { it.wireValue }
+            if (prefs[Keys.ACTIVE_WORKSPACE] == null) {
+                prefs[Keys.ACTIVE_WORKSPACE] = defaultWorkspace.wireValue
+            }
+        }
+    }
+
+    suspend fun updateRotatedTokens(accessToken: String, refreshToken: String) {
+        context.chahDataStore.edit { prefs ->
+            prefs[Keys.ACCESS_TOKEN] = accessToken
+            prefs[Keys.REFRESH_TOKEN] = refreshToken
+        }
+    }
+
+    suspend fun setActiveWorkspace(role: AppRole) {
+        context.chahDataStore.edit { prefs ->
+            prefs[Keys.ACTIVE_WORKSPACE] = role.wireValue
+        }
+    }
+
+    suspend fun setSelectedZone(zoneId: String) {
+        context.chahDataStore.edit { prefs ->
+            prefs[Keys.SELECTED_ZONE_ID] = zoneId
+        }
+    }
+
+    suspend fun saveBootstrapCache(etag: String?, rawJson: String) {
+        context.chahDataStore.edit { prefs ->
+            if (!etag.isNullOrBlank()) prefs[Keys.BOOTSTRAP_ETAG] = etag
+            prefs[Keys.BOOTSTRAP_JSON] = rawJson
+        }
+    }
+
+    suspend fun clearSession() {
+        context.chahDataStore.edit { prefs ->
+            prefs.remove(Keys.ACCESS_TOKEN)
+            prefs.remove(Keys.REFRESH_TOKEN)
+            prefs.remove(Keys.SESSION_ID)
+            prefs.remove(Keys.USER_ID)
+            prefs.remove(Keys.USER_NAME)
+            prefs.remove(Keys.USER_EMAIL)
+            prefs.remove(Keys.USER_ROLES)
+            prefs.remove(Keys.ACTIVE_WORKSPACE)
+        }
+    }
+}

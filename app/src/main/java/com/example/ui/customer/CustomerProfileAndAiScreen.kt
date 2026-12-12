@@ -1,0 +1,257 @@
+package com.example.ui.customer
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.example.domain.model.AppRole
+import com.example.domain.model.UserSessionProfile
+import com.example.ui.common.ProblemErrorCard
+import com.example.ui.common.WorkspaceSwitcherChip
+import com.example.ui.viewmodel.AppSessionUiState
+import com.example.ui.viewmodel.CustomerUiState
+
+@Composable
+fun CustomerProfileAndAiScreen(
+    session: UserSessionProfile,
+    customerState: CustomerUiState,
+    sessionUiState: AppSessionUiState,
+    onLoadSessions: () -> Unit,
+    onRevokeSession: (String) -> Unit,
+    onSendChat: (String) -> Unit,
+    onSwitchWorkspace: (AppRole) -> Unit,
+    onLogout: () -> Unit,
+) {
+    var chatInput by rememberSaveable { mutableStateOf("") }
+    val quickPrompts = listOf(
+        "Where is my active token?",
+        "My chai spilled — how do I get an instant ChahWallet refund?",
+        "How does ChahWallet save gateway fees?",
+        "Recommend a high-hygiene tapri nearby",
+    )
+
+    LaunchedEffect(Unit) { onLoadSessions() }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = MaterialTheme.shapes.large,
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(session.fullName, style = MaterialTheme.typography.headlineSmall)
+                            Text(session.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        WorkspaceSwitcherChip(
+                            activeRole = session.activeWorkspace,
+                            availableRoles = session.roles,
+                            onSelectRole = onSwitchWorkspace,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onLogout,
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("logout_button"),
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Sign Out & Wipe Local Cache")
+                    }
+                }
+            }
+        }
+
+        // Cloudflare Workers AI Help & Support Assistant
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = MaterialTheme.shapes.large,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column {
+                            Text("AI Help & Support (Cloudflare Workers AI)", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Context-aware on your live order, spills, wallet & tapris",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(quickPrompts) { prompt ->
+                            AssistChip(
+                                onClick = { onSendChat(prompt) },
+                                label = { Text(prompt) },
+                            )
+                        }
+                    }
+
+                    if (customerState.chatError != null) {
+                        ProblemErrorCard(error = customerState.chatError)
+                    }
+
+                    customerState.chatMessages.forEach { msg ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (msg.isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = if (msg.isUser) "You" else "ChahSamosa Assistant",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = chatInput,
+                            onValueChange = { chatInput = it },
+                            placeholder = { Text("Ask about order, refund, wallet...") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f).testTag("support_chat_input"),
+                        )
+                        Button(
+                            onClick = {
+                                if (chatInput.isNotBlank()) {
+                                    onSendChat(chatInput)
+                                    chatInput = ""
+                                }
+                            },
+                            enabled = !customerState.chatSending && chatInput.isNotBlank(),
+                            modifier = Modifier.height(52.dp).testTag("support_chat_send"),
+                        ) {
+                            if (customerState.chatSending) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send support message")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active Device Sessions & Remote Revocation
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Rounded.Devices, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                Text("Active Device Sessions (Token Rotation)", style = MaterialTheme.typography.titleMedium)
+            }
+        }
+
+        if (sessionUiState.sessionError != null) {
+            item { ProblemErrorCard(error = sessionUiState.sessionError, onRetry = onLoadSessions) }
+        }
+
+        items(sessionUiState.sessions, key = { it.sessionId }) { dev ->
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${dev.deviceName}${if (dev.isCurrent) " (This Device)" else ""}",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            text = "IP: ${dev.ipAddress} • Session ${dev.sessionId.take(10)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (!dev.isCurrent) {
+                        IconButton(
+                            onClick = { onRevokeSession(dev.sessionId) },
+                            modifier = Modifier.testTag("revoke_session_${dev.sessionId}"),
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = "Revoke device session",
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

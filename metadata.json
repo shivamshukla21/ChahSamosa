@@ -1,0 +1,6 @@
+{
+  "name": "ChahSamosa",
+  "description": "Hyperlocal Chai & Samosa discovery, queue-skipping digital pickup tokens, ChahWallet rewards, vendor counter portal, and Cloudflare-backed DB-driven trigger pipeline console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,35 @@
+name = "chahsamosa-api"
+main = "src/index.ts"
+compatibility_date = "2025-01-15"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ENVIRONMENT = "production"
+DEFAULT_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "chahsamosa-db"
+database_id = "51364a16-85aa-4ece-b171-9fb51022c687"
+migrations_dir = "migrations"
+
+[[kv_namespaces]]
+binding = "CACHE_KV"
+id = "3d6b0baba60a4b9e8d972c87e56f2db8"
+
+[[durable_objects.bindings]]
+name = "VENDOR_BOARD_DO"
+class_name = "VendorTokenBoardDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VendorTokenBoardDO"]
+
+[ai]
+binding = "AI"
+
+[triggers]
+# Every 5 minutes: release expired stock locks + recompute bypass conversion alerts
+# 18:00 UTC (11:30 PM IST): nightly EOD vendor settlement & Resend summary emails
+# 18:30 UTC on day 1 of month: month-end leaderboard rewards & free cup credits
+crons = ["*/5 * * * *", "0 18 * * *", "30 18 1 * *"]
