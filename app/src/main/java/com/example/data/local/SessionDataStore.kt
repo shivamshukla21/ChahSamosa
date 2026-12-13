@@ -61,6 +61,8 @@ class SessionDataStore(private val context: Context) {
 
     suspend fun getRefreshToken(): String? = context.chahDataStore.data.first()[Keys.REFRESH_TOKEN]
 
+    suspend fun getSessionId(): String? = context.chahDataStore.data.first()[Keys.SESSION_ID]
+
     suspend fun getBootstrapEtag(): String? = context.chahDataStore.data.first()[Keys.BOOTSTRAP_ETAG]
 
     suspend fun getCachedBootstrapJson(): String? = context.chahDataStore.data.first()[Keys.BOOTSTRAP_JSON]
@@ -88,9 +90,8 @@ class SessionDataStore(private val context: Context) {
             prefs[Keys.USER_NAME] = fullName
             prefs[Keys.USER_EMAIL] = email
             prefs[Keys.USER_ROLES] = roles.joinToString(",") { it.wireValue }
-            if (prefs[Keys.ACTIVE_WORKSPACE] == null) {
-                prefs[Keys.ACTIVE_WORKSPACE] = defaultWorkspace.wireValue
-            }
+            // Always reset active workspace strictly to the newly authenticated account's role
+            prefs[Keys.ACTIVE_WORKSPACE] = defaultWorkspace.wireValue
         }
     }
 

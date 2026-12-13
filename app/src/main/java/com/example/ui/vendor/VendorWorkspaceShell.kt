@@ -75,8 +75,18 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.ui.text.input.KeyboardType
 import com.example.R
 import com.example.domain.model.AppRole
+import com.example.domain.model.MicroZone
 import com.example.domain.model.OrderToken
 import com.example.domain.model.UserSessionProfile
 import com.example.domain.model.VendorDashboardData
@@ -104,6 +114,7 @@ private enum class VendorTab(
 @Composable
 fun VendorWorkspaceShell(
     session: UserSessionProfile,
+    zones: List<MicroZone>,
     vendorViewModel: VendorViewModel,
     onSwitchWorkspace: (AppRole) -> Unit,
     onLogout: () -> Unit,
@@ -214,7 +225,7 @@ fun VendorWorkspaceShell(
                         }
                     }
 
-                    if (state.error != null) {
+                    if (state.error != null && state.error?.code != "VENDOR_PROFILE_NOT_FOUND") {
                         Box(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                             ProblemErrorCard(error = state.error!!, onRetry = vendorViewModel::refreshDashboard)
                         }
@@ -225,14 +236,12 @@ fun VendorWorkspaceShell(
                             CircularProgressIndicator()
                         }
                     } else if (state.dashboard == null) {
-                        Box(Modifier.padding(16.dp)) {
-                            EmptyStateCard(
-                                title = "Link Your Tapri Counter",
-                                subtitle = "Sign in with a verified Vendor account connected to your deployed Cloudflare D1 backend to manage live counter tokens and EOD payouts.",
-                                actionLabel = "Retry Connection",
-                                onAction = vendorViewModel::refreshDashboard,
-                            )
-                        }
+                        VendorOnboardingForm(
+                            zones = zones,
+                            isMutating = state.isMutating,
+                            onCreateTapri = vendorViewModel::createTapriProfile,
+                            onLogout = onLogout,
+                        )
                     } else {
                         val dashboard = state.dashboard!!
                         when (currentTab) {
@@ -246,6 +255,7 @@ fun VendorWorkspaceShell(
                                 isMutating = state.isMutating,
                                 onUpdateStock = vendorViewModel::updateStock,
                                 onAnnounceBatch = vendorViewModel::announceFreshBatch,
+                                onAddMenuItem = vendorViewModel::addMenuItem,
                             )
                             VendorTab.SETTLEMENTS -> VendorSettlementTab(dashboard = dashboard)
                             VendorTab.HUB -> VendorGrowthHubTab(
@@ -378,8 +388,10 @@ private fun VendorBatchAndStockTab(
     isMutating: Boolean,
     onUpdateStock: (itemId: String, delta: Int?, setQty: Int?) -> Unit,
     onAnnounceBatch: (itemName: String, qty: Int) -> Unit,
+    onAddMenuItem: (name: String, category: String, description: String, priceRupees: Int, stockQty: Int, isCombo: Boolean, comboSavingsRupees: Int) -> Unit,
 ) {
     var batchItemName by rememberSaveable { mutableStateOf("Hot Paneer & Aloo Samosa") }
+    var showAddDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -421,7 +433,35 @@ private fun VendorBatchAndStockTab(
             }
         }
 
-        item { Text("Live Counter Stock Steppers", style = MaterialTheme.typography.titleMedium) }
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Live Counter Menu & Stock", style = MaterialTheme.typography.titleMedium)
+                Button(
+                    onClick = { showAddDialog = true },
+                    enabled = !isMutating,
+                    modifier = Modifier.testTag("vendor_add_menu_item_button"),
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add Item")
+                }
+            }
+        }
+
+        if (dashboard.menuItems.isEmpty()) {
+            item {
+                EmptyStateCard(
+                    title = "No Chai or Samosa Items Yet",
+                    subtitle = "Tap \"Add Item\" above to publish your first Kulhad Chai, Hot Samosa, or Tapri Combo live to nearby customers.",
+                    actionLabel = "Add First Item",
+                    onAction = { showAddDialog = true },
+                )
+            }
+        }
 
         items(dashboard.menuItems, key = { it.id }) { item ->
             Card(
@@ -468,6 +508,212 @@ private fun VendorBatchAndStockTab(
             }
         }
     }
+
+    if (showAddDialog) {
+        AddMenuItemDialog(
+            onDismiss = { showAddDialog = false },
+            onSave = { name, category, desc, priceRs, qty, isCombo ->
+                onAddMenuItem(name, category, desc, priceRs, qty, isCombo, if (isCombo) 5 else 0)
+                showAddDialog = false
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VendorOnboardingForm(
+    zones: List<MicroZone>,
+    isMutating: Boolean,
+    onCreateTapri: (name: String, specialty: String, address: String, zoneId: String, payoutVpa: String) -> Unit,
+    onLogout: () -> Unit,
+) {
+    var tapriName by rememberSaveable { mutableStateOf("") }
+    var specialty by rememberSaveable { mutableStateOf("Kadak Adrak Kulhad Chai & Crispy Samosa") }
+    var address by rememberSaveable { mutableStateOf("") }
+    var payoutVpa by rememberSaveable { mutableStateOf("") }
+    var selectedZoneId by rememberSaveable { mutableStateOf(zones.firstOrNull()?.id ?: "zone_blr_hsr") }
+
+    val availableZones = zones.ifEmpty {
+        listOf(
+            MicroZone("zone_blr_hsr", "HSR Tech Corridor", "Bengaluru", 12.9121, 77.6446, 2000, true, "Tech Park Tapris"),
+            MicroZone("zone_pune_hinjewadi", "Hinjewadi Phase 1", "Pune", 18.5913, 73.7389, 2500, true, "IT Park Chai Hub"),
+            MicroZone("zone_del_northcampus", "DU North Campus", "New Delhi", 28.6880, 77.2100, 1800, true, "Campus Samosa Strip"),
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Launch Your Tapri Counter", style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    "Set up your real tapri profile on Cloudflare D1 so nearby customers can discover you, prepay tokens, and settle directly to your UPI VPA.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                OutlinedTextField(
+                    value = tapriName,
+                    onValueChange = { tapriName = it },
+                    label = { Text("Tapri / Stall Name") },
+                    placeholder = { Text("e.g. Sharma Ji Kulhad Chai") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("vendor_onboard_name"),
+                )
+
+                OutlinedTextField(
+                    value = specialty,
+                    onValueChange = { specialty = it },
+                    label = { Text("Signature Specialty") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                OutlinedTextField(
+                    value = address,
+                    onValueChange = { address = it },
+                    label = { Text("Exact Counter Location / Landmark") },
+                    placeholder = { Text("e.g. Gate 2, 27th Main Road, HSR Layout") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("vendor_onboard_address"),
+                )
+
+                OutlinedTextField(
+                    value = payoutVpa,
+                    onValueChange = { payoutVpa = it },
+                    label = { Text("EOD Settlement UPI ID (VPA)") },
+                    placeholder = { Text("e.g. sharmachai@okaxis") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("vendor_onboard_vpa"),
+                )
+
+                Text("Select Your Micro-Zone", style = MaterialTheme.typography.labelLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    availableZones.forEach { zone ->
+                        FilterChip(
+                            selected = selectedZoneId == zone.id,
+                            onClick = { selectedZoneId = zone.id },
+                            label = { Text(zone.name) },
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = { onCreateTapri(tapriName, specialty, address, selectedZoneId, payoutVpa) },
+                    enabled = !isMutating && tapriName.trim().length >= 3 && address.trim().length >= 4 && payoutVpa.contains("@"),
+                    modifier = Modifier.fillMaxWidth().height(52.dp).testTag("vendor_onboard_submit"),
+                ) {
+                    if (isMutating) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                    } else {
+                        Text("Open My Tapri Counter Live")
+                    }
+                }
+            }
+        }
+
+        OutlinedButton(
+            onClick = onLogout,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) {
+            Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Sign Out")
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AddMenuItemDialog(
+    onDismiss: () -> Unit,
+    onSave: (name: String, category: String, desc: String, priceRupees: Int, stockQty: Int, isCombo: Boolean) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
+    var priceText by remember { mutableStateOf("25") }
+    var stockText by remember { mutableStateOf("30") }
+    var category by remember { mutableStateOf("Kulhad Chai") }
+    var isCombo by remember { mutableStateOf(false) }
+
+    val categories = listOf("Kulhad Chai", "Hot Samosa", "Combos", "Snacks")
+    val priceRupees = priceText.toIntOrNull() ?: 0
+    val stockQty = stockText.toIntOrNull() ?: 0
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add Live Menu Item") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Item Name") },
+                    placeholder = { Text("e.g. Adrak Kulhad Chai + 2 Samosa") },
+                    singleLine = true,
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    categories.forEach { cat ->
+                        FilterChip(
+                            selected = category == cat,
+                            onClick = {
+                                category = cat
+                                if (cat == "Combos") isCombo = true
+                            },
+                            label = { Text(cat) },
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = priceText,
+                        onValueChange = { priceText = it.filter { ch -> ch.isDigit() }.take(4) },
+                        label = { Text("Price (₹)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = stockText,
+                        onValueChange = { stockText = it.filter { ch -> ch.isDigit() }.take(4) },
+                        label = { Text("Initial Stock") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text("Short Description (optional)") },
+                    singleLine = true,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = isCombo, onCheckedChange = { isCombo = it })
+                    Text("Mark as High-Margin Combo Deal", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(name, category, description, priceRupees, stockQty, isCombo) },
+                enabled = name.trim().length >= 2 && priceRupees in 5..1000,
+            ) { Text("Publish Item") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 @Composable

@@ -79,6 +79,56 @@ class VendorViewModel(
         }
     }
 
+    fun createTapriProfile(
+        name: String,
+        specialty: String,
+        address: String,
+        zoneId: String,
+        payoutVpa: String,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isMutating = true, error = null) }
+            when (val res = repository.createVendorProfile(name, specialty, address, zoneId, payoutVpa)) {
+                is ApiResult.Success -> {
+                    _uiState.update { it.copy(isMutating = false, actionBanner = "Tapri counter launched! Add your Chai & Samosa menu now.") }
+                    refreshDashboard()
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isMutating = false, error = res) }
+            }
+        }
+    }
+
+    fun addMenuItem(
+        name: String,
+        category: String,
+        description: String,
+        priceRupees: Int,
+        stockQty: Int,
+        isCombo: Boolean,
+        comboSavingsRupees: Int = 0,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isMutating = true, error = null) }
+            when (
+                val res = repository.createVendorMenuItem(
+                    name = name,
+                    category = category,
+                    description = description,
+                    pricePaise = priceRupees * 100,
+                    stockQty = stockQty,
+                    isCombo = isCombo,
+                    comboSavingsPaise = comboSavingsRupees * 100,
+                )
+            ) {
+                is ApiResult.Success -> {
+                    _uiState.update { it.copy(isMutating = false, actionBanner = "Added \"$name\" to live counter menu!") }
+                    refreshDashboard()
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isMutating = false, error = res) }
+            }
+        }
+    }
+
     fun announceFreshBatch(itemName: String, qty: Int) {
         val vendorId = _uiState.value.dashboard?.vendor?.id ?: return
         viewModelScope.launch {

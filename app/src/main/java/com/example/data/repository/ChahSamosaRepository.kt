@@ -9,11 +9,16 @@ import com.example.data.local.ChahCacheDao
 import com.example.data.local.SessionDataStore
 import com.example.data.remote.BootstrapResponseDto
 import com.example.data.remote.ChahApiService
+import com.example.data.remote.CreateMenuItemRequestDto
+import com.example.data.remote.CreateVendorProfileRequestDto
 import com.example.data.remote.EngagementRequestDto
+import com.example.data.remote.GoogleAuthRequestDto
 import com.example.data.remote.LoginRequestDto
 import com.example.data.remote.MenuItemDto
 import com.example.data.remote.OrderDto
 import com.example.data.remote.OpsRulesPatchRequestDto
+import com.example.data.remote.OtpSendRequestDto
+import com.example.data.remote.OtpVerifyRequestDto
 import com.example.data.remote.PipelinePatchRequestDto
 import com.example.data.remote.PipelineStepPatchItemDto
 import com.example.data.remote.ProblemDetailDto
@@ -80,6 +85,14 @@ class ChahSamosaRepository(
 
     val configuredBaseUrl: String get() = BuildConfig.CHAH_API_BASE_URL.trim()
 
+    val googleWebClientId: String get() = BuildConfig.GOOGLE_WEB_CLIENT_ID.trim()
+
+    val isGoogleSignInConfigured: Boolean
+        get() {
+            val id = googleWebClientId
+            return id.isNotBlank() && !id.startsWith("REPLACE_WITH") && id.endsWith(".apps.googleusercontent.com")
+        }
+
     fun observeCachedVendors(zoneId: String): Flow<List<TapriVendor>> =
         cacheDao.observeVendorsForZone(zoneId).map { list -> list.map { it.toDomain() } }
 
@@ -127,39 +140,32 @@ class ChahSamosaRepository(
         }
     }
 
-    suspend fun login(email: String, password: String): ApiResult<UserSessionProfile> = executeCall(
-        call = {
-            api.login(
-                LoginRequestDto(
-                    email = email.trim(),
-                    password = password,
-                    deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".take(60),
-                ),
-            )
-        },
-        mapper = { dto ->
-            val roles = dto.user.roles.map { AppRole.fromWire(it) }.ifEmpty { listOf(AppRole.CUSTOMER) }
-            cacheDao.clearAllCachedOrders()
-            cacheDao.clearAllCachedWallets()
-            sessionStore.saveAuthSession(
-                accessToken = dto.accessToken,
-                refreshToken = dto.refreshToken,
-                sessionId = dto.sessionId,
-                userId = dto.user.id,
-                fullName = dto.user.fullName,
-                email = dto.user.email,
-                roles = roles,
-            )
-            UserSessionProfile(
-                userId = dto.user.id,
-                fullName = dto.user.fullName,
-                email = dto.user.email,
-                roles = roles,
-                sessionId = dto.sessionId,
-                activeWorkspace = if (AppRole.VENDOR in roles && AppRole.CUSTOMER !in roles) AppRole.VENDOR else roles.first(),
-            )
-        },
+    suspend fun sendOtp(channel: String, target: String): ApiResult<String> = executeCall(
+        call = { api.sendOtp(OtpSendRequestDto(channel = channel, target = target.trim())) },
+        mapper = { it.message.ifBlank { "6-digit OTP sent." } },
     )
+
+    suspend fun verifyOtp(channel: String, target: String, code: String): ApiResult<String> = executeCall(
+        call = { api.verifyOtp(OtpVerifyRequestDto(channel = channel, target = target.trim(), code = code.trim())) },
+        mapper = { it.verificationToken },
+    )
+
+    suspend fun login(email: String, password: String): ApiResult<UserSessionProfile> {
+        val prevSid = sessionStore.getSessionId()
+        return executeCall(
+            call = {
+                api.login(
+                    LoginRequestDto(
+                        email = email.trim(),
+                        password = password,
+                        deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".take(60),
+                        previousSessionId = prevSid,
+                    ),
+                )
+            },
+            mapper = { dto -> persistSingleRoleSession(dto) },
+        )
+    }
 
     suspend fun register(
         fullName: String,
@@ -167,42 +173,74 @@ class ChahSamosaRepository(
         phone: String,
         password: String,
         role: AppRole,
-    ): ApiResult<UserSessionProfile> = executeCall(
-        call = {
-            api.register(
-                RegisterRequestDto(
-                    fullName = fullName.trim(),
-                    email = email.trim(),
-                    phone = phone.trim(),
-                    password = password,
-                    role = role.wireValue,
-                    deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".take(60),
-                ),
-            )
-        },
-        mapper = { dto ->
-            val roles = dto.user.roles.map { AppRole.fromWire(it) }.ifEmpty { listOf(AppRole.CUSTOMER) }
-            cacheDao.clearAllCachedOrders()
-            cacheDao.clearAllCachedWallets()
-            sessionStore.saveAuthSession(
-                accessToken = dto.accessToken,
-                refreshToken = dto.refreshToken,
-                sessionId = dto.sessionId,
-                userId = dto.user.id,
-                fullName = dto.user.fullName,
-                email = dto.user.email,
-                roles = roles,
-            )
-            UserSessionProfile(
-                userId = dto.user.id,
-                fullName = dto.user.fullName,
-                email = dto.user.email,
-                roles = roles,
-                sessionId = dto.sessionId,
-                activeWorkspace = role,
-            )
-        },
-    )
+        verificationToken: String? = null,
+    ): ApiResult<UserSessionProfile> {
+        val prevSid = sessionStore.getSessionId()
+        return executeCall(
+            call = {
+                api.register(
+                    RegisterRequestDto(
+                        fullName = fullName.trim(),
+                        email = email.trim(),
+                        phone = phone.trim(),
+                        password = password,
+                        role = role.wireValue,
+                        deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".take(60),
+                        verificationToken = verificationToken?.takeIf { it.isNotBlank() },
+                        previousSessionId = prevSid,
+                    ),
+                )
+            },
+            mapper = { dto -> persistSingleRoleSession(dto) },
+        )
+    }
+
+    suspend fun signInWithGoogle(idToken: String, role: AppRole): ApiResult<UserSessionProfile> {
+        val prevSid = sessionStore.getSessionId()
+        return executeCall(
+            call = {
+                api.signInWithGoogle(
+                    GoogleAuthRequestDto(
+                        idToken = idToken,
+                        role = role.wireValue,
+                        deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".take(60),
+                        previousSessionId = prevSid,
+                    ),
+                )
+            },
+            mapper = { dto -> persistSingleRoleSession(dto) },
+        )
+    }
+
+    private suspend fun persistSingleRoleSession(dto: com.example.data.remote.AuthSessionResponseDto): UserSessionProfile {
+        val rawRoles = dto.user.roles.map { AppRole.fromWire(it) }.ifEmpty { listOf(AppRole.CUSTOMER) }
+        val strictRole = when {
+            AppRole.OPS_ADMIN in rawRoles -> AppRole.OPS_ADMIN
+            AppRole.VENDOR in rawRoles -> AppRole.VENDOR
+            else -> AppRole.CUSTOMER
+        }
+        val roles = listOf(strictRole)
+        webSocketClient.disconnect()
+        cacheDao.clearAllCachedOrders()
+        cacheDao.clearAllCachedWallets()
+        sessionStore.saveAuthSession(
+            accessToken = dto.accessToken,
+            refreshToken = dto.refreshToken,
+            sessionId = dto.sessionId,
+            userId = dto.user.id,
+            fullName = dto.user.fullName,
+            email = dto.user.email,
+            roles = roles,
+        )
+        return UserSessionProfile(
+            userId = dto.user.id,
+            fullName = dto.user.fullName,
+            email = dto.user.email,
+            roles = roles,
+            sessionId = dto.sessionId,
+            activeWorkspace = strictRole,
+        )
+    }
 
     suspend fun logout() {
         runCatching { api.logout() }
@@ -432,6 +470,52 @@ class ChahSamosaRepository(
             call = { api.updateVendorOrderStatus(orderId, UpdateOrderStatusRequestDto(nextStatus, tokenCode)) },
             mapper = { Unit },
         )
+
+    suspend fun createVendorProfile(
+        name: String,
+        specialty: String,
+        address: String,
+        zoneId: String,
+        payoutVpa: String,
+    ): ApiResult<String> = executeCall(
+        call = {
+            api.createVendorProfile(
+                CreateVendorProfileRequestDto(
+                    name = name.trim(),
+                    specialty = specialty.trim(),
+                    address = address.trim(),
+                    zoneId = zoneId,
+                    payoutVpa = payoutVpa.trim(),
+                ),
+            )
+        },
+        mapper = { it.vendorId },
+    )
+
+    suspend fun createVendorMenuItem(
+        name: String,
+        category: String,
+        description: String,
+        pricePaise: Int,
+        stockQty: Int,
+        isCombo: Boolean,
+        comboSavingsPaise: Int = 0,
+    ): ApiResult<String> = executeCall(
+        call = {
+            api.createVendorMenuItem(
+                CreateMenuItemRequestDto(
+                    name = name.trim(),
+                    category = category,
+                    description = description.trim(),
+                    pricePaise = pricePaise,
+                    stockQty = stockQty,
+                    isCombo = isCombo,
+                    comboSavingsPaise = comboSavingsPaise,
+                ),
+            )
+        },
+        mapper = { it.itemId },
+    )
 
     suspend fun updateVendorStock(itemId: String, delta: Int? = null, setQty: Int? = null): ApiResult<Unit> =
         executeCall(

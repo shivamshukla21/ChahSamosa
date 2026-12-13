@@ -13,6 +13,8 @@ export interface Env {
   RAZORPAYX_ACCOUNT_NUMBER?: string;
   RESEND_API_KEY?: string;
   RESEND_FROM_EMAIL?: string;
+  GOOGLE_WEB_CLIENT_ID?: string;
+  SMS_API_KEY?: string;
 }
 
 export type AppRole = 'CUSTOMER' | 'VENDOR' | 'OPS_ADMIN';
@@ -74,7 +76,7 @@ export interface StepTrace {
 
 export interface PipelineContext {
   env: Env;
-  executionCtx: ExecutionContext;
+  executionCtx: Pick<ExecutionContext, 'waitUntil'>;
   execId: string;
   triggerCode: string;
   idempotencyKey: string;

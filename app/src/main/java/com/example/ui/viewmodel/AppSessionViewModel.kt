@@ -20,6 +20,11 @@ import kotlinx.coroutines.launch
 data class AppSessionUiState(
     val isAuthBusy: Boolean = false,
     val authError: ApiResult.Error? = null,
+    val otpBusy: Boolean = false,
+    val otpSent: Boolean = false,
+    val otpMessage: String? = null,
+    val verifiedToken: String? = null,
+    val verifiedTarget: String? = null,
     val bootstrap: BootstrapConfig? = null,
     val bootstrapFromCache: Boolean = false,
     val bootstrapError: ApiResult.Error? = null,
@@ -40,6 +45,8 @@ class AppSessionViewModel(
 
     val isBackendConfigured: Boolean get() = repository.isBackendConfigured
     val configuredBaseUrl: String get() = repository.configuredBaseUrl
+    val isGoogleSignInConfigured: Boolean get() = repository.isGoogleSignInConfigured
+    val googleWebClientId: String get() = repository.googleWebClientId
 
     private val _uiState = MutableStateFlow(AppSessionUiState())
     val uiState: StateFlow<AppSessionUiState> = _uiState.asStateFlow()
@@ -59,6 +66,46 @@ class AppSessionViewModel(
         }
     }
 
+    fun sendOtp(channel: String, target: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(otpBusy = true, authError = null, otpMessage = null) }
+            when (val res = repository.sendOtp(channel, target)) {
+                is ApiResult.Success -> _uiState.update {
+                    it.copy(otpBusy = false, otpSent = true, otpMessage = res.data)
+                }
+                is ApiResult.Error -> _uiState.update {
+                    it.copy(otpBusy = false, authError = res)
+                }
+            }
+        }
+    }
+
+    fun verifyOtp(channel: String, target: String, code: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(otpBusy = true, authError = null) }
+            when (val res = repository.verifyOtp(channel, target, code)) {
+                is ApiResult.Success -> _uiState.update {
+                    it.copy(
+                        otpBusy = false,
+                        otpSent = false,
+                        verifiedToken = res.data,
+                        verifiedTarget = target.trim().lowercase(),
+                        otpMessage = "Verified successfully!",
+                    )
+                }
+                is ApiResult.Error -> _uiState.update {
+                    it.copy(otpBusy = false, authError = res)
+                }
+            }
+        }
+    }
+
+    fun resetOtpState() {
+        _uiState.update {
+            it.copy(otpBusy = false, otpSent = false, otpMessage = null, verifiedToken = null, verifiedTarget = null)
+        }
+    }
+
     fun login(email: String, password: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(isAuthBusy = true, authError = null) }
@@ -75,7 +122,30 @@ class AppSessionViewModel(
     fun register(fullName: String, email: String, phone: String, password: String, role: AppRole) {
         viewModelScope.launch {
             _uiState.update { it.copy(isAuthBusy = true, authError = null) }
-            when (val res = repository.register(fullName, email, phone, password, role)) {
+            val token = _uiState.value.verifiedToken
+            when (val res = repository.register(fullName, email, phone, password, role, token)) {
+                is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isAuthBusy = false,
+                            authError = null,
+                            otpSent = false,
+                            otpMessage = null,
+                            verifiedToken = null,
+                            verifiedTarget = null,
+                        )
+                    }
+                    refreshBootstrap()
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isAuthBusy = false, authError = res) }
+            }
+        }
+    }
+
+    fun signInWithGoogle(idToken: String, role: AppRole) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthBusy = true, authError = null) }
+            when (val res = repository.signInWithGoogle(idToken, role)) {
                 is ApiResult.Success -> {
                     _uiState.update { it.copy(isAuthBusy = false, authError = null) }
                     refreshBootstrap()
@@ -83,6 +153,10 @@ class AppSessionViewModel(
                 is ApiResult.Error -> _uiState.update { it.copy(isAuthBusy = false, authError = res) }
             }
         }
+    }
+
+    fun reportAuthError(code: String, title: String, detail: String) {
+        _uiState.update { it.copy(authError = ApiResult.Error(code = code, title = title, detail = detail)) }
     }
 
     fun clearAuthError() {

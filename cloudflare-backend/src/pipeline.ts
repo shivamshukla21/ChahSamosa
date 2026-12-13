@@ -579,7 +579,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
     },
   },
 
-  // ChahWallet Top-up + Vendor ₹20 Onboarding Bonus
+  // ChahWallet Top-up + Vendor ₹20 Onboarding Bonus (FAIL-CLOSED: requires verified Razorpay payment)
   WalletTopupCredit: {
     async execute(ctx, config) {
       const amountPaise = Math.floor(Number(ctx.payload.amountPaise ?? 0));
@@ -588,18 +588,41 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         throw new AppHttpError(400, 'INVALID_TOPUP_AMOUNT', 'Invalid Top-Up Amount', 'Top-up must be between ₹100 and ₹5,000.');
       }
 
-      // Verify Razorpay top-up signature when Razorpay secret is configured
-      const rzpOrderId = String(ctx.payload.razorpayOrderId ?? '');
-      const rzpPaymentId = String(ctx.payload.razorpayPaymentId ?? '');
-      const rzpSignature = String(ctx.payload.razorpaySignature ?? '');
-      if (ctx.env.RAZORPAY_KEY_SECRET) {
-        if (!rzpOrderId || !rzpPaymentId || !rzpSignature) {
-          throw new AppHttpError(400, 'MISSING_RAZORPAY_PROOF', 'Payment Verification Required', 'Razorpay top-up verification fields are required.');
-        }
-        const expected = await hmacSha256Hex(ctx.env.RAZORPAY_KEY_SECRET, `${rzpOrderId}|${rzpPaymentId}`);
-        if (!constantTimeEqual(expected, rzpSignature)) {
-          throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Top-Up Verification Failed', 'Invalid Razorpay signature.');
-        }
+      // Fail-closed: NEVER credit wallet without configured Razorpay secrets & verified HMAC-SHA256 payment proof
+      if (!ctx.env.RAZORPAY_KEY_ID || !ctx.env.RAZORPAY_KEY_SECRET) {
+        throw new AppHttpError(
+          503,
+          'RAZORPAY_UNCONFIGURED',
+          'Payment Gateway Not Configured',
+          'Wallet top-ups require live Razorpay verification. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.',
+        );
+      }
+
+      const rzpOrderId = String(ctx.payload.razorpayOrderId ?? '').trim();
+      const rzpPaymentId = String(ctx.payload.razorpayPaymentId ?? '').trim();
+      const rzpSignature = String(ctx.payload.razorpaySignature ?? '').trim();
+      if (!rzpOrderId || !rzpPaymentId || !rzpSignature) {
+        throw new AppHttpError(
+          400,
+          'MISSING_RAZORPAY_PROOF',
+          'Payment Verification Required',
+          'Complete UPI/Card payment via Razorpay Checkout first. Missing order ID, payment ID, or signature.',
+        );
+      }
+
+      const expected = await hmacSha256Hex(ctx.env.RAZORPAY_KEY_SECRET, `${rzpOrderId}|${rzpPaymentId}`);
+      if (!constantTimeEqual(expected, rzpSignature)) {
+        throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Top-Up Verification Failed', 'Invalid Razorpay HMAC-SHA256 signature.');
+      }
+
+      // Prevent payment replay: verify this razorpayPaymentId has never been credited before
+      const alreadyCredited = await ctx.env.DB.prepare(
+        `SELECT id FROM wallet_ledger_entries WHERE idempotency_key = ? LIMIT 1`,
+      )
+        .bind(`topup_rzp_${rzpPaymentId}`)
+        .first<{ id: string }>();
+      if (alreadyCredited) {
+        throw new AppHttpError(409, 'DUPLICATE_PAYMENT_PROOF', 'Payment Already Credited', 'This Razorpay payment has already been credited to ChahWallet.');
       }
 
       const now = Date.now();
@@ -612,8 +635,8 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         ctx.env.DB.prepare(
           `INSERT INTO wallet_ledger_entries
            (id, user_id, idempotency_key, entry_type, delta_paise, delta_chahcoins, reference_id, description, created_at)
-           VALUES (?, ?, ?, 'TOPUP', ?, 0, ?, 'ChahWallet UPI Top-Up', ?)`,
-        ).bind(`wle_${crypto.randomUUID().slice(0, 12)}`, ctx.userId, `topup_${ctx.idempotencyKey}`, amountPaise, rzpPaymentId || ctx.idempotencyKey, now),
+           VALUES (?, ?, ?, 'TOPUP', ?, 0, ?, 'ChahWallet Verified UPI Top-Up', ?)`,
+        ).bind(`wle_${crypto.randomUUID().slice(0, 12)}`, ctx.userId, `topup_rzp_${rzpPaymentId}`, amountPaise, rzpPaymentId, now),
       ]);
       ctx.state.topupAmountPaise = amountPaise;
     },

@@ -50,10 +50,22 @@ class MainActivity : ComponentActivity() {
                     AuthScreen(
                         isLoading = sessionUiState.isAuthBusy,
                         error = sessionUiState.authError,
+                        otpBusy = sessionUiState.otpBusy,
+                        otpSent = sessionUiState.otpSent,
+                        otpMessage = sessionUiState.otpMessage,
+                        verifiedToken = sessionUiState.verifiedToken,
+                        verifiedTarget = sessionUiState.verifiedTarget,
                         isBackendConfigured = sessionVm.isBackendConfigured,
                         configuredBaseUrl = sessionVm.configuredBaseUrl,
+                        isGoogleSignInConfigured = sessionVm.isGoogleSignInConfigured,
+                        googleWebClientId = sessionVm.googleWebClientId,
                         onLogin = sessionVm::login,
                         onRegister = sessionVm::register,
+                        onSendOtp = sessionVm::sendOtp,
+                        onVerifyOtp = sessionVm::verifyOtp,
+                        onResetOtp = sessionVm::resetOtpState,
+                        onGoogleSignIn = sessionVm::signInWithGoogle,
+                        onAuthValidationError = sessionVm::reportAuthError,
                         onClearError = sessionVm::clearAuthError,
                     )
                 } else {
@@ -75,6 +87,7 @@ class MainActivity : ComponentActivity() {
                         )
                         AppRole.VENDOR -> VendorWorkspaceShell(
                             session = activeSession,
+                            zones = sessionUiState.bootstrap?.zones.orEmpty(),
                             vendorViewModel = vendorVm,
                             onSwitchWorkspace = sessionVm::switchWorkspace,
                             onLogout = sessionVm::logout,

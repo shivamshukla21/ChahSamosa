@@ -302,7 +302,44 @@ class CustomerViewModel(
     fun topUpChahWallet(amountPaise: Int, referringVendorId: String? = null) {
         viewModelScope.launch {
             _uiState.update { it.copy(walletLoading = true, walletError = null, walletActionMessage = null) }
-            when (val res = repository.executeWalletTopup(amountPaise, referringVendorId)) {
+            // Step 1: Create a real server-side Razorpay Order (never credit wallet without verified payment!)
+            when (val orderRes = repository.createRazorpayOrder(amountPaise)) {
+                is ApiResult.Error -> _uiState.update { it.copy(walletLoading = false, walletError = orderRes) }
+                is ApiResult.Success -> {
+                    // Server order created; await Razorpay Checkout payment callback (orderId, paymentId, signature)
+                    _uiState.update {
+                        it.copy(
+                            walletLoading = false,
+                            walletError = ApiResult.Error(
+                                code = "AWAITING_RAZORPAY_PAYMENT",
+                                title = "Razorpay Order Ready (${orderRes.data.razorpayOrderId})",
+                                detail = "Payment proof (razorpayPaymentId + HMAC signature) is required from Razorpay Checkout before ₹${amountPaise / 100} can be credited.",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun confirmVerifiedWalletTopup(
+        amountPaise: Int,
+        razorpayOrderId: String,
+        razorpayPaymentId: String,
+        razorpaySignature: String,
+        referringVendorId: String? = null,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(walletLoading = true, walletError = null, walletActionMessage = null) }
+            when (
+                val res = repository.executeWalletTopup(
+                    amountPaise = amountPaise,
+                    referringVendorId = referringVendorId,
+                    razorpayOrderId = razorpayOrderId,
+                    razorpayPaymentId = razorpayPaymentId,
+                    razorpaySignature = razorpaySignature,
+                )
+            ) {
                 is ApiResult.Success -> {
                     val bonusMsg = res.data.result?.vendorReferralBonusAwardedPaise?.let {
                         " • Referring tapri earned ₹${it / 100} onboarding bonus!"

@@ -81,16 +81,104 @@ app.get('/api/v1/bootstrap', rateLimitMiddleware(120, 'bootstrap'), async (c) =>
 });
 
 // ---------------------------------------------------------------------------
-// 2. AUTHENTICATION, TOKEN ROTATION + REUSE DETECTION & DEVICE SESSIONS
+// 2. AUTHENTICATION, OTP, GOOGLE OAUTH, SINGLE-SESSION & STRICT SINGLE-ROLE
 // ---------------------------------------------------------------------------
+const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+const INDIAN_PHONE_REGEX = /^[6-9]\d{9}$/;
+
+function normalizeStrictSingleRole(rolesJson: string): AppRole[] {
+  const parsed = JSON.parse(rolesJson) as AppRole[];
+  if (parsed.includes('OPS_ADMIN')) return ['OPS_ADMIN'];
+  if (parsed.includes('VENDOR')) return ['VENDOR'];
+  return ['CUSTOMER'];
+}
+
+function generateSixDigitOtp(): string {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return String(buf[0] % 1_000_000).padStart(6, '0');
+}
+
+async function signVerificationToken(secret: string, channel: string, target: string): Promise<string> {
+  const exp = Date.now() + 10 * 60 * 1000;
+  const payload = btoa(JSON.stringify({ channel, target, exp })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  const sig = await hmacSha256Hex(secret, `otp_verify:${payload}`);
+  return `${payload}.${sig}`;
+}
+
+async function verifyVerificationToken(
+  secret: string,
+  token: string,
+): Promise<{ channel: string; target: string } | null> {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = await hmacSha256Hex(secret, `otp_verify:${payload}`);
+  if (!constantTimeEqual(expectedSig, sig)) return null;
+  try {
+    const padded = payload.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (payload.length % 4)) % 4);
+    const decoded = JSON.parse(atob(padded)) as { channel?: string; target?: string; exp?: number };
+    if (!decoded.channel || !decoded.target || typeof decoded.exp !== 'number' || decoded.exp <= Date.now()) {
+      return null;
+    }
+    return { channel: decoded.channel, target: decoded.target };
+  } catch {
+    return null;
+  }
+}
+
+async function revokeAllUserAndDeviceSessions(env: Env, userId: string, previousSessionId?: string | null) {
+  const prevSid = previousSessionId?.trim() || null;
+  const activeSessions = prevSid
+    ? await env.DB.prepare(
+        `SELECT session_id FROM user_sessions WHERE is_revoked = 0 AND (user_id = ? OR session_id = ?)`,
+      )
+        .bind(userId, prevSid)
+        .all<{ session_id: string }>()
+    : await env.DB.prepare(`SELECT session_id FROM user_sessions WHERE is_revoked = 0 AND user_id = ?`)
+        .bind(userId)
+        .all<{ session_id: string }>();
+
+  const sids = (activeSessions.results ?? []).map((r) => r.session_id);
+  if (sids.length === 0 && !prevSid) return;
+
+  if (prevSid) {
+    await env.DB.prepare(
+      `UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'NEW_LOGIN_SUPERSEDED'
+       WHERE is_revoked = 0 AND (user_id = ? OR session_id = ?)`,
+    )
+      .bind(userId, prevSid)
+      .run();
+  } else {
+    await env.DB.prepare(
+      `UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'NEW_LOGIN_SUPERSEDED'
+       WHERE is_revoked = 0 AND user_id = ?`,
+    )
+      .bind(userId)
+      .run();
+  }
+
+  const allToDeny = new Set(sids);
+  if (prevSid) allToDeny.add(prevSid);
+  await Promise.all(
+    Array.from(allToDeny).map((sid) =>
+      env.CACHE_KV.put(`revoked_sid:${sid}`, '1', { expirationTtl: 1800 }),
+    ),
+  );
+}
+
 async function createAuthSession(
   env: Env,
   user: { id: string; email: string; full_name: string; roles_json: string },
   deviceName: string,
   userAgent: string,
   ipAddress: string,
+  previousSessionId?: string | null,
 ) {
-  const roles = JSON.parse(user.roles_json) as AppRole[];
+  // Single active session guarantee: auto-logout all prior sessions for this account & previous device session
+  await revokeAllUserAndDeviceSessions(env, user.id, previousSessionId);
+
+  const roles = normalizeStrictSingleRole(user.roles_json);
   const sessionId = `sid_${crypto.randomUUID()}`;
   const tokenFamilyId = `fam_${crypto.randomUUID()}`;
   const refreshToken = generateOpaqueToken(32);
@@ -121,6 +209,138 @@ async function createAuthSession(
   };
 }
 
+// Real Email / Phone OTP Send (hashed CSPRNG 6-digit OTP stored in D1, zero mock OTPs)
+app.post('/api/v1/auth/otp/send', rateLimitMiddleware(10, 'otp_send'), async (c) => {
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const channel = String(body.channel ?? 'EMAIL').toUpperCase();
+  const rawTarget = String(body.target ?? '').trim();
+
+  if (channel !== 'EMAIL' && channel !== 'PHONE') {
+    throw new AppHttpError(400, 'INVALID_OTP_CHANNEL', 'Invalid Channel', 'OTP channel must be EMAIL or PHONE.');
+  }
+
+  const target = channel === 'EMAIL' ? rawTarget.toLowerCase() : rawTarget.replace(/\D/g, '');
+  if (channel === 'EMAIL' && !EMAIL_REGEX.test(target)) {
+    throw new AppHttpError(400, 'INVALID_EMAIL', 'Invalid Email', 'Enter a valid email address (e.g., name@domain.com).');
+  }
+  if (channel === 'PHONE' && !INDIAN_PHONE_REGEX.test(target)) {
+    throw new AppHttpError(400, 'INVALID_PHONE', 'Invalid Mobile Number', 'Enter a valid 10-digit Indian mobile number starting with 6-9.');
+  }
+
+  const otpCode = generateSixDigitOtp();
+  const otpHash = await sha256Hex(`${channel}:${target}:${otpCode}:${c.env.JWT_SIGNING_SECRET}`);
+  const now = Date.now();
+  const expiresAt = now + 5 * 60 * 1000;
+
+  if (channel === 'EMAIL') {
+    if (!c.env.RESEND_API_KEY) {
+      throw new AppHttpError(
+        503,
+        'OTP_EMAIL_PROVIDER_UNCONFIGURED',
+        'Email OTP Not Configured',
+        'Set RESEND_API_KEY in Cloudflare Worker Secrets (npx wrangler secret put RESEND_API_KEY) to send real email OTPs.',
+      );
+    }
+    const resendResp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: c.env.RESEND_FROM_EMAIL || 'ChahSamosa <onboarding@resend.dev>',
+        to: [target],
+        subject: 'Your ChahSamosa Verification Code',
+        text: `Your ChahSamosa 6-digit verification OTP is ${otpCode}. It expires in 5 minutes. Never share this code with anyone.`,
+      }),
+    });
+    if (!resendResp.ok) {
+      throw new AppHttpError(502, 'OTP_EMAIL_SEND_FAILED', 'Email Delivery Failed', 'Could not deliver OTP email. Verify your Resend API key and sender domain.');
+    }
+  } else {
+    if (!c.env.SMS_API_KEY) {
+      throw new AppHttpError(
+        503,
+        'OTP_SMS_PROVIDER_UNCONFIGURED',
+        'SMS OTP Not Configured',
+        'Set SMS_API_KEY (Fast2SMS) in Cloudflare Worker Secrets (npx wrangler secret put SMS_API_KEY) to send real SMS OTPs, or verify via Email / Google Sign-In.',
+      );
+    }
+    const smsResp = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+      method: 'POST',
+      headers: {
+        authorization: c.env.SMS_API_KEY,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        route: 'otp',
+        variables_values: otpCode,
+        numbers: target,
+      }),
+    });
+    if (!smsResp.ok) {
+      throw new AppHttpError(502, 'OTP_SMS_SEND_FAILED', 'SMS Delivery Failed', 'Could not deliver SMS OTP. Verify your Fast2SMS API key.');
+    }
+  }
+
+  await c.env.DB.prepare(
+    `INSERT INTO otp_verifications (id, channel, target, otp_hash, attempts, is_verified, expires_at, created_at)
+     VALUES (?, ?, ?, ?, 0, 0, ?, ?)`,
+  )
+    .bind(`otp_${crypto.randomUUID().slice(0, 12)}`, channel, target, otpHash, expiresAt, now)
+    .run();
+
+  return c.json({
+    sent: true,
+    channel,
+    expiresInSeconds: 300,
+    message: channel === 'EMAIL' ? `6-digit OTP sent to ${target}` : `6-digit SMS OTP sent to +91-${target}`,
+  });
+});
+
+app.post('/api/v1/auth/otp/verify', rateLimitMiddleware(20, 'otp_verify'), async (c) => {
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const channel = String(body.channel ?? 'EMAIL').toUpperCase();
+  const rawTarget = String(body.target ?? '').trim();
+  const code = String(body.code ?? '').replace(/\D/g, '');
+
+  const target = channel === 'EMAIL' ? rawTarget.toLowerCase() : rawTarget.replace(/\D/g, '');
+  if (!/^\d{6}$/.test(code)) {
+    throw new AppHttpError(400, 'INVALID_OTP_FORMAT', 'Invalid OTP', 'Enter the 6-digit numeric OTP.');
+  }
+
+  const now = Date.now();
+  const row = await c.env.DB.prepare(
+    `SELECT id, otp_hash, attempts, expires_at FROM otp_verifications
+     WHERE channel = ? AND target = ? AND is_verified = 0
+     ORDER BY created_at DESC LIMIT 1`,
+  )
+    .bind(channel, target)
+    .first<{ id: string; otp_hash: string; attempts: number; expires_at: number }>();
+
+  if (!row || row.expires_at <= now) {
+    throw new AppHttpError(400, 'OTP_EXPIRED', 'OTP Expired', 'OTP has expired or was not requested. Please request a fresh OTP.');
+  }
+  if (row.attempts >= 5) {
+    throw new AppHttpError(429, 'OTP_MAX_ATTEMPTS', 'Too Many Attempts', 'Too many wrong OTP attempts. Request a new OTP.');
+  }
+
+  const candidateHash = await sha256Hex(`${channel}:${target}:${code}:${c.env.JWT_SIGNING_SECRET}`);
+  if (!constantTimeEqual(candidateHash, row.otp_hash)) {
+    await c.env.DB.prepare(`UPDATE otp_verifications SET attempts = attempts + 1 WHERE id = ?`).bind(row.id).run();
+    throw new AppHttpError(401, 'OTP_MISMATCH', 'Incorrect OTP', 'The 6-digit OTP does not match. Please try again.');
+  }
+
+  await c.env.DB.prepare(`UPDATE otp_verifications SET is_verified = 1 WHERE id = ?`).bind(row.id).run();
+  const verificationToken = await signVerificationToken(c.env.JWT_SIGNING_SECRET, channel, target);
+
+  return c.json({
+    verified: true,
+    verificationToken,
+    expiresInSeconds: 600,
+  });
+});
+
 app.post('/api/v1/auth/register', rateLimitMiddleware(20, 'auth'), async (c) => {
   const body = (await c.req.json()) as Record<string, unknown>;
   const fullName = String(body.fullName ?? '').trim();
@@ -129,13 +349,35 @@ app.post('/api/v1/auth/register', rateLimitMiddleware(20, 'auth'), async (c) => 
   const password = String(body.password ?? '');
   const requestedRole = String(body.role ?? 'CUSTOMER').toUpperCase();
   const deviceName = String(body.deviceName ?? 'Android Device').slice(0, 64);
+  const previousSessionId = typeof body.previousSessionId === 'string' ? body.previousSessionId : null;
+  const verificationToken = typeof body.verificationToken === 'string' ? body.verificationToken.trim() : '';
 
-  if (fullName.length < 2 || !email.includes('@') || phone.length < 10 || password.length < 8) {
-    throw new AppHttpError(400, 'INVALID_REGISTRATION', 'Invalid Input', 'Provide full name, valid email, 10-digit phone, and 8+ char password.');
+  if (fullName.length < 2) {
+    throw new AppHttpError(400, 'INVALID_NAME', 'Invalid Name', 'Please enter your full name (at least 2 characters).');
+  }
+  if (!EMAIL_REGEX.test(email)) {
+    throw new AppHttpError(400, 'INVALID_EMAIL', 'Invalid Email Format', 'Please enter a valid email address (e.g., rahul@gmail.com).');
+  }
+  if (!INDIAN_PHONE_REGEX.test(phone)) {
+    throw new AppHttpError(400, 'INVALID_PHONE', 'Invalid Mobile Number', 'Enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+  }
+  if (password.length < 8) {
+    throw new AppHttpError(400, 'WEAK_PASSWORD', 'Weak Password', 'Password must be at least 8 characters long.');
   }
 
-  // Only allow CUSTOMER or VENDOR self-registration; OPS_ADMIN requires server-side promotion
-  const roles: AppRole[] = requestedRole === 'VENDOR' ? ['VENDOR', 'CUSTOMER'] : ['CUSTOMER'];
+  // Enforce OTP verification whenever an OTP delivery provider (Resend or SMS) is configured
+  const otpProviderConfigured = Boolean(c.env.RESEND_API_KEY || c.env.SMS_API_KEY);
+  if (verificationToken) {
+    const verified = await verifyVerificationToken(c.env.JWT_SIGNING_SECRET, verificationToken);
+    if (!verified || (verified.target !== email && verified.target !== phone)) {
+      throw new AppHttpError(401, 'INVALID_VERIFICATION_TOKEN', 'Verification Expired', 'OTP verification token is invalid or expired. Verify your OTP again.');
+    }
+  } else if (otpProviderConfigured) {
+    throw new AppHttpError(403, 'OTP_VERIFICATION_REQUIRED', 'Verification Required', 'Please verify your Email or Mobile Number with OTP before creating an account.');
+  }
+
+  // Strict single-role separation: VENDOR gets ONLY ['VENDOR'], CUSTOMER gets ONLY ['CUSTOMER']
+  const roles: AppRole[] = requestedRole === 'VENDOR' ? ['VENDOR'] : ['CUSTOMER'];
   const userId = `usr_${crypto.randomUUID().slice(0, 12)}`;
   const now = Date.now();
   const [passwordHash, phoneHash] = await Promise.all([hashPassword(password), sha256Hex(phone)]);
@@ -161,6 +403,7 @@ app.post('/api/v1/auth/register', rateLimitMiddleware(20, 'auth'), async (c) => 
     deviceName,
     c.req.header('User-Agent') ?? 'ChahSamosa-Android',
     c.req.header('CF-Connecting-IP') ?? '0.0.0.0',
+    previousSessionId,
   );
   return c.json(session, 201);
 });
@@ -170,6 +413,11 @@ app.post('/api/v1/auth/login', rateLimitMiddleware(30, 'auth'), async (c) => {
   const email = String(body.email ?? '').trim().toLowerCase();
   const password = String(body.password ?? '');
   const deviceName = String(body.deviceName ?? 'Android Device').slice(0, 64);
+  const previousSessionId = typeof body.previousSessionId === 'string' ? body.previousSessionId : null;
+
+  if (!EMAIL_REGEX.test(email)) {
+    throw new AppHttpError(400, 'INVALID_EMAIL', 'Invalid Email Format', 'Please enter a valid email address.');
+  }
 
   const user = await c.env.DB.prepare(`SELECT id, full_name, email, password_hash, roles_json FROM users WHERE email = ?`)
     .bind(email)
@@ -185,6 +433,91 @@ app.post('/api/v1/auth/login', rateLimitMiddleware(30, 'auth'), async (c) => {
     deviceName,
     c.req.header('User-Agent') ?? 'ChahSamosa-Android',
     c.req.header('CF-Connecting-IP') ?? '0.0.0.0',
+    previousSessionId,
+  );
+  return c.json(session, 200);
+});
+
+// Real Google OAuth Sign-In / Sign-Up (Verifies Google ID Token & aud against GOOGLE_WEB_CLIENT_ID)
+app.post('/api/v1/auth/google', rateLimitMiddleware(25, 'auth_google'), async (c) => {
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const idToken = String(body.idToken ?? '').trim();
+  const requestedRole = String(body.role ?? 'CUSTOMER').toUpperCase();
+  const deviceName = String(body.deviceName ?? 'Android Device').slice(0, 64);
+  const previousSessionId = typeof body.previousSessionId === 'string' ? body.previousSessionId : null;
+
+  if (!idToken) {
+    throw new AppHttpError(400, 'MISSING_GOOGLE_TOKEN', 'Bad Request', 'Google ID token is required.');
+  }
+  if (!c.env.GOOGLE_WEB_CLIENT_ID) {
+    throw new AppHttpError(
+      503,
+      'GOOGLE_OAUTH_UNCONFIGURED',
+      'Google OAuth Not Configured',
+      'Set GOOGLE_WEB_CLIENT_ID in Cloudflare Worker Secrets (npx wrangler secret put GOOGLE_WEB_CLIENT_ID) and AI Studio Secrets.',
+    );
+  }
+
+  const verifyResp = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`);
+  if (!verifyResp.ok) {
+    throw new AppHttpError(401, 'INVALID_GOOGLE_TOKEN', 'Google Sign-In Failed', 'Could not verify Google ID token.');
+  }
+  const info = (await verifyResp.json()) as {
+    sub?: string;
+    aud?: string;
+    email?: string;
+    email_verified?: string;
+    name?: string;
+    exp?: string;
+  };
+
+  const email = (info.email ?? '').trim().toLowerCase();
+  const expMs = Number(info.exp ?? '0') * 1000;
+  if (
+    info.aud !== c.env.GOOGLE_WEB_CLIENT_ID ||
+    info.email_verified !== 'true' ||
+    !EMAIL_REGEX.test(email) ||
+    expMs <= Date.now()
+  ) {
+    throw new AppHttpError(401, 'GOOGLE_TOKEN_REJECTED', 'Google Sign-In Rejected', 'Google token audience, expiry, or email verification failed.');
+  }
+
+  let user = await c.env.DB.prepare(`SELECT id, full_name, email, roles_json FROM users WHERE email = ?`)
+    .bind(email)
+    .first<{ id: string; full_name: string; email: string; roles_json: string }>();
+
+  if (!user) {
+    const roles: AppRole[] = requestedRole === 'VENDOR' ? ['VENDOR'] : ['CUSTOMER'];
+    const userId = `usr_${crypto.randomUUID().slice(0, 12)}`;
+    const fullName = (info.name?.trim() || email.split('@')[0]).slice(0, 80);
+    const placeholderPhone = `g_${(info.sub ?? crypto.randomUUID()).slice(0, 14)}`;
+    const now = Date.now();
+    const [randomPassHash, phoneHash] = await Promise.all([
+      hashPassword(generateOpaqueToken(24)),
+      sha256Hex(placeholderPhone),
+    ]);
+
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO users (id, full_name, phone, phone_hash, email, password_hash, roles_json, home_zone_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'zone_blr_hsr', ?, ?)`,
+      ).bind(userId, fullName, placeholderPhone, phoneHash, email, randomPassHash, JSON.stringify(roles), now, now),
+      c.env.DB.prepare(
+        `INSERT INTO wallets (user_id, balance_paise, chahcoins_balance, streak_count, corporate_allowance_paise, updated_at)
+         VALUES (?, 0, 0, 0, 0, ?)`,
+      ).bind(userId, now),
+    ]);
+
+    user = { id: userId, full_name: fullName, email, roles_json: JSON.stringify(roles) };
+  }
+
+  const session = await createAuthSession(
+    c.env,
+    user,
+    deviceName,
+    c.req.header('User-Agent') ?? 'ChahSamosa-Android',
+    c.req.header('CF-Connecting-IP') ?? '0.0.0.0',
+    previousSessionId,
   );
   return c.json(session, 200);
 });
@@ -261,7 +594,7 @@ app.post('/api/v1/auth/refresh', rateLimitMiddleware(40, 'auth'), async (c) => {
     .bind(nextRefreshHash, now, session.session_id)
     .run();
 
-  const roles = JSON.parse(session.roles_json) as AppRole[];
+  const roles = normalizeStrictSingleRole(session.roles_json);
   const accessToken = await signAccessJwt(
     { sub: session.user_id, sid: session.session_id, roles, email: session.email, name: session.full_name },
     c.env.JWT_SIGNING_SECRET,
@@ -348,7 +681,7 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
     vendors: vendorsRes.results ?? [],
     freshBatches: alertsRes.results ?? [],
   });
-  await c.env.CACHE_KV.put(kvKey, payload, { expirationTtl: 30 });
+  await c.env.CACHE_KV.put(kvKey, payload, { expirationTtl: 60 });
   return new Response(payload, { headers: { 'Content-Type': 'application/json', 'X-Cache': 'MISS' } });
 });
 
@@ -373,7 +706,7 @@ app.get('/api/v1/vendors/:vendorId/menu', rateLimitMiddleware(120, 'menu'), asyn
   }
 
   const payload = JSON.stringify({ vendor, items: itemsRes.results ?? [] });
-  await c.env.CACHE_KV.put(kvKey, payload, { expirationTtl: 20 });
+  await c.env.CACHE_KV.put(kvKey, payload, { expirationTtl: 60 });
   return new Response(payload, { headers: { 'Content-Type': 'application/json', 'X-Cache': 'MISS' } });
 });
 
@@ -617,6 +950,108 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
     todaySettlement: todayLedgerRes,
     payoutBatches: batchesRes.results ?? [],
   });
+});
+
+// Create Vendor Tapri Profile (Real Onboarding for Newly Registered Vendors)
+app.post('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const name = String(body.name ?? '').trim();
+  const specialty = String(body.specialty ?? '').trim();
+  const address = String(body.address ?? '').trim();
+  const zoneId = String(body.zoneId ?? 'zone_blr_hsr').trim();
+  const payoutVpa = String(body.payoutVpa ?? '').trim();
+
+  if (name.length < 3 || address.length < 4) {
+    throw new AppHttpError(400, 'INVALID_TAPRI_PROFILE', 'Invalid Tapri Details', 'Enter a Tapri name (3+ chars) and counter address.');
+  }
+  if (!payoutVpa.includes('@') || payoutVpa.length < 5) {
+    throw new AppHttpError(400, 'INVALID_VPA', 'Invalid UPI VPA', 'Enter a valid payout UPI ID (e.g., mytapri@okaxis).');
+  }
+
+  const existing = await c.env.DB.prepare(`SELECT id FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string }>();
+  if (existing) {
+    throw new AppHttpError(409, 'VENDOR_PROFILE_EXISTS', 'Tapri Already Linked', 'Your account already has a linked Tapri counter.');
+  }
+
+  const [zone, owner] = await Promise.all([
+    c.env.DB.prepare(`SELECT id, center_lat, center_lng FROM micro_zones WHERE id = ?`)
+      .bind(zoneId)
+      .first<{ id: string; center_lat: number; center_lng: number }>(),
+    c.env.DB.prepare(`SELECT phone_hash FROM users WHERE id = ?`)
+      .bind(auth.sub)
+      .first<{ phone_hash: string }>(),
+  ]);
+  if (!zone) {
+    throw new AppHttpError(400, 'INVALID_ZONE', 'Invalid Micro-Zone', 'Selected micro-zone does not exist.');
+  }
+
+  const vendorId = `vnd_${crypto.randomUUID().slice(0, 12)}`;
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `INSERT INTO vendors
+     (id, owner_user_id, owner_phone_hash, zone_id, name, specialty, address, lat, lng, is_open, rating, hygiene_score, payout_vpa, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 4.8, 95, ?, ?, ?)`,
+  )
+    .bind(
+      vendorId,
+      auth.sub,
+      owner?.phone_hash ?? (await sha256Hex(auth.sub)),
+      zone.id,
+      name.slice(0, 80),
+      (specialty || 'Kadak Adrak Chai & Crispy Aloo Samosa').slice(0, 120),
+      address.slice(0, 160),
+      zone.center_lat,
+      zone.center_lng,
+      payoutVpa.slice(0, 80),
+      now,
+      now,
+    )
+    .run();
+
+  c.executionCtx.waitUntil(c.env.CACHE_KV.delete(`vendors:${zone.id}`));
+  return c.json({ vendorId, zoneId: zone.id, name }, 201);
+});
+
+// Add Real Menu Item / Combo for Vendor Counter
+app.post('/api/v1/vendor/menu', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const name = String(body.name ?? '').trim();
+  const category = String(body.category ?? 'Kulhad Chai').trim();
+  const description = String(body.description ?? '').trim();
+  const pricePaise = Math.floor(Number(body.pricePaise ?? 0));
+  const stockQty = Math.max(0, Math.floor(Number(body.stockQty ?? 20)));
+  const isCombo = Boolean(body.isCombo) ? 1 : 0;
+  const comboSavingsPaise = isCombo ? Math.max(0, Math.floor(Number(body.comboSavingsPaise ?? 500))) : 0;
+
+  if (name.length < 2 || pricePaise < 500 || pricePaise > 100_000) {
+    throw new AppHttpError(400, 'INVALID_MENU_ITEM', 'Invalid Item', 'Enter an item name and price between ₹5 and ₹1,000.');
+  }
+
+  const vendor = await c.env.DB.prepare(`SELECT id, zone_id FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string; zone_id: string }>();
+  if (!vendor) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first before adding menu items.');
+  }
+
+  const itemId = `itm_${crypto.randomUUID().slice(0, 12)}`;
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `INSERT INTO menu_items
+     (id, vendor_id, name, category, description, price_paise, stock_qty, is_combo, combo_savings_paise, is_available, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+  )
+    .bind(itemId, vendor.id, name.slice(0, 80), category.slice(0, 40), description.slice(0, 160), pricePaise, stockQty, isCombo, comboSavingsPaise, now)
+    .run();
+
+  c.executionCtx.waitUntil(
+    Promise.all([c.env.CACHE_KV.delete(`menu:${vendor.id}`), c.env.CACHE_KV.delete(`vendors:${vendor.zone_id}`)]),
+  );
+  return c.json({ itemId, vendorId: vendor.id, name, pricePaise, stockQty }, 201);
 });
 
 app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {

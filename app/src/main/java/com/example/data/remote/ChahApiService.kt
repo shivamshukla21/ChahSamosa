@@ -17,11 +17,20 @@ interface ChahApiService {
         @Header("If-None-Match") ifNoneMatch: String? = null,
     ): Response<ResponseBody>
 
+    @POST("api/v1/auth/otp/send")
+    suspend fun sendOtp(@Body body: OtpSendRequestDto): Response<OtpSendResponseDto>
+
+    @POST("api/v1/auth/otp/verify")
+    suspend fun verifyOtp(@Body body: OtpVerifyRequestDto): Response<OtpVerifyResponseDto>
+
     @POST("api/v1/auth/register")
     suspend fun register(@Body body: RegisterRequestDto): Response<AuthSessionResponseDto>
 
     @POST("api/v1/auth/login")
     suspend fun login(@Body body: LoginRequestDto): Response<AuthSessionResponseDto>
+
+    @POST("api/v1/auth/google")
+    suspend fun signInWithGoogle(@Body body: GoogleAuthRequestDto): Response<AuthSessionResponseDto>
 
     @POST("api/v1/auth/refresh")
     suspend fun refresh(@Body body: RefreshRequestDto): Response<AuthSessionResponseDto>
@@ -71,6 +80,12 @@ interface ChahApiService {
     // Vendor Counter Portal
     @GET("api/v1/vendor/dashboard")
     suspend fun getVendorDashboard(): Response<VendorDashboardResponseDto>
+
+    @POST("api/v1/vendor/profile")
+    suspend fun createVendorProfile(@Body body: CreateVendorProfileRequestDto): Response<CreateVendorProfileResponseDto>
+
+    @POST("api/v1/vendor/menu")
+    suspend fun createVendorMenuItem(@Body body: CreateMenuItemRequestDto): Response<CreateMenuItemResponseDto>
 
     @PATCH("api/v1/vendor/orders/{orderId}/status")
     suspend fun updateVendorOrderStatus(

@@ -80,6 +80,7 @@ data class LoginRequestDto(
     val email: String,
     val password: String,
     val deviceName: String,
+    val previousSessionId: String? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -90,6 +91,44 @@ data class RegisterRequestDto(
     val password: String,
     val role: String,
     val deviceName: String,
+    val verificationToken: String? = null,
+    val previousSessionId: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class GoogleAuthRequestDto(
+    val idToken: String,
+    val role: String,
+    val deviceName: String,
+    val previousSessionId: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class OtpSendRequestDto(
+    val channel: String,
+    val target: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class OtpSendResponseDto(
+    val sent: Boolean = false,
+    val channel: String = "EMAIL",
+    val expiresInSeconds: Int = 300,
+    val message: String = "",
+)
+
+@JsonClass(generateAdapter = true)
+data class OtpVerifyRequestDto(
+    val channel: String,
+    val target: String,
+    val code: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class OtpVerifyResponseDto(
+    val verified: Boolean = false,
+    val verificationToken: String = "",
+    val expiresInSeconds: Int = 600,
 )
 
 @JsonClass(generateAdapter = true)
@@ -347,6 +386,42 @@ data class UpdateOrderStatusRequestDto(
 data class UpdateStockRequestDto(
     val delta: Int? = null,
     val setQty: Int? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class CreateVendorProfileRequestDto(
+    val name: String,
+    val specialty: String,
+    val address: String,
+    val zoneId: String,
+    val payoutVpa: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class CreateVendorProfileResponseDto(
+    val vendorId: String,
+    val zoneId: String,
+    val name: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class CreateMenuItemRequestDto(
+    val name: String,
+    val category: String,
+    val description: String,
+    val pricePaise: Int,
+    val stockQty: Int,
+    val isCombo: Boolean = false,
+    val comboSavingsPaise: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class CreateMenuItemResponseDto(
+    val itemId: String,
+    val vendorId: String,
+    val name: String,
+    val pricePaise: Int,
+    val stockQty: Int,
 )
 
 @JsonClass(generateAdapter = true)
