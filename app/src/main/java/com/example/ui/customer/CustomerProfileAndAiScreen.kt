@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -45,9 +46,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.AppRole
 import com.example.domain.model.UserSessionProfile
+import com.example.ui.common.AccountVerificationCard
+import com.example.ui.common.LegalComplianceCard
 import com.example.ui.common.ProblemErrorCard
 import com.example.ui.common.WorkspaceSwitcherChip
 import com.example.ui.viewmodel.AppSessionUiState
@@ -58,21 +62,24 @@ fun CustomerProfileAndAiScreen(
     session: UserSessionProfile,
     customerState: CustomerUiState,
     sessionUiState: AppSessionUiState,
-    onLoadSessions: () -> Unit,
+    onLoadSessions: (Boolean) -> Unit,
     onRevokeSession: (String) -> Unit,
     onSendChat: (String) -> Unit,
+    onSendContactOtp: (channel: String, target: String) -> Unit,
+    onVerifyAndLinkContact: (channel: String, target: String, otpCode: String) -> Unit,
     onSwitchWorkspace: (AppRole) -> Unit,
     onLogout: () -> Unit,
+    onDeleteAccount: () -> Unit,
 ) {
     var chatInput by rememberSaveable { mutableStateOf("") }
     val quickPrompts = listOf(
         "Where is my active token?",
-        "My chai spilled — how do I get an instant ChahWallet refund?",
-        "How does ChahWallet save gateway fees?",
+        "How do I cancel an order and get a Razorpay UPI refund?",
+        "How does ChahPass ₹5 off & ChahCoins work?",
         "Recommend a high-hygiene tapri nearby",
     )
 
-    LaunchedEffect(Unit) { onLoadSessions() }
+    LaunchedEffect(session.userId) { onLoadSessions(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -96,7 +103,15 @@ fun CustomerProfileAndAiScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(session.fullName, style = MaterialTheme.typography.headlineSmall)
-                            Text(session.email, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                text = session.email.ifBlank {
+                                    if (session.phone.isNotBlank()) "+91-${session.phone}" else "No email linked yet"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         WorkspaceSwitcherChip(
                             activeRole = session.activeWorkspace,
@@ -110,10 +125,22 @@ fun CustomerProfileAndAiScreen(
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Sign Out & Wipe Local Cache")
+                        Text("Sign Out", maxLines = 1, softWrap = false)
                     }
                 }
             }
+        }
+
+        // Account ID + Dual Verification (Mobile SMS OTP + Editable Email OTP)
+        item {
+            AccountVerificationCard(
+                session = session,
+                isBusy = sessionUiState.profileVerifyBusy,
+                statusMessage = sessionUiState.profileVerifyStatus,
+                errorMessage = sessionUiState.profileVerifyError,
+                onSendContactOtp = onSendContactOtp,
+                onVerifyAndLinkContact = onVerifyAndLinkContact,
+            )
         }
 
         // Cloudflare Workers AI Help & Support Assistant
@@ -207,14 +234,35 @@ fun CustomerProfileAndAiScreen(
 
         // Active Device Sessions & Remote Revocation
         item {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.Devices, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
-                Text("Active Device Sessions (Token Rotation)", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Rounded.Devices, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                    Text(
+                        "Active Device Sessions",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(
+                    onClick = { onLoadSessions(true) },
+                    modifier = Modifier.testTag("sessions_refresh_button"),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh active sessions")
+                }
             }
         }
 
         if (sessionUiState.sessionError != null) {
-            item { ProblemErrorCard(error = sessionUiState.sessionError, onRetry = onLoadSessions) }
+            item { ProblemErrorCard(error = sessionUiState.sessionError, onRetry = { onLoadSessions(true) }) }
         }
 
         items(sessionUiState.sessions, key = { it.sessionId }) { dev ->
@@ -252,6 +300,14 @@ fun CustomerProfileAndAiScreen(
                     }
                 }
             }
+        }
+
+        // Play Store & Razorpay Mandatory Legal Policies + Delete My Account
+        item {
+            LegalComplianceCard(
+                isDeletingAccount = sessionUiState.isAuthBusy,
+                onDeleteAccount = onDeleteAccount,
+            )
         }
     }
 }

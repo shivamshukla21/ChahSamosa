@@ -17,7 +17,7 @@ import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 
-class ChahContainer(context: Context) {
+class ChahContainer private constructor(context: Context) {
     private val appContext = context.applicationContext
 
     private val moshi: Moshi = Moshi.Builder()
@@ -40,7 +40,12 @@ class ChahContainer(context: Context) {
         .addInterceptor(AuthHeaderInterceptor(sessionDataStore))
         .apply {
             if (BuildConfig.DEBUG) {
-                addInterceptor(HttpLoggingInterceptor().setLevel(HttpLoggingInterceptor.Level.BASIC))
+                addInterceptor(
+                    HttpLoggingInterceptor().apply {
+                        redactHeader("Authorization")
+                        level = HttpLoggingInterceptor.Level.BODY
+                    },
+                )
             }
         }
         .authenticator(
@@ -73,4 +78,14 @@ class ChahContainer(context: Context) {
         moshi = moshi,
         webSocketClient = wsClient,
     )
+
+    companion object {
+        @Volatile
+        private var instance: ChahContainer? = null
+
+        fun getInstance(context: Context): ChahContainer =
+            instance ?: synchronized(this) {
+                instance ?: ChahContainer(context.applicationContext).also { instance = it }
+            }
+    }
 }

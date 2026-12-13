@@ -46,6 +46,14 @@ class MutexTokenRefreshAuthenticator(
     private val bareClient = OkHttpClient.Builder().build()
 
     override fun authenticate(route: Route?, response: Response): Request? {
+        val path = response.request.url.encodedPath
+        if (
+            path.endsWith("/api/v1/auth/google") ||
+            path.endsWith("/api/v1/auth/refresh") ||
+            path.contains("/api/v1/auth/otp/")
+        ) {
+            return null
+        }
         if (responseCount(response) >= 2) return null
         val failedAuthHeader = response.request.header("Authorization")
 

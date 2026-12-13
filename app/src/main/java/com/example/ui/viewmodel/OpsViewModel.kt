@@ -10,6 +10,9 @@ import com.example.domain.model.PipelineTrigger
 import com.example.domain.model.PlatformRuleItem
 import com.example.domain.model.TriggerExecutionTrace
 import com.example.domain.model.VendorBypassAlert
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,39 +42,64 @@ class OpsViewModel(
     private val _uiState = MutableStateFlow(OpsUiState())
     val uiState: StateFlow<OpsUiState> = _uiState.asStateFlow()
 
-    fun refreshAll() {
-        viewModelScope.launch {
+    private var refreshJob: Job? = null
+    private var fetchedUserId: String = ""
+    private var lastFetchedAtMs: Long = 0L
+
+    fun refreshAll(forceRefresh: Boolean = true, userId: String? = null) {
+        val now = System.currentTimeMillis()
+        val sameUser = userId == null || userId == fetchedUserId
+        val hasCached = _uiState.value.triggers.isNotEmpty() || _uiState.value.rules.isNotEmpty()
+        if (!forceRefresh && sameUser && hasCached && (now - lastFetchedAtMs) < OPS_TTL_MS) {
+            return
+        }
+        if (refreshJob?.isActive == true && !forceRefresh) return
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
-            when (val pipeRes = repository.fetchOpsPipelines()) {
-                is ApiResult.Success -> _uiState.update {
-                    it.copy(
-                        triggers = pipeRes.data.first,
-                        allSteps = pipeRes.data.second,
-                        selectedTriggerCode = it.selectedTriggerCode.ifBlank {
-                            pipeRes.data.first.firstOrNull()?.triggerCode ?: "TRG_WALKIN_ORDER_PAY"
+            coroutineScope {
+                val pipeDeferred = async { repository.fetchOpsPipelines() }
+                val rulesDeferred = async { repository.fetchOpsRules() }
+                val tracesDeferred = async { repository.fetchOpsTraces() }
+                val bypassDeferred = async { repository.fetchOpsBypassAlerts() }
+
+                val pipeRes = pipeDeferred.await()
+                val rulesRes = rulesDeferred.await()
+                val traceRes = tracesDeferred.await()
+                val bypassRes = bypassDeferred.await()
+
+                if (pipeRes is ApiResult.Success) {
+                    if (userId != null) fetchedUserId = userId
+                    lastFetchedAtMs = System.currentTimeMillis()
+                }
+
+                _uiState.update { state ->
+                    state.copy(
+                        isLoading = false,
+                        triggers = if (pipeRes is ApiResult.Success) pipeRes.data.first else state.triggers,
+                        allSteps = if (pipeRes is ApiResult.Success) pipeRes.data.second else state.allSteps,
+                        selectedTriggerCode = if (pipeRes is ApiResult.Success) {
+                            state.selectedTriggerCode.ifBlank {
+                                pipeRes.data.first.firstOrNull()?.triggerCode ?: "TRG_WALKIN_ORDER_PAY"
+                            }
+                        } else {
+                            state.selectedTriggerCode
                         },
+                        error = if (pipeRes is ApiResult.Error) pipeRes else null,
+                        rules = if (rulesRes is ApiResult.Success) rulesRes.data else state.rules,
+                        traces = if (traceRes is ApiResult.Success) traceRes.data else state.traces,
+                        bypassAlerts = if (bypassRes is ApiResult.Success) bypassRes.data else state.bypassAlerts,
                     )
                 }
-                is ApiResult.Error -> _uiState.update { it.copy(error = pipeRes) }
             }
-
-            when (val rulesRes = repository.fetchOpsRules()) {
-                is ApiResult.Success -> _uiState.update { it.copy(rules = rulesRes.data) }
-                is ApiResult.Error -> Unit
-            }
-
-            when (val traceRes = repository.fetchOpsTraces()) {
-                is ApiResult.Success -> _uiState.update { it.copy(traces = traceRes.data) }
-                is ApiResult.Error -> Unit
-            }
-
-            when (val bypassRes = repository.fetchOpsBypassAlerts()) {
-                is ApiResult.Success -> _uiState.update { it.copy(bypassAlerts = bypassRes.data) }
-                is ApiResult.Error -> Unit
-            }
-
-            _uiState.update { it.copy(isLoading = false) }
         }
+    }
+
+    fun clearSessionState() {
+        refreshJob?.cancel()
+        fetchedUserId = ""
+        lastFetchedAtMs = 0L
+        _uiState.value = OpsUiState()
     }
 
     fun selectTrigger(triggerCode: String) {
@@ -118,7 +146,7 @@ class OpsViewModel(
                             bannerMessage = "Updated $triggerCode in D1 & purged Workers KV globally!",
                         )
                     }
-                    refreshAll()
+                    refreshAll(forceRefresh = true)
                 }
                 is ApiResult.Error -> _uiState.update { it.copy(isSaving = false, error = res) }
             }
@@ -136,7 +164,7 @@ class OpsViewModel(
                             bannerMessage = "Rule $ruleKey saved & /bootstrap ETag invalidated",
                         )
                     }
-                    refreshAll()
+                    refreshAll(forceRefresh = true)
                 }
                 is ApiResult.Error -> _uiState.update { it.copy(isSaving = false, error = res) }
             }
@@ -145,6 +173,10 @@ class OpsViewModel(
 
     fun dismissBanner() {
         _uiState.update { it.copy(bannerMessage = null) }
+    }
+
+    companion object {
+        private const val OPS_TTL_MS = 45_000L
     }
 
     class Factory(private val repository: ChahSamosaRepository) : ViewModelProvider.Factory {

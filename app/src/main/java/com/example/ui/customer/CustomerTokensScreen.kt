@@ -3,8 +3,8 @@ package com.example.ui.customer
 import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,60 +18,75 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.Directions
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.domain.model.OrderToken
 import com.example.domain.model.formatRupees
 import com.example.ui.common.EmptyStateCard
 import com.example.ui.common.ProblemErrorCard
 import com.example.ui.common.TokenQrMatrix
+import com.example.ui.common.openTapriInGoogleMaps
 import com.example.ui.theme.CurrencyMonoStyle
 import com.example.ui.theme.TokenDisplayStyle
 import com.example.ui.viewmodel.CustomerUiState
+import kotlin.math.roundToInt
 
 @Composable
 fun CustomerTokensScreen(
     state: CustomerUiState,
     onRefresh: () -> Unit,
     onReorderVendor: (String) -> Unit,
+    onCancelOrder: (orderId: String) -> Unit,
+    onRateOrder: (orderId: String, foodRating: Int, hygieneScore: Int) -> Unit,
 ) {
     var receiptOrder by remember { mutableStateOf<OrderToken?>(null) }
+    var cancelTargetOrder by remember { mutableStateOf<OrderToken?>(null) }
     val context = LocalContext.current
 
-    val activeTokens = state.orders.filter { it.status in listOf("NEW", "FRYING", "READY") }
-    val pastOrders = state.orders.filter { it.status !in listOf("NEW", "FRYING", "READY") }
+    val activeTokens = state.orders.filter { it.status in listOf("NEW", "FRYING", "PREPARING", "READY") }
+    val pastOrders = state.orders.filter { it.status !in listOf("NEW", "FRYING", "PREPARING", "READY") }
 
     LazyColumn(
         modifier = Modifier
@@ -87,10 +102,10 @@ fun CustomerTokensScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
-                    Text("Pickup Tokens & Bills", style = MaterialTheme.typography.headlineMedium)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Order Tokens & Status", style = MaterialTheme.typography.headlineMedium)
                     Text(
-                        "Live counter sync via Cloudflare Durable Objects",
+                        "Your Order Number is your Pickup Token • Tap QR to enlarge",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -110,43 +125,24 @@ fun CustomerTokensScreen(
             items(activeTokens, key = { it.id }) { order ->
                 DigitalPickupTokenCard(
                     order = order,
+                    isCancelling = state.cancellingOrderId == order.id,
+                    onDirections = { openTapriInGoogleMaps(context, order.vendorLat, order.vendorLng, order.vendorName) },
                     onShowReceipt = { receiptOrder = order },
+                    onRequestCancel = { cancelTargetOrder = order },
                 )
             }
         }
 
         if (pastOrders.isNotEmpty()) {
-            item { Text("Order History • 1-Tap Reorder", style = MaterialTheme.typography.titleMedium) }
+            item { Text("Order History • Rate & Reorder", style = MaterialTheme.typography.titleMedium) }
             items(pastOrders, key = { it.id }) { order ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text("${order.vendorName} • #${order.tokenCode}", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "${order.status} • Paid ${formatRupees(order.paidPaise)} • +${order.chahCoinsEarned} ChahCoins",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            IconButton(onClick = { receiptOrder = order }) {
-                                Icon(Icons.Rounded.ReceiptLong, contentDescription = "View tax receipt")
-                            }
-                            OutlinedButton(onClick = { onReorderVendor(order.vendorId) }) {
-                                Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Reorder")
-                            }
-                        }
-                    }
-                }
+                PastOrderCard(
+                    order = order,
+                    isRatingSubmitting = state.ratingOrderId == order.id,
+                    onShowReceipt = { receiptOrder = order },
+                    onReorder = { onReorderVendor(order.vendorId) },
+                    onSubmitRating = { food, hygiene -> onRateOrder(order.id, food, hygiene) },
+                )
             }
         }
 
@@ -154,7 +150,7 @@ fun CustomerTokensScreen(
             item {
                 EmptyStateCard(
                     title = "No Active Pickup Tokens",
-                    subtitle = "Pre-order piping hot chai & samosas from any verified tapri to receive a queue-skipping digital token.",
+                    subtitle = "Pre-order or walk in at any registered Delhi NCR tapri to get a live Order Number token.",
                 )
             }
         }
@@ -163,23 +159,26 @@ fun CustomerTokensScreen(
     receiptOrder?.let { order ->
         AlertDialog(
             onDismissRequest = { receiptOrder = null },
-            title = { Text("Digital Tax Receipt • #${order.tokenCode}") },
+            title = { Text("Digital Tax Receipt • Order #${order.tokenCode}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(order.vendorName, style = MaterialTheme.typography.titleMedium)
                     Text(order.vendorAddress, style = MaterialTheme.typography.bodySmall)
                     HorizontalDivider()
                     ReceiptRow("Subtotal", formatRupees(order.grossPaise))
-                    ReceiptRow("Instant Discount", "-${formatRupees(order.instantDiscountPaise)}")
+                    ReceiptRow("ChahPass / ChahCoins Discount", "-${formatRupees(order.instantDiscountPaise)}")
                     ReceiptRow("Net Paid (${order.paymentMethod})", formatRupees(order.paidPaise), bold = true)
                     ReceiptRow("ChahCoins Credited", "+${order.chahCoinsEarned} pts")
+                    if (!order.refundId.isNullOrBlank()) {
+                        ReceiptRow("Razorpay Refund ID", order.refundId)
+                    }
                     ReceiptRow("Email Receipt", if (order.receiptEmailed) "Dispatched via Resend" else "Queued")
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val shareText = "ChahSamosa Receipt #${order.tokenCode}\n" +
+                        val shareText = "ChahSamosa Receipt Order #${order.tokenCode}\n" +
                             "${order.vendorName}\nPaid: ${formatRupees(order.paidPaise)} " +
                             "(Saved ${formatRupees(order.instantDiscountPaise)}, +${order.chahCoinsEarned} ChahCoins)"
                         val intent = Intent(Intent.ACTION_SEND).apply {
@@ -191,25 +190,341 @@ fun CustomerTokensScreen(
                 ) {
                     Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Share")
+                    Text("Share", maxLines = 1, softWrap = false)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { receiptOrder = null }) { Text("Close") }
+                TextButton(onClick = { receiptOrder = null }) { Text("Close", maxLines = 1, softWrap = false) }
+            },
+        )
+    }
+
+    cancelTargetOrder?.let { order ->
+        AlertDialog(
+            onDismissRequest = { cancelTargetOrder = null },
+            title = { Text("Cancel Order #${order.tokenCode}?") },
+            text = {
+                Text(
+                    "This will cancel your order before preparation starts, restore stock & redeemed ChahCoins, and trigger an automatic Razorpay UPI refund of ${formatRupees(order.paidPaise)} to your original bank/UPI account (3–5 working days).",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onCancelOrder(order.id)
+                        cancelTargetOrder = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("confirm_cancel_order_button"),
+                ) {
+                    Text("Cancel & Refund", maxLines = 1, softWrap = false)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { cancelTargetOrder = null }) { Text("Keep Order", maxLines = 1, softWrap = false) }
             },
         )
     }
 }
 
 @Composable
+private fun PastOrderCard(
+    order: OrderToken,
+    isRatingSubmitting: Boolean,
+    onShowReceipt: () -> Unit,
+    onReorder: () -> Unit,
+    onSubmitRating: (foodRating: Int, hygieneScore: Int) -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = "${order.vendorName} • Order #${order.tokenCode}",
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${order.status} • Paid ${formatRupees(order.paidPaise)} • +${order.chahCoinsEarned} ChahCoins",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onShowReceipt) {
+                        Icon(Icons.AutoMirrored.Rounded.ReceiptLong, contentDescription = "View tax receipt")
+                    }
+                    OutlinedButton(
+                        onClick = onReorder,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(48.dp),
+                    ) {
+                        Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Reorder", maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+
+            if (order.status == "SERVED") {
+                if (order.isRated) {
+                    val fEmoji = foodEmojiForStars(order.foodRating ?: 5)
+                    val hScore = order.hygieneRating ?: 90
+                    val (hEmoji, hLabel) = hygieneMetaForScore(hScore)
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Rated: $fEmoji ${order.foodRating ?: 5}★ Food • $hEmoji $hScore/100 ($hLabel)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                } else {
+                    InteractiveEmojiOrderRatingBox(
+                        orderId = order.id,
+                        isSubmitting = isRatingSubmitting,
+                        onSubmit = onSubmitRating,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InteractiveEmojiOrderRatingBox(
+    orderId: String,
+    isSubmitting: Boolean,
+    onSubmit: (foodRating: Int, hygieneScore: Int) -> Unit,
+) {
+    var selectedFoodStars by remember(orderId) { mutableIntStateOf(5) }
+    var hygieneSlider by remember(orderId) { mutableFloatStateOf(90f) }
+
+    val foodOptions = remember {
+        listOf(
+            Triple(1, "😖", "Poor"),
+            Triple(2, "😕", "Fair"),
+            Triple(3, "🙂", "Good"),
+            Triple(4, "😋", "Tasty"),
+            Triple(5, "🤤", "Awesome"),
+        )
+    }
+    val hygieneInt = hygieneSlider.roundToInt().coerceIn(0, 100)
+    val (hygieneEmoji, hygieneLabel) = hygieneMetaForScore(hygieneInt)
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("order_rating_box_$orderId"),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Rate Your Served Order",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "${foodEmojiForStars(selectedFoodStars)} $selectedFoodStars/5 Food",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+
+            // 5-Star Interactive Emoji Food Selector
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                foodOptions.forEach { (stars, emoji, label) ->
+                    val selected = stars == selectedFoodStars
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { selectedFoodStars = stars }
+                            .testTag("rate_food_${orderId}_$stars"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 2.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(text = emoji, fontSize = 20.sp)
+                            Text(
+                                text = "${stars}★",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = if (selected) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 0-100 Hygiene Rating Slider with Live Interactive Emoji
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Tapri Hygiene (0–100)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Text(
+                            text = "$hygieneEmoji $hygieneInt/100 • $hygieneLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+                Slider(
+                    value = hygieneSlider,
+                    onValueChange = { hygieneSlider = it },
+                    valueRange = 0f..100f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = MaterialTheme.colorScheme.tertiary,
+                        activeTrackColor = MaterialTheme.colorScheme.tertiary,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rate_hygiene_slider_$orderId"),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("🤢 0", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("😐 50", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("✨ 100", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+
+            Button(
+                onClick = { onSubmit(selectedFoodStars, hygieneInt) },
+                enabled = !isSubmitting,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("submit_order_rating_$orderId"),
+            ) {
+                if (isSubmitting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                } else {
+                    Text("Submit Rating", maxLines = 1, softWrap = false)
+                }
+            }
+        }
+    }
+}
+
+private fun foodEmojiForStars(stars: Int): String = when (stars) {
+    1 -> "😖"
+    2 -> "😕"
+    3 -> "🙂"
+    4 -> "😋"
+    else -> "🤤"
+}
+
+private fun hygieneMetaForScore(score: Int): Pair<String, String> = when {
+    score < 30 -> "🤢" to "Poor"
+    score < 55 -> "😟" to "Needs Work"
+    score < 75 -> "😐" to "Average"
+    score < 90 -> "🧼" to "Clean"
+    else -> "✨" to "Spotless"
+}
+
+@Composable
 private fun DigitalPickupTokenCard(
     order: OrderToken,
+    isCancelling: Boolean,
+    onDirections: () -> Unit,
     onShowReceipt: () -> Unit,
+    onRequestCancel: () -> Unit,
 ) {
-    val statusSteps = listOf("NEW" to "Confirmed", "FRYING" to "Frying Hot", "READY" to "Ready at Counter")
+    val statusSteps = listOf(
+        "NEW" to "Paid",
+        "FRYING" to "Making",
+        "READY" to "Ready",
+        "SERVED" to "Served",
+    )
     val currentIdx = when (order.status) {
-        "FRYING" -> 1
-        "READY", "SERVED" -> 2
+        "FRYING", "PREPARING" -> 1
+        "READY" -> 2
+        "SERVED" -> 3
         else -> 0
     }
 
@@ -230,31 +545,39 @@ private fun DigitalPickupTokenCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = "SHOW AT TAPRI COUNTER",
+                        text = "ORDER NUMBER • PICKUP TOKEN",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "#${order.tokenCode}",
-                        style = TokenDisplayStyle,
+                        text = "Order #${order.tokenCode}",
+                        style = TokenDisplayStyle.copy(fontSize = 28.sp),
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        softWrap = false,
                     )
-                    Text(order.vendorName, style = MaterialTheme.typography.titleMedium)
+                    Text(order.vendorName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
                         "Paid ${formatRupees(order.paidPaise)} • +${order.chahCoinsEarned} ChahCoins",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                TokenQrMatrix(payload = "CHAH:${order.id}:${order.tokenCode}", size = 112.dp)
+                Spacer(Modifier.width(8.dp))
+                TokenQrMatrix(
+                    payload = "CHAH:${order.id}:${order.tokenCode}",
+                    size = 112.dp,
+                    zoomTitle = "Order #${order.tokenCode}",
+                    zoomSubtitle = "${order.vendorName} • Show at counter to collect",
+                )
             }
 
-            // 3-Step Counter Status Stepper
+            // 4-Stage Post-Payment Live Status Stepper
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 statusSteps.forEachIndexed { idx, (_, label) ->
                     val reached = idx <= currentIdx
@@ -264,7 +587,7 @@ private fun DigitalPickupTokenCard(
                         color = if (reached) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center,
                         ) {
@@ -273,27 +596,65 @@ private fun DigitalPickupTokenCard(
                                     Icons.Rounded.CheckCircle,
                                     contentDescription = null,
                                     tint = Color.White,
-                                    modifier = Modifier.size(14.dp),
+                                    modifier = Modifier.size(12.dp),
                                 )
-                                Spacer(Modifier.width(4.dp))
+                                Spacer(Modifier.width(3.dp))
                             }
                             Text(
                                 text = label,
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                                 color = if (reached) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
             }
 
-            OutlinedButton(
-                onClick = onShowReceipt,
-                modifier = Modifier.fillMaxWidth().height(48.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Rounded.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("View & Share Digital Tax Receipt")
+                if (order.vendorLat != 0.0 || order.vendorLng != 0.0) {
+                    Button(
+                        onClick = onDirections,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("token_directions_${order.tokenCode}"),
+                    ) {
+                        Icon(Icons.Rounded.Directions, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Directions", maxLines = 1, softWrap = false)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onShowReceipt,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(48.dp),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Receipt", maxLines = 1, softWrap = false)
+                }
+            }
+
+            if (order.status == "NEW") {
+                OutlinedButton(
+                    onClick = onRequestCancel,
+                    enabled = !isCancelling,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("token_cancel_${order.tokenCode}"),
+                ) {
+                    if (isCancelling) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.error)
+                    } else {
+                        Icon(Icons.Rounded.Cancel, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Cancel & Auto-Refund", color = MaterialTheme.colorScheme.error, maxLines = 1, softWrap = false)
+                    }
+                }
             }
         }
     }
@@ -301,8 +662,22 @@ private fun DigitalPickupTokenCard(
 
 @Composable
 private fun ReceiptRow(label: String, value: String, bold: Boolean = false) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, style = if (bold) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium)
-        Text(value, style = if (bold) CurrencyMonoStyle else MaterialTheme.typography.labelMedium)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = if (bold) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f).padding(end = 12.dp),
+        )
+        Text(
+            text = value,
+            style = if (bold) CurrencyMonoStyle else MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
+

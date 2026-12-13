@@ -1,13 +1,22 @@
 package com.example.ui.common
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.core.net.toUri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -21,6 +30,8 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -30,19 +41,43 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.example.R
 import com.example.domain.model.ApiResult
 import com.example.domain.model.AppRole
+import com.example.domain.model.UserSessionProfile
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 @Composable
 fun BackendStatusBanner(
@@ -82,6 +117,68 @@ fun BackendStatusBanner(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+fun DualVerificationBanner(
+    session: UserSessionProfile,
+    onVerifyNow: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (session.isDualVerified) return
+    val missing = buildList {
+        if (!session.phoneVerified) add("Mobile SMS OTP")
+        if (!session.emailVerified) add("Email OTP")
+    }.joinToString(" & ")
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("dual_verification_banner"),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.VerifiedUser,
+                    contentDescription = "Verification required",
+                    tint = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(22.dp),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Verify $missing to Unlock Services",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
+                    Text(
+                        text = "Both Mobile and Email OTP verification are mandatory before placing orders or running a Tapri counter.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = onVerifyNow,
+                modifier = Modifier.testTag("verify_now_banner_button"),
+            ) {
+                Text("Verify")
             }
         }
     }
@@ -229,68 +326,265 @@ fun WorkspaceSwitcherChip(
 }
 
 /**
- * Deterministic high-contrast vector QR matrix drawn on Canvas for Pickup Tokens & Vendor Referral QRs.
+ * Displays a vendor's uploaded food banner photo via Coil with automatic fallback
+ * to the bundled warm Tapri illustration when no custom photo has been uploaded yet.
+ */
+@Composable
+fun VendorBannerImage(
+    bannerUrl: String?,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+) {
+    if (bannerUrl.isNullOrBlank()) {
+        Image(
+            painter = painterResource(id = R.drawable.img_tapri_counter_1797090946039),
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Crop,
+            modifier = modifier,
+        )
+    } else {
+        val context = LocalContext.current
+        AsyncImage(
+            model = remember(bannerUrl) {
+                ImageRequest.Builder(context)
+                    .data(bannerUrl)
+                    .crossfade(true)
+                    .error(R.drawable.img_tapri_counter_1797090946039)
+                    .placeholder(R.drawable.img_tapri_counter_1797090946039)
+                    .build()
+            },
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Crop,
+            modifier = modifier,
+        )
+    }
+}
+
+/**
+ * Real ISO/IEC 18004 QR code generated using ZXing QRCodeWriter (scannable by ML Kit & any phone camera).
+ * Tapping enlarges the QR in a crisp fullscreen overlay; tapping outside the QR or pressing Back closes it.
  */
 @Composable
 fun TokenQrMatrix(
     payload: String,
-    size: Dp = 132.dp,
+    size: Dp = 148.dp,
     modifier: Modifier = Modifier,
+    enableTapToZoom: Boolean = true,
+    zoomTitle: String = "Scan QR Code",
+    zoomSubtitle: String? = null,
 ) {
-    val moduleColor = Color(0xFF2B1810)
-    val bgColor = Color.White
+    var showZoomDialog by remember { mutableStateOf(false) }
+
     Box(
         modifier = modifier
             .size(size)
             .clip(RoundedCornerShape(14.dp))
-            .background(bgColor)
+            .background(Color.White)
+            .then(
+                if (enableTapToZoom) {
+                    Modifier
+                        .clickable { showZoomDialog = true }
+                        .testTag("qr_zoom_trigger")
+                } else {
+                    Modifier
+                },
+            )
             .padding(10.dp),
     ) {
-        Canvas(modifier = Modifier.matchParentSize()) {
-            val grid = 15
-            val cell = this.size.width / grid
-            var seed = payload.hashCode().toLong() and 0xFFFFFFFFL
-
-            fun isFinder(r: Int, c: Int): Boolean {
-                val topLeft = r < 5 && c < 5
-                val topRight = r < 5 && c >= grid - 5
-                val bottomLeft = r >= grid - 5 && c < 5
-                return topLeft || topRight || bottomLeft
-            }
-
-            fun drawFinder(startR: Int, startC: Int) {
-                for (dr in 0 until 5) {
-                    for (dc in 0 until 5) {
-                        val border = dr == 0 || dr == 4 || dc == 0 || dc == 4
-                        val center = dr == 2 && dc == 2
-                        if (border || center) {
-                            drawRect(
-                                color = moduleColor,
-                                topLeft = Offset((startC + dc) * cell, (startR + dr) * cell),
-                                size = Size(cell, cell),
-                            )
-                        }
-                    }
+        QrMatrixCanvas(payload = payload, modifier = Modifier.matchParentSize())
+        if (enableTapToZoom) {
+            Surface(
+                shape = CircleShape,
+                color = Color(0xCC1F120C),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(22.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.ZoomIn,
+                        contentDescription = "Tap QR to enlarge",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp),
+                    )
                 }
             }
+        }
+    }
 
-            drawFinder(0, 0)
-            drawFinder(0, grid - 5)
-            drawFinder(grid - 5, 0)
-
-            for (r in 0 until grid) {
-                for (c in 0 until grid) {
-                    if (isFinder(r, c)) continue
-                    seed = (seed * 1103515245L + 12345L) and 0x7FFFFFFFL
-                    if (((seed shr 16) + r * 7 + c * 13) % 3L != 0L) {
-                        drawRect(
-                            color = moduleColor,
-                            topLeft = Offset(c * cell, r * cell),
-                            size = Size(cell * 0.96f, cell * 0.96f),
+    if (showZoomDialog) {
+        Dialog(
+            onDismissRequest = { showZoomDialog = false },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                dismissOnBackPress = true,
+                dismissOnClickOutside = true,
+            ),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xDD000000))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { showZoomDialog = false }
+                    .testTag("qr_zoom_backdrop"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = Color.White,
+                    shadowElevation = 12.dp,
+                    modifier = Modifier
+                        .padding(24.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { /* Keep open when tapping inside the QR card */ }
+                        .testTag("qr_zoom_card"),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = zoomTitle,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF1F120C),
+                            textAlign = TextAlign.Center,
+                        )
+                        if (!zoomSubtitle.isNullOrBlank()) {
+                            Text(
+                                text = zoomSubtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF5A453B),
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(272.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White)
+                                .padding(8.dp),
+                        ) {
+                            QrMatrixCanvas(payload = payload, modifier = Modifier.matchParentSize())
+                        }
+                        Text(
+                            text = "Tap outside QR or press Back to close",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF6B5A50),
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun QrMatrixCanvas(
+    payload: String,
+    modifier: Modifier = Modifier,
+) {
+    val moduleColor = Color(0xFF1F120C)
+    val matrix = remember(payload) {
+        runCatching {
+            val hints = mapOf(
+                EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
+                EncodeHintType.MARGIN to 1,
+            )
+            QRCodeWriter().encode(payload.ifBlank { "CHAH_TAPRI" }, BarcodeFormat.QR_CODE, 0, 0, hints)
+        }.getOrNull()
+    }
+    Canvas(modifier = modifier) {
+        if (matrix == null) return@Canvas
+        val cols = matrix.width
+        val rows = matrix.height
+        if (cols <= 0 || rows <= 0) return@Canvas
+        val cellW = this.size.width / cols
+        val cellH = this.size.height / rows
+        for (y in 0 until rows) {
+            for (x in 0 until cols) {
+                if (matrix.get(x, y)) {
+                    drawRect(
+                        color = moduleColor,
+                        topLeft = Offset(x * cellW, y * cellH),
+                        size = Size(cellW + 0.5f, cellH + 0.5f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+fun openTapriInGoogleMaps(
+    context: Context,
+    lat: Double,
+    lng: Double,
+    label: String,
+) {
+    if (lat == 0.0 && lng == 0.0) {
+        Toast.makeText(context, "Map location is not set for this Tapri yet.", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val encodedLabel = Uri.encode(label.ifBlank { "ChahSamosa Tapri" })
+    val geoUri = "geo:$lat,$lng?q=$lat,$lng($encodedLabel)".toUri()
+    val mapsIntent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+        setPackage("com.google.android.apps.maps")
+    }
+    val fallbackGeoIntent = Intent(Intent.ACTION_VIEW, geoUri)
+    val webIntent = Intent(
+        Intent.ACTION_VIEW,
+        "https://www.google.com/maps/search/?api=1&query=$lat,$lng".toUri(),
+    )
+    runCatching { context.startActivity(mapsIntent) }
+        .recoverCatching { context.startActivity(fallbackGeoIntent) }
+        .recoverCatching { context.startActivity(webIntent) }
+        .onFailure {
+            Toast.makeText(context, "No maps app or browser found.", Toast.LENGTH_SHORT).show()
+        }
+}
+
+/**
+ * Extracts latitude and longitude from either a raw "28.6139, 77.2090" string
+ * or a Google Maps URL (@lat,lng or q=lat,lng).
+ */
+fun parseGoogleMapsCoordinates(raw: String): Pair<Double, Double>? {
+    val text = raw.trim()
+    val patterns = listOf(
+        Regex("@(-?\\d{1,2}\\.\\d+),(-?\\d{1,3}\\.\\d+)"),
+        Regex("[?&](?:q|query|ll)=(-?\\d{1,2}\\.\\d+),(-?\\d{1,3}\\.\\d+)"),
+        Regex("(-?\\d{1,2}\\.\\d+)\\s*,\\s*(-?\\d{1,3}\\.\\d+)"),
+    )
+    for (regex in patterns) {
+        val match = regex.find(text) ?: continue
+        val lat = match.groupValues[1].toDoubleOrNull() ?: continue
+        val lng = match.groupValues[2].toDoubleOrNull() ?: continue
+        if (lat in -90.0..90.0 && lng in -180.0..180.0) {
+            return lat to lng
+        }
+    }
+    return null
+}
+
+fun isValidDelhiNcrCoordinate(lat: Double, lng: Double): Boolean =
+    lat in 28.10..29.05 && lng in 76.70..77.80
+
+fun calculateDistanceMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Int {
+    val r = 6371000.0
+    val dLat = Math.toRadians(lat2 - lat1)
+    val dLng = Math.toRadians(lng2 - lng1)
+    val a = sin(dLat / 2).pow(2) +
+        cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sin(dLng / 2).pow(2)
+    return (2 * r * atan2(sqrt(a), sqrt(1 - a))).roundToInt()
+}
+
+fun formatDistanceLabel(meters: Int): String = when {
+    meters < 1000 -> "${meters}m"
+    else -> "${"%.1f".format(meters / 1000.0)} km"
 }

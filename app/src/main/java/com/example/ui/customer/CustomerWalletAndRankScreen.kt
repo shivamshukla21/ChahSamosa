@@ -18,27 +18,32 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.CardMembership
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Stars
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.model.formatRupees
@@ -47,13 +52,21 @@ import com.example.ui.common.ProblemErrorCard
 import com.example.ui.theme.CurrencyMonoStyle
 import com.example.ui.theme.TokenDisplayStyle
 import com.example.ui.viewmodel.CustomerUiState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun CustomerWalletAndRankScreen(
     state: CustomerUiState,
+    isDualVerified: Boolean,
     onRefresh: () -> Unit,
-    onTopUp: (amountPaise: Int) -> Unit,
+    onActivateChahPass: () -> Unit,
 ) {
+    val dateFormatter = remember { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
+    val passActive = state.wallet.isChahPassActive
+    val expiryLabel = if (passActive) dateFormatter.format(Date(state.wallet.chahPassExpiresAt)) else null
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -68,7 +81,14 @@ fun CustomerWalletAndRankScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("ChahWallet & Zone Ranks", style = MaterialTheme.typography.headlineMedium)
+                Column {
+                    Text("ChahPass & Zone Ranks", style = MaterialTheme.typography.headlineMedium)
+                    Text(
+                        "Direct UPI rewards • Zero cash-wallet lock-in",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 IconButton(onClick = onRefresh, modifier = Modifier.testTag("wallet_refresh_button")) {
                     Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.cd_refresh))
                 }
@@ -79,10 +99,10 @@ fun CustomerWalletAndRankScreen(
             item { ProblemErrorCard(error = state.walletError, onRetry = onRefresh) }
         }
 
-        // Prepaid ChahWallet Hero Card
+        // 0-RBI-Risk ChahPass Membership + ChahCoins Hero Card
         item {
             Card(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().testTag("chahpass_hero_card"),
                 shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary),
             ) {
@@ -96,13 +116,17 @@ fun CustomerWalletAndRankScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null, tint = Color.White)
-                            Text("ChahWallet Prepaid", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                            Icon(Icons.Rounded.CardMembership, contentDescription = null, tint = Color.White)
+                            Text("ChahPass Membership", style = MaterialTheme.typography.titleMedium, color = Color.White)
                         }
-                        Surface(color = Color(0x33FFFFFF), shape = CircleShape) {
+                        Surface(
+                            color = if (passActive) Color(0xFF2E7D32) else Color(0x33FFFFFF),
+                            shape = CircleShape,
+                        ) {
                             Text(
-                                "₹0 GATEWAY FEE",
+                                text = if (passActive) "ACTIVE" else "₹99 / 30 DAYS",
                                 style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
                                 color = Color.White,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                             )
@@ -110,9 +134,18 @@ fun CustomerWalletAndRankScreen(
                     }
 
                     Text(
-                        text = formatRupees(state.wallet.balancePaise),
+                        text = "${state.wallet.chahCoinsBalance} ChahCoins",
                         style = TokenDisplayStyle,
                         color = Color.White,
+                    )
+                    Text(
+                        text = if (passActive && expiryLabel != null) {
+                            "Active until $expiryLabel • Auto ₹5 OFF on every order ≥ ₹25 + redeem ChahCoins (1 coin = ₹1) at checkout."
+                        } else {
+                            "Get flat ₹5 OFF on every order ≥ ₹25 across all Delhi NCR tapris + 25 instant bonus ChahCoins!"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFFDF7F0),
                     )
 
                     Row(
@@ -125,8 +158,12 @@ fun CustomerWalletAndRankScreen(
                             shape = MaterialTheme.shapes.small,
                         ) {
                             Column(Modifier.padding(10.dp)) {
-                                Text("ChahCoins", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFDF7F0))
-                                Text("${state.wallet.chahCoinsBalance} pts", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.Stars, contentDescription = null, tint = Color(0xFFF6B95E), modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("Redeem Value", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFDF7F0))
+                                }
+                                Text("₹${state.wallet.chahCoinsBalance} (max 20%/order)", style = MaterialTheme.typography.titleSmall, color = Color.White)
                             }
                         }
                         Surface(
@@ -138,32 +175,46 @@ fun CustomerWalletAndRankScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Rounded.LocalFireDepartment, contentDescription = null, tint = Color(0xFFF6B95E), modifier = Modifier.size(14.dp))
                                     Spacer(Modifier.width(3.dp))
-                                    Text("Chai Streak", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFDF7F0))
+                                    Text("Tapri Streak", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFDF7F0))
                                 }
-                                Text("${state.wallet.streakCount} visits", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                                Text("${state.wallet.streakCount} visits", style = MaterialTheme.typography.titleSmall, color = Color.White)
                             }
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    Button(
+                        onClick = onActivateChahPass,
+                        enabled = !state.walletLoading && isDualVerified,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White,
+                            contentColor = MaterialTheme.colorScheme.primary,
+                        ),
+                        modifier = Modifier.fillMaxWidth().height(50.dp).testTag("activate_chahpass_button"),
                     ) {
-                        OutlinedButton(
-                            onClick = { onTopUp(30_000) },
-                            enabled = !state.walletLoading,
-                            border = BorderStroke(1.dp, Color.White),
-                            modifier = Modifier.weight(1f).height(48.dp).testTag("wallet_topup_300"),
-                        ) {
-                            Text("Load ₹300", color = Color.White)
+                        if (state.walletLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(
+                                imageVector = if (passActive) Icons.Rounded.CheckCircle else Icons.Rounded.CardMembership,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (passActive) "Extend ChahPass • ₹99" else "Activate ChahPass • ₹99",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                        Button(
-                            onClick = { onTopUp(50_000) },
-                            enabled = !state.walletLoading,
-                            modifier = Modifier.weight(1f).height(48.dp).testTag("wallet_topup_500"),
-                        ) {
-                            Text("Load ₹500")
-                        }
+                    }
+                    if (!isDualVerified) {
+                        Text(
+                            text = "Verify both Mobile & Email OTP in Profile to activate ChahPass.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFFFE0B2),
+                        )
                     }
                 }
             }
@@ -184,7 +235,7 @@ fun CustomerWalletAndRankScreen(
             item {
                 EmptyStateCard(
                     title = "Be the First ChahSamrat This Month",
-                    subtitle = "Orders ≥ ₹30 earn ChahCoins and streak points toward free monthly chai passes.",
+                    subtitle = "Orders ≥ ₹30 via Razorpay UPI earn ChahCoins and streak points toward monthly rewards.",
                 )
             }
         } else {
@@ -257,13 +308,13 @@ fun CustomerWalletAndRankScreen(
             }
         }
 
-        // Wallet Ledger
-        item { Text("ChahWallet Ledger", style = MaterialTheme.typography.titleMedium) }
+        // ChahCoins & Membership Ledger
+        item { Text("ChahCoins & Membership Activity", style = MaterialTheme.typography.titleMedium) }
         if (state.walletLedger.isEmpty()) {
             item {
                 EmptyStateCard(
-                    title = "No Wallet Transactions Yet",
-                    subtitle = "Load ₹300+ once via UPI for 1-second counter checkout and 3% instant cashback.",
+                    title = "No ChahCoins Activity Yet",
+                    subtitle = "Activate ChahPass (₹99/month) or place UPI orders at nearby tapris to earn and redeem ChahCoins.",
                 )
             }
         } else {
@@ -280,15 +331,20 @@ fun CustomerWalletAndRankScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(item.description.ifBlank { item.entryType }, style = MaterialTheme.typography.titleSmall)
                             Text(
-                                "${item.entryType}${if (item.deltaChahCoins > 0) " • +${item.deltaChahCoins} ChahCoins" else ""}",
+                                item.entryType,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+                        val rightText = when {
+                            item.deltaChahCoins != 0 -> "${if (item.deltaChahCoins > 0) "+" else ""}${item.deltaChahCoins} coins"
+                            else -> "${if (item.deltaPaise >= 0) "+" else ""}${formatRupees(item.deltaPaise)}"
+                        }
+                        val positive = if (item.deltaChahCoins != 0) item.deltaChahCoins > 0 else item.deltaPaise >= 0
                         Text(
-                            text = "${if (item.deltaPaise >= 0) "+" else ""}${formatRupees(item.deltaPaise)}",
+                            text = rightText,
                             style = CurrencyMonoStyle,
-                            color = if (item.deltaPaise >= 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                            color = if (positive) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
                         )
                     }
                 }

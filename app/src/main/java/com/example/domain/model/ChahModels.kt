@@ -26,10 +26,16 @@ data class UserSessionProfile(
     val userId: String,
     val fullName: String,
     val email: String,
+    val phone: String = "",
+    val emailVerified: Boolean = false,
+    val phoneVerified: Boolean = false,
     val roles: List<AppRole>,
     val sessionId: String,
     val activeWorkspace: AppRole,
-)
+) {
+    val isDualVerified: Boolean
+        get() = (emailVerified && phoneVerified) || AppRole.OPS_ADMIN in roles
+}
 
 data class MicroZone(
     val id: String,
@@ -71,9 +77,28 @@ data class BootstrapConfig(
     val groupDeliveryMinPaise: Int,
 )
 
+data class PincodeMicroDivision(
+    val pincode: String,
+    val zoneId: String,
+    val localityName: String,
+    val tapriCount: Int,
+)
+
+data class PincodeValidationInfo(
+    val pincode: String,
+    val zoneId: String,
+    val zoneName: String,
+    val localityName: String,
+    val district: String,
+    val source: String,
+    val existingTapriCount: Int,
+)
+
 data class TapriVendor(
     val id: String,
     val zoneId: String,
+    val pincode: String = "",
+    val localityName: String = "",
     val name: String,
     val specialty: String,
     val address: String,
@@ -90,7 +115,25 @@ data class TapriVendor(
     val freeCupCredits: Int,
     val monthlyCupTarget: Int,
     val bypassFlagStatus: String,
+    val payoutVpa: String = "",
+    val kycStatus: String = "NOT_SUBMITTED",
+    val razorpayAccountId: String? = null,
     val walkMinutesEstimate: Int = 3,
+    val bannerUpdatedAt: Long = 0L,
+    val ratingCount: Int = 0,
+) {
+    fun bannerUrl(baseUrl: String): String? =
+        if (bannerUpdatedAt > 0L && baseUrl.isNotBlank()) {
+            "${baseUrl.trimEnd('/')}/api/v1/vendors/$id/banner?v=$bannerUpdatedAt"
+        } else {
+            null
+        }
+}
+
+data class ZoneVendorsBundle(
+    val vendors: List<TapriVendor>,
+    val freshBatches: List<FreshBatchAlert>,
+    val pincodes: List<PincodeMicroDivision>,
 )
 
 data class MenuItem(
@@ -104,6 +147,8 @@ data class MenuItem(
     val isCombo: Boolean,
     val comboSavingsPaise: Int,
     val isAvailable: Boolean,
+    val defaultDailyQty: Int = 25,
+    val isAvailableToday: Boolean = true,
 )
 
 data class FreshBatchAlert(
@@ -139,16 +184,51 @@ data class OrderToken(
     val vendorNetPayablePaise: Int,
     val receiptEmailed: Boolean,
     val customerName: String = "",
+    val vendorLat: Double = 0.0,
+    val vendorLng: Double = 0.0,
+    val chahCoinsRedeemed: Int = 0,
+    val refundId: String? = null,
+    val foodRating: Int? = null,
+    val hygieneRating: Int? = null,
+    val ratedAt: Long? = null,
     val createdAt: Long,
 ) {
     val paidPaise: Int get() = (grossPaise - instantDiscountPaise).coerceAtLeast(0)
+    val isRated: Boolean get() = ratedAt != null && ratedAt > 0L
 }
+
+data class OrderRatingSummary(
+    val orderId: String,
+    val vendorId: String,
+    val foodRating: Int,
+    val hygieneScore: Int,
+    val vendorAvgRating: Double,
+    val vendorAvgHygiene: Int,
+    val vendorRatingCount: Int,
+)
 
 data class WalletSummary(
     val balancePaise: Int,
     val chahCoinsBalance: Int,
     val streakCount: Int,
     val corporateAllowancePaise: Int,
+    val chahPassExpiresAt: Long = 0L,
+) {
+    val isChahPassActive: Boolean get() = chahPassExpiresAt > System.currentTimeMillis()
+}
+
+data class ChahPassActivationSummary(
+    val activated: Boolean,
+    val chahPassExpiresAt: Long,
+    val bonusChahCoins: Int,
+)
+
+data class OrderCancelSummary(
+    val cancelled: Boolean,
+    val orderId: String,
+    val refundId: String?,
+    val restoredChahCoins: Int,
+    val message: String,
 )
 
 data class WalletLedgerItem(
@@ -207,12 +287,31 @@ data class VendorPayoutBatch(
     val status: String,
 )
 
+data class VendorKycInfo(
+    val vendorId: String,
+    val legalName: String = "",
+    val panMasked: String? = null,
+    val panVerified: Boolean = false,
+    val panHolderName: String? = null,
+    val aadhaarMasked: String? = null,
+    val aadhaarVerified: Boolean = false,
+    val bankAccountLast4: String? = null,
+    val bankIfsc: String? = null,
+    val payoutVpa: String = "",
+    val fssaiNumber: String? = null,
+    val kycStatus: String = "NOT_SUBMITTED",
+) {
+    val isVerified: Boolean get() = kycStatus.equals("VERIFIED", ignoreCase = true)
+}
+
 data class VendorDashboardData(
     val vendor: TapriVendor,
     val queue: List<OrderToken>,
     val menuItems: List<MenuItem>,
     val todaySettlement: TodayVendorSettlement,
+    val pendingHoldPaise: Int = 0,
     val payoutBatches: List<VendorPayoutBatch>,
+    val kyc: VendorKycInfo = VendorKycInfo(vendorId = vendor.id, payoutVpa = vendor.payoutVpa, kycStatus = vendor.kycStatus),
 )
 
 data class PipelineTrigger(

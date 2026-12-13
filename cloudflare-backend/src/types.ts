@@ -14,7 +14,14 @@ export interface Env {
   RESEND_API_KEY?: string;
   RESEND_FROM_EMAIL?: string;
   GOOGLE_WEB_CLIENT_ID?: string;
+  // Primary SMS OTP (2Factor.in — instant API key + free starter OTP credits in India)
+  TWO_FACTOR_API_KEY?: string;
+  // Optional SMS fallback (Fast2SMS)
   SMS_API_KEY?: string;
+  // Automated PAN + Aadhaar e-KYC (Cashfree Verification Suite)
+  CASHFREE_VERIFY_CLIENT_ID?: string;
+  CASHFREE_VERIFY_CLIENT_SECRET?: string;
+  CASHFREE_VERIFY_BASE_URL?: string;
 }
 
 export type AppRole = 'CUSTOMER' | 'VENDOR' | 'OPS_ADMIN';

@@ -6,6 +6,7 @@ compatibility_flags = ["nodejs_compat"]
 [vars]
 ENVIRONMENT = "production"
 DEFAULT_AI_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast"
+RESEND_FROM_EMAIL = "ChahSamosa <onboarding@resend.dev>"
 
 [[d1_databases]]
 binding = "DB"

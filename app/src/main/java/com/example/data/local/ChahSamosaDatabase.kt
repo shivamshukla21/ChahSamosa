@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.Flow
 data class CachedVendorEntity(
     @PrimaryKey val id: String,
     val zoneId: String,
+    val pincode: String,
+    val localityName: String,
     val name: String,
     val specialty: String,
     val address: String,
@@ -32,6 +34,10 @@ data class CachedVendorEntity(
     val freeCupCredits: Int,
     val monthlyCupTarget: Int,
     val bypassFlagStatus: String,
+    val payoutVpa: String,
+    val kycStatus: String,
+    val bannerUpdatedAt: Long = 0L,
+    val ratingCount: Int = 0,
     val cachedAt: Long,
 )
 
@@ -52,6 +58,11 @@ data class CachedOrderEntity(
     val commissionSlabBps: Int,
     val vendorNetPayablePaise: Int,
     val receiptEmailed: Boolean,
+    val vendorLat: Double,
+    val vendorLng: Double,
+    val foodRating: Int? = null,
+    val hygieneRating: Int? = null,
+    val ratedAt: Long? = null,
     val createdAt: Long,
 )
 
@@ -62,6 +73,7 @@ data class CachedWalletEntity(
     val chahCoinsBalance: Int,
     val streakCount: Int,
     val corporateAllowancePaise: Int,
+    val chahPassExpiresAt: Long = 0L,
     val cachedAt: Long,
 )
 
@@ -98,7 +110,7 @@ interface ChahCacheDao {
 
 @Database(
     entities = [CachedVendorEntity::class, CachedOrderEntity::class, CachedWalletEntity::class],
-    version = 1,
+    version = 4,
     exportSchema = false,
 )
 abstract class ChahSamosaDatabase : RoomDatabase() {

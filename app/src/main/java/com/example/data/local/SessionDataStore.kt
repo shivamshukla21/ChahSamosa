@@ -3,6 +3,7 @@ package com.example.data.local
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -23,6 +24,9 @@ class SessionDataStore(private val context: Context) {
         val USER_ID = stringPreferencesKey("user_id")
         val USER_NAME = stringPreferencesKey("user_name")
         val USER_EMAIL = stringPreferencesKey("user_email")
+        val USER_PHONE = stringPreferencesKey("user_phone")
+        val EMAIL_VERIFIED = booleanPreferencesKey("email_verified")
+        val PHONE_VERIFIED = booleanPreferencesKey("phone_verified")
         val USER_ROLES = stringPreferencesKey("user_roles")
         val ACTIVE_WORKSPACE = stringPreferencesKey("active_workspace")
         val SELECTED_ZONE_ID = stringPreferencesKey("selected_zone_id")
@@ -47,6 +51,9 @@ class SessionDataStore(private val context: Context) {
             userId = userId,
             fullName = prefs[Keys.USER_NAME].orEmpty(),
             email = prefs[Keys.USER_EMAIL].orEmpty(),
+            phone = prefs[Keys.USER_PHONE].orEmpty(),
+            emailVerified = prefs[Keys.EMAIL_VERIFIED] ?: false,
+            phoneVerified = prefs[Keys.PHONE_VERIFIED] ?: false,
             roles = roles,
             sessionId = prefs[Keys.SESSION_ID].orEmpty(),
             activeWorkspace = activeWorkspace,
@@ -54,7 +61,8 @@ class SessionDataStore(private val context: Context) {
     }
 
     val selectedZoneIdFlow: Flow<String> = context.chahDataStore.data.map { prefs ->
-        prefs[Keys.SELECTED_ZONE_ID] ?: "zone_blr_hsr"
+        val stored = prefs[Keys.SELECTED_ZONE_ID]
+        if (stored.isNullOrBlank() || stored.startsWith("zone_blr_")) "zone_delhi" else stored
     }
 
     suspend fun getAccessToken(): String? = context.chahDataStore.data.first()[Keys.ACCESS_TOKEN]
@@ -74,6 +82,9 @@ class SessionDataStore(private val context: Context) {
         userId: String,
         fullName: String,
         email: String,
+        phone: String,
+        emailVerified: Boolean,
+        phoneVerified: Boolean,
         roles: List<AppRole>,
     ) {
         val defaultWorkspace = when {
@@ -89,9 +100,27 @@ class SessionDataStore(private val context: Context) {
             prefs[Keys.USER_ID] = userId
             prefs[Keys.USER_NAME] = fullName
             prefs[Keys.USER_EMAIL] = email
+            prefs[Keys.USER_PHONE] = phone
+            prefs[Keys.EMAIL_VERIFIED] = emailVerified
+            prefs[Keys.PHONE_VERIFIED] = phoneVerified
             prefs[Keys.USER_ROLES] = roles.joinToString(",") { it.wireValue }
-            // Always reset active workspace strictly to the newly authenticated account's role
             prefs[Keys.ACTIVE_WORKSPACE] = defaultWorkspace.wireValue
+        }
+    }
+
+    suspend fun updateAccountProfile(
+        fullName: String,
+        email: String,
+        phone: String,
+        emailVerified: Boolean,
+        phoneVerified: Boolean,
+    ) {
+        context.chahDataStore.edit { prefs ->
+            prefs[Keys.USER_NAME] = fullName
+            prefs[Keys.USER_EMAIL] = email
+            prefs[Keys.USER_PHONE] = phone
+            prefs[Keys.EMAIL_VERIFIED] = emailVerified
+            prefs[Keys.PHONE_VERIFIED] = phoneVerified
         }
     }
 
@@ -129,6 +158,9 @@ class SessionDataStore(private val context: Context) {
             prefs.remove(Keys.USER_ID)
             prefs.remove(Keys.USER_NAME)
             prefs.remove(Keys.USER_EMAIL)
+            prefs.remove(Keys.USER_PHONE)
+            prefs.remove(Keys.EMAIL_VERIFIED)
+            prefs.remove(Keys.PHONE_VERIFIED)
             prefs.remove(Keys.USER_ROLES)
             prefs.remove(Keys.ACTIVE_WORKSPACE)
         }

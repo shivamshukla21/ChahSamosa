@@ -1,13 +1,16 @@
 package com.example
 
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.ChahContainer
+import com.example.data.remote.RazorpayCheckoutBridge
 import com.example.domain.model.AppRole
 import com.example.ui.auth.AuthScreen
 import com.example.ui.customer.CustomerWorkspaceShell
@@ -18,13 +21,15 @@ import com.example.ui.viewmodel.AppSessionViewModel
 import com.example.ui.viewmodel.CustomerViewModel
 import com.example.ui.viewmodel.OpsViewModel
 import com.example.ui.viewmodel.VendorViewModel
+import com.razorpay.PaymentData
+import com.razorpay.PaymentResultWithDataListener
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val container = ChahContainer(applicationContext)
+        val container = ChahContainer.getInstance(applicationContext)
 
         setContent {
             ChahSamosaTheme {
@@ -46,27 +51,38 @@ class MainActivity : ComponentActivity() {
                 val selectedZoneId by sessionVm.selectedZoneId.collectAsStateWithLifecycle()
 
                 val activeSession = session
+                LaunchedEffect(activeSession?.userId) {
+                    Log.d("ChahAuth", "Session state changed: userId=${activeSession?.userId}, workspace=${activeSession?.activeWorkspace}")
+                    if (activeSession != null) {
+                        sessionVm.refreshAccountProfile(forceRefresh = false)
+                    } else {
+                        customerVm.clearSessionState()
+                        vendorVm.clearSessionState()
+                        opsVm.clearSessionState()
+                    }
+                }
+
                 if (activeSession == null) {
                     AuthScreen(
-                        isLoading = sessionUiState.isAuthBusy,
+                        isMobileAuthBusy = sessionUiState.isMobileAuthBusy,
+                        isGoogleAuthBusy = sessionUiState.isGoogleAuthBusy,
                         error = sessionUiState.authError,
+                        bootstrapError = sessionUiState.bootstrapError,
                         otpBusy = sessionUiState.otpBusy,
                         otpSent = sessionUiState.otpSent,
                         otpMessage = sessionUiState.otpMessage,
-                        verifiedToken = sessionUiState.verifiedToken,
-                        verifiedTarget = sessionUiState.verifiedTarget,
+                        otpIsExistingUser = sessionUiState.otpIsExistingUser,
                         isBackendConfigured = sessionVm.isBackendConfigured,
                         configuredBaseUrl = sessionVm.configuredBaseUrl,
                         isGoogleSignInConfigured = sessionVm.isGoogleSignInConfigured,
                         googleWebClientId = sessionVm.googleWebClientId,
-                        onLogin = sessionVm::login,
-                        onRegister = sessionVm::register,
-                        onSendOtp = sessionVm::sendOtp,
-                        onVerifyOtp = sessionVm::verifyOtp,
+                        onSendMobileOtp = sessionVm::sendAuthMobileOtp,
+                        onVerifyMobileOtpAndSignIn = sessionVm::verifyMobileOtpAndSignIn,
                         onResetOtp = sessionVm::resetOtpState,
                         onGoogleSignIn = sessionVm::signInWithGoogle,
                         onAuthValidationError = sessionVm::reportAuthError,
                         onClearError = sessionVm::clearAuthError,
+                        onRetryBootstrap = { sessionVm.refreshBootstrap(forceRefresh = true) },
                     )
                 } else {
                     // Strictly separate role workspaces — dedicated shells, nav bars, screens, and ViewModels
@@ -80,17 +96,24 @@ class MainActivity : ComponentActivity() {
                             configuredBaseUrl = sessionVm.configuredBaseUrl,
                             customerViewModel = customerVm,
                             onSelectZone = sessionVm::selectZone,
+                            onSendContactOtp = sessionVm::sendProfileContactOtp,
+                            onVerifyAndLinkContact = sessionVm::verifyAndLinkProfileContact,
                             onSwitchWorkspace = sessionVm::switchWorkspace,
                             onLoadSessions = sessionVm::loadActiveSessions,
                             onRevokeSession = sessionVm::revokeSession,
                             onLogout = sessionVm::logout,
+                            onDeleteAccount = sessionVm::deleteAccount,
                         )
                         AppRole.VENDOR -> VendorWorkspaceShell(
                             session = activeSession,
+                            sessionUiState = sessionUiState,
                             zones = sessionUiState.bootstrap?.zones.orEmpty(),
                             vendorViewModel = vendorVm,
+                            onSendContactOtp = sessionVm::sendProfileContactOtp,
+                            onVerifyAndLinkContact = sessionVm::verifyAndLinkProfileContact,
                             onSwitchWorkspace = sessionVm::switchWorkspace,
                             onLogout = sessionVm::logout,
+                            onDeleteAccount = sessionVm::deleteAccount,
                         )
                         AppRole.OPS_ADMIN -> OpsWorkspaceShell(
                             session = activeSession,
@@ -102,5 +125,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onPaymentSuccess(razorpayPaymentID: String?, paymentData: PaymentData?) {
+        RazorpayCheckoutBridge.dispatchSuccess(razorpayPaymentID, paymentData)
+    }
+
+    override fun onPaymentError(code: Int, response: String?, paymentData: PaymentData?) {
+        RazorpayCheckoutBridge.dispatchError(code, response)
     }
 }

@@ -1,4 +1,5 @@
 import { constantTimeEqual, getIstDateKey, getIstMonthKey, haversineMeters, hmacSha256Hex } from './crypto';
+import { ensureRazorpayPaymentCaptured } from './razorpay';
 import { AppHttpError, type Env, type PipelineContext, type PipelineStepRow, type StepTrace } from './types';
 
 interface ServiceHandler {
@@ -136,7 +137,8 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         }
 
         const menuRow = await ctx.env.DB.prepare(
-          `SELECT id, name, price_paise, stock_qty FROM menu_items WHERE id = ? AND vendor_id = ? AND is_available = 1`,
+          `SELECT id, name, price_paise, stock_qty FROM menu_items
+           WHERE id = ? AND vendor_id = ? AND is_available = 1 AND is_available_today = 1`,
         )
           .bind(item.menuItemId, vendorId)
           .first<{ id: string; name: string; price_paise: number; stock_qty: number }>();
@@ -204,19 +206,21 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
     async execute(ctx, config) {
       const vendor = ctx.state.vendor as Record<string, unknown>;
       const grossPaise = Number(ctx.state.grossPaise ?? 0);
-      const paymentMethod = String(ctx.payload.paymentMethod ?? 'CHAH_WALLET');
+      const paymentMethod = String(ctx.payload.paymentMethod ?? 'RAZORPAY').toUpperCase();
+      const redeemChahCoins = Boolean(ctx.payload.redeemChahCoins);
       const customerVpa = String(ctx.payload.customerVpa ?? '').trim().toLowerCase();
       const todayIst = getIstDateKey();
+      const now = Date.now();
 
       // Anti-fraud: block vendor self-orders & VPA collusion
       if (config.enforceSelfOrderBlock !== false) {
         const userRow = await ctx.env.DB.prepare(`SELECT phone_hash FROM users WHERE id = ?`)
           .bind(ctx.userId)
-          .first<{ phone_hash: string }>();
+          .first<{ phone_hash: string | null }>();
 
         if (
           String(vendor.owner_user_id) === ctx.userId ||
-          (userRow && userRow.phone_hash === String(vendor.owner_phone_hash)) ||
+          (Boolean(userRow?.phone_hash) && userRow?.phone_hash === String(vendor.owner_phone_hash)) ||
           (customerVpa && customerVpa === String(vendor.payout_vpa).toLowerCase())
         ) {
           throw new AppHttpError(
@@ -228,57 +232,81 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         }
       }
 
+      // Load customer ChahPass membership + ChahCoins balance + prior order history at this Tapri
+      const [walletRow, priorVendorOrdersRow, visitsRow] = await Promise.all([
+        ctx.env.DB.prepare(`SELECT chahcoins_balance, chahpass_expires_at FROM wallets WHERE user_id = ? LIMIT 1`)
+          .bind(ctx.userId)
+          .first<{ chahcoins_balance: number; chahpass_expires_at: number }>(),
+        ctx.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM orders
+           WHERE customer_id = ? AND vendor_id = ? AND status != 'CANCELLED'`,
+        )
+          .bind(ctx.userId, String(vendor.id))
+          .first<{ cnt: number }>(),
+        ctx.env.DB.prepare(
+          `SELECT COUNT(*) AS cnt FROM orders
+           WHERE customer_id = ? AND vendor_id = ? AND settlement_date = ? AND instant_discount_paise > 0`,
+        )
+          .bind(ctx.userId, String(vendor.id), todayIst)
+          .first<{ cnt: number }>(),
+      ]);
+
       // Max 2 discounted visits per user per vendor per day
       const maxVisits = Number(ctx.rules.max_discounted_visits_per_vendor_day ?? '2');
-      const visitsRow = await ctx.env.DB.prepare(
-        `SELECT COUNT(*) AS cnt FROM orders
-         WHERE customer_id = ? AND vendor_id = ? AND settlement_date = ? AND instant_discount_paise > 0`,
-      )
-        .bind(ctx.userId, String(vendor.id), todayIst)
-        .first<{ cnt: number }>();
-
       const discountEligible = (visitsRow?.cnt ?? 0) < maxVisits && String(vendor.bypass_flag_status) !== 'FLAGGED_BYPASS';
-      const instantBps =
-        paymentMethod === 'CHAH_WALLET'
-          ? Number(ctx.rules.instant_cashback_wallet_bps ?? '300')
-          : Number(ctx.rules.instant_cashback_razorpay_bps ?? '200');
-      const instantDiscountPaise = discountEligible ? Math.round((grossPaise * instantBps) / 10_000) : 0;
 
-      // Minimum ₹30 for ChahCoins & Leaderboard points
-      const minPointsPaise = Number(ctx.rules.min_order_paise_for_points ?? '3000');
+      // ChahPass Active Benefit (₹5 instant off on orders ≥ ₹25, funded from membership pool)
+      const isChahPassActive = Number(walletRow?.chahpass_expires_at ?? 0) > now;
+      const chahPassBenefitPaise =
+        discountEligible && isChahPassActive && grossPaise >= 2500
+          ? Number(ctx.rules.chahpass_per_order_discount_paise ?? '500')
+          : 0;
+
+      // ChahCoins Loyalty Redemption (1 ChahCoin = ₹1 = 100 paise, up to 20% of order)
+      let chahCoinsRedeemed = 0;
+      if (redeemChahCoins && (walletRow?.chahcoins_balance ?? 0) > 0 && grossPaise >= 2000) {
+        const maxRedeemPct = Number(ctx.rules.chahcoins_redeem_max_pct ?? '20');
+        const maxCoinsByPct = Math.floor(((grossPaise * maxRedeemPct) / 100) / 100);
+        const maxCoinsLeavingMinPay = Math.max(0, Math.floor((grossPaise - chahPassBenefitPaise - 100) / 100));
+        chahCoinsRedeemed = Math.max(0, Math.min(walletRow?.chahcoins_balance ?? 0, maxCoinsByPct, maxCoinsLeavingMinPay));
+      }
+      const chahCoinsDiscountPaise = chahCoinsRedeemed * 100;
+      const instantDiscountPaise = Math.min(grossPaise - 100, chahPassBenefitPaise + chahCoinsDiscountPaise);
+
+      // Minimum ₹25 for earning fresh ChahCoins & Leaderboard points
+      const minPointsPaise = Number(ctx.rules.min_order_paise_for_points ?? '2500');
       const chahCoinsBps = Number(ctx.rules.chahcoins_reward_bps ?? '250');
       const chahCoinsEarned =
         grossPaise >= minPointsPaise ? Math.max(1, Math.round(((grossPaise * chahCoinsBps) / 10_000) / 100)) : 0;
 
-      // Progressive daily vendor commission slab (8% -> 5% -> 2%, or 0% if Golden Kulhad reward active!)
-      const now = Date.now();
+      // Anti-Bypass Vendor-Friendly Commission:
+      // - New customer discovery order at this Tapri: 8%
+      // - Repeat customer order at same Tapri: 2% low-friction fee (stops vendor UPI bypass!)
+      // - Golden Kulhad reward active: 0%
       const currentDailyCount = String(vendor.daily_count_date) === todayIst ? Number(vendor.daily_order_count ?? 0) : 0;
       const nextOrderIndex = currentDailyCount + 1;
-      let commissionSlabBps = 800;
+      const isRepeatCustomerAtVendor = (priorVendorOrdersRow?.cnt ?? 0) > 0;
+      let commissionSlabBps = isRepeatCustomerAtVendor
+        ? Number(ctx.rules.repeat_order_commission_bps ?? '200')
+        : Number(ctx.rules.discovery_order_commission_bps ?? '800');
 
       if (Number(vendor.zero_commission_until ?? 0) > now) {
         commissionSlabBps = 0;
-      } else {
-        const slabs = JSON.parse(ctx.rules.commission_slabs_json ?? '[{"maxOrders":30,"bps":800},{"maxOrders":75,"bps":500},{"maxOrders":99999,"bps":200}]') as CommissionSlab[];
-        for (const slab of slabs) {
-          if (nextOrderIndex <= slab.maxOrders) {
-            commissionSlabBps = slab.bps;
-            break;
-          }
-        }
       }
 
       const commissionPaise = Math.round((grossPaise * commissionSlabBps) / 10_000);
       const gstOnCommissionPaise = Math.round((commissionPaise * 18) / 100);
       const rewardPoolPaise = Math.round((grossPaise * Number(ctx.rules.reward_pool_bps ?? '100')) / 10_000);
-      const payableByCustomerPaise = Math.max(0, grossPaise - instantDiscountPaise);
-      const gatewayFeePaise = paymentMethod === 'RAZORPAY' ? Math.round((payableByCustomerPaise * 236) / 10_000) : 0;
+      const payableByCustomerPaise = Math.max(100, grossPaise - instantDiscountPaise);
+      // UPI Intent orders under ₹2,000 carry 0% MDR
+      const gatewayFeePaise = paymentMethod === 'RAZORPAY' && payableByCustomerPaise >= 200_000 ? Math.round((payableByCustomerPaise * 200) / 10_000) : 0;
       const vendorNetPayablePaise = Math.max(0, grossPaise - commissionPaise - gstOnCommissionPaise);
-      const platformNetProfitPaise = commissionPaise - instantDiscountPaise - rewardPoolPaise - gatewayFeePaise;
+      const platformNetProfitPaise = commissionPaise - chahPassBenefitPaise - rewardPoolPaise - gatewayFeePaise;
 
       ctx.state.pricing = {
         grossPaise,
         instantDiscountPaise,
+        chahCoinsRedeemed,
         payableByCustomerPaise,
         chahCoinsEarned,
         commissionSlabBps,
@@ -294,92 +322,77 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
     },
   },
 
-  // Step 4: Atomic ChahWallet paise debit OR Razorpay HMAC-SHA256 verification
+  // Step 4: Direct Razorpay UPI HMAC-SHA256 verification + atomic ChahCoins redemption (0% RBI PPI risk)
   RazorpayOrWalletVerify: {
     async execute(ctx) {
-      const paymentMethod = String(ctx.payload.paymentMethod ?? 'CHAH_WALLET');
+      const paymentMethod = String(ctx.payload.paymentMethod ?? 'RAZORPAY').toUpperCase();
       const pricing = ctx.state.pricing as Record<string, number>;
-      const amountToChargePaise = pricing.payableByCustomerPaise;
+      const chahCoinsRedeemed = Number(pricing.chahCoinsRedeemed ?? 0);
       const now = Date.now();
 
       if (paymentMethod === 'CHAH_WALLET') {
-        const res = await ctx.env.DB.prepare(
-          `UPDATE wallets SET balance_paise = balance_paise - ?, updated_at = ?
-           WHERE user_id = ? AND balance_paise >= ?`,
-        )
-          .bind(amountToChargePaise, now, ctx.userId, amountToChargePaise)
-          .run();
-
-        if (!res.meta.changes || res.meta.changes === 0) {
-          throw new AppHttpError(
-            402,
-            'INSUFFICIENT_WALLET_BALANCE',
-            'Insufficient ChahWallet Balance',
-            `Need ₹${(amountToChargePaise / 100).toFixed(2)} in ChahWallet. Top up ₹300+ for ₹0-fee 1-second checkout.`,
-          );
-        }
-
-        await ctx.env.DB.prepare(
-          `INSERT INTO wallet_ledger_entries
-           (id, user_id, idempotency_key, entry_type, delta_paise, delta_chahcoins, reference_id, description, created_at)
-           VALUES (?, ?, ?, 'ORDER_DEBIT', ?, ?, ?, ?, ?)`,
-        )
-          .bind(
-            `wle_${crypto.randomUUID().slice(0, 12)}`,
-            ctx.userId,
-            `debit_${ctx.idempotencyKey}`,
-            -amountToChargePaise,
-            pricing.chahCoinsEarned,
-            ctx.idempotencyKey,
-            'ChahSamosa Counter Order (3% Instant Saved)',
-            now,
-          )
-          .run();
-
-        ctx.state.walletDebitedPaise = amountToChargePaise;
-        return;
+        throw new AppHttpError(
+          410,
+          'WALLET_CASH_DISABLED',
+          'Pay Directly via UPI + ChahPass',
+          'For 100% RBI compliance, cash wallet loads are replaced with 0%-fee Razorpay UPI + ChahPass & ChahCoins discounts.',
+        );
       }
 
-      if (paymentMethod === 'RAZORPAY') {
-        const razorpayOrderId = String(ctx.payload.razorpayOrderId ?? '');
-        const razorpayPaymentId = String(ctx.payload.razorpayPaymentId ?? '');
-        const razorpaySignature = String(ctx.payload.razorpaySignature ?? '');
-
-        if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
-          throw new AppHttpError(400, 'MISSING_RAZORPAY_PROOF', 'Payment Verification Required', 'Razorpay order, payment ID, and signature are required.');
-        }
-        const secret = ctx.env.RAZORPAY_KEY_SECRET;
-        if (!secret) {
-          throw new AppHttpError(500, 'RAZORPAY_NOT_CONFIGURED', 'Payment Gateway Unconfigured', 'Configure RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.');
-        }
-
-        const expected = await hmacSha256Hex(secret, `${razorpayOrderId}|${razorpayPaymentId}`);
-        if (!constantTimeEqual(expected, razorpaySignature)) {
-          throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Payment Verification Failed', 'HMAC-SHA256 payment signature mismatch.');
-        }
-        ctx.state.razorpayOrderId = razorpayOrderId;
-        ctx.state.razorpayPaymentId = razorpayPaymentId;
-        return;
+      if (paymentMethod !== 'RAZORPAY') {
+        throw new AppHttpError(400, 'UNSUPPORTED_PAYMENT_METHOD', 'Unsupported Payment Method', `Payment method ${paymentMethod} is not supported.`);
       }
 
-      throw new AppHttpError(400, 'UNSUPPORTED_PAYMENT_METHOD', 'Unsupported Payment Method', `Payment method ${paymentMethod} is not supported.`);
+      const razorpayOrderId = String(ctx.payload.razorpayOrderId ?? '').trim();
+      const razorpayPaymentId = String(ctx.payload.razorpayPaymentId ?? '').trim();
+      const razorpaySignature = String(ctx.payload.razorpaySignature ?? '').trim();
+
+      if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+        throw new AppHttpError(400, 'MISSING_RAZORPAY_PROOF', 'Payment Verification Required', 'Complete Razorpay UPI Checkout first.');
+      }
+      const secret = ctx.env.RAZORPAY_KEY_SECRET;
+      if (!secret) {
+        throw new AppHttpError(503, 'RAZORPAY_NOT_CONFIGURED', 'Payment Gateway Unconfigured', 'Configure RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.');
+      }
+
+      const expected = await hmacSha256Hex(secret, `${razorpayOrderId}|${razorpayPaymentId}`);
+      if (!constantTimeEqual(expected, razorpaySignature)) {
+        throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Payment Verification Failed', 'HMAC-SHA256 payment signature mismatch.');
+      }
+
+      // Prevent payment proof replay across orders
+      const replay = await ctx.env.DB.prepare(`SELECT id FROM orders WHERE razorpay_payment_id = ? LIMIT 1`)
+        .bind(razorpayPaymentId)
+        .first<{ id: string }>();
+      if (replay) {
+        throw new AppHttpError(409, 'DUPLICATE_PAYMENT_PROOF', 'Payment Already Used', 'This Razorpay payment ID has already been applied to an order.');
+      }
+
+      if (chahCoinsRedeemed > 0) {
+        const coinRes = await ctx.env.DB.prepare(
+          `UPDATE wallets SET chahcoins_balance = chahcoins_balance - ?, updated_at = ?
+           WHERE user_id = ? AND chahcoins_balance >= ?`,
+        )
+          .bind(chahCoinsRedeemed, now, ctx.userId, chahCoinsRedeemed)
+          .run();
+        if (!coinRes.meta.changes || coinRes.meta.changes === 0) {
+          throw new AppHttpError(409, 'INSUFFICIENT_CHAHCOINS', 'ChahCoins Changed', 'Not enough ChahCoins available for redemption. Please retry.');
+        }
+        ctx.state.chahCoinsDebited = chahCoinsRedeemed;
+      }
+
+      // Auto-capture Razorpay payment if still in 'authorized' state so instant refunds never fail with 400
+      await ensureRazorpayPaymentCaptured(ctx.env, razorpayPaymentId).catch(() => null);
+
+      ctx.state.razorpayOrderId = razorpayOrderId;
+      ctx.state.razorpayPaymentId = razorpayPaymentId;
     },
     async compensate(ctx) {
-      const debited = Number(ctx.state.walletDebitedPaise ?? 0);
-      if (debited > 0) {
-        const now = Date.now();
-        await ctx.env.DB.batch([
-          ctx.env.DB.prepare(`UPDATE wallets SET balance_paise = balance_paise + ?, updated_at = ? WHERE user_id = ?`).bind(
-            debited,
-            now,
-            ctx.userId,
-          ),
-          ctx.env.DB.prepare(
-            `INSERT OR IGNORE INTO wallet_ledger_entries
-             (id, user_id, idempotency_key, entry_type, delta_paise, delta_chahcoins, reference_id, description, created_at)
-             VALUES (?, ?, ?, 'REFUND', ?, 0, ?, 'Automatic Saga Rollback Refund', ?)`,
-          ).bind(`wle_${crypto.randomUUID().slice(0, 12)}`, ctx.userId, `refund_${ctx.idempotencyKey}`, debited, ctx.idempotencyKey, now),
-        ]);
+      const coins = Number(ctx.state.chahCoinsDebited ?? 0);
+      if (coins > 0) {
+        await ctx.env.DB.prepare(`UPDATE wallets SET chahcoins_balance = chahcoins_balance + ?, updated_at = ? WHERE user_id = ?`)
+          .bind(coins, Date.now(), ctx.userId)
+          .run();
       }
     },
   },
@@ -410,10 +423,11 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
           `INSERT INTO orders
            (id, idempotency_key, customer_id, vendor_id, zone_id, order_mode, token_code, status,
             payment_method, payment_status, razorpay_order_id, razorpay_payment_id, customer_vpa,
-            gross_paise, instant_discount_paise, chahcoins_earned, commission_slab_bps,
+            gross_paise, instant_discount_paise, chahcoins_earned, chahcoins_redeemed, commission_slab_bps,
             commission_paise, gst_on_commission_paise, reward_pool_paise, gateway_fee_paise,
-            vendor_net_payable_paise, platform_net_profit_paise, settlement_date, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?, 'PAID', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            vendor_net_payable_paise, platform_net_profit_paise, settlement_date,
+            pickup_lat, pickup_lng, pickup_address, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?, 'PAID', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).bind(
           orderId,
           ctx.idempotencyKey,
@@ -422,13 +436,14 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
           String(vendor.zone_id),
           String(ctx.state.effectiveOrderMode ?? 'PREORDER'),
           tokenCode,
-          String(ctx.payload.paymentMethod ?? 'CHAH_WALLET'),
+          'RAZORPAY',
           (ctx.state.razorpayOrderId as string | undefined) ?? null,
           (ctx.state.razorpayPaymentId as string | undefined) ?? null,
           String(ctx.payload.customerVpa ?? '') || null,
           Number(pricing.grossPaise),
           Number(pricing.instantDiscountPaise),
           Number(pricing.chahCoinsEarned),
+          Number(pricing.chahCoinsRedeemed ?? 0),
           Number(pricing.commissionSlabBps),
           Number(pricing.commissionPaise),
           Number(pricing.gstOnCommissionPaise),
@@ -437,6 +452,9 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
           Number(pricing.vendorNetPayablePaise),
           Number(pricing.platformNetProfitPaise),
           String(pricing.settlementDate),
+          Number(vendor.lat ?? 0),
+          Number(vendor.lng ?? 0),
+          String(vendor.address ?? ''),
           now,
           now,
         ),
@@ -548,10 +566,11 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
             status: 'NEW',
             customerName: ctx.userName.split(' ')[0] || 'Customer',
             grossPaise: Number(pricing.grossPaise),
+            paidPaise: Number(pricing.payableByCustomerPaise ?? pricing.grossPaise),
             createdAt: now,
           });
 
-          if (config.sendEmail && ctx.env.RESEND_API_KEY && ctx.env.RESEND_FROM_EMAIL) {
+          if (config.sendEmail && ctx.env.RESEND_API_KEY) {
             const resp = await fetch('https://api.resend.com/emails', {
               method: 'POST',
               headers: {
@@ -559,7 +578,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify({
-                from: ctx.env.RESEND_FROM_EMAIL,
+                from: ctx.env.RESEND_FROM_EMAIL || 'ChahSamosa <onboarding@resend.dev>',
                 to: [ctx.userEmail],
                 subject: `ChahSamosa Pickup Token #${tokenCode} — ${String(vendor.name)}`,
                 html: `<h2>Token #${tokenCode} Confirmed!</h2>
@@ -579,66 +598,15 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
     },
   },
 
-  // ChahWallet Top-up + Vendor ₹20 Onboarding Bonus (FAIL-CLOSED: requires verified Razorpay payment)
+  // Cash wallet top-up retired to keep 0% RBI PPI compliance risk — use ChahPass Membership (/api/v1/chahpass/activate)
   WalletTopupCredit: {
-    async execute(ctx, config) {
-      const amountPaise = Math.floor(Number(ctx.payload.amountPaise ?? 0));
-      const minTopup = Number(config.minTopupPaise ?? 10000);
-      if (amountPaise < minTopup || amountPaise > 500_000) {
-        throw new AppHttpError(400, 'INVALID_TOPUP_AMOUNT', 'Invalid Top-Up Amount', 'Top-up must be between ₹100 and ₹5,000.');
-      }
-
-      // Fail-closed: NEVER credit wallet without configured Razorpay secrets & verified HMAC-SHA256 payment proof
-      if (!ctx.env.RAZORPAY_KEY_ID || !ctx.env.RAZORPAY_KEY_SECRET) {
-        throw new AppHttpError(
-          503,
-          'RAZORPAY_UNCONFIGURED',
-          'Payment Gateway Not Configured',
-          'Wallet top-ups require live Razorpay verification. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.',
-        );
-      }
-
-      const rzpOrderId = String(ctx.payload.razorpayOrderId ?? '').trim();
-      const rzpPaymentId = String(ctx.payload.razorpayPaymentId ?? '').trim();
-      const rzpSignature = String(ctx.payload.razorpaySignature ?? '').trim();
-      if (!rzpOrderId || !rzpPaymentId || !rzpSignature) {
-        throw new AppHttpError(
-          400,
-          'MISSING_RAZORPAY_PROOF',
-          'Payment Verification Required',
-          'Complete UPI/Card payment via Razorpay Checkout first. Missing order ID, payment ID, or signature.',
-        );
-      }
-
-      const expected = await hmacSha256Hex(ctx.env.RAZORPAY_KEY_SECRET, `${rzpOrderId}|${rzpPaymentId}`);
-      if (!constantTimeEqual(expected, rzpSignature)) {
-        throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Top-Up Verification Failed', 'Invalid Razorpay HMAC-SHA256 signature.');
-      }
-
-      // Prevent payment replay: verify this razorpayPaymentId has never been credited before
-      const alreadyCredited = await ctx.env.DB.prepare(
-        `SELECT id FROM wallet_ledger_entries WHERE idempotency_key = ? LIMIT 1`,
-      )
-        .bind(`topup_rzp_${rzpPaymentId}`)
-        .first<{ id: string }>();
-      if (alreadyCredited) {
-        throw new AppHttpError(409, 'DUPLICATE_PAYMENT_PROOF', 'Payment Already Credited', 'This Razorpay payment has already been credited to ChahWallet.');
-      }
-
-      const now = Date.now();
-      await ctx.env.DB.batch([
-        ctx.env.DB.prepare(
-          `INSERT INTO wallets (user_id, balance_paise, chahcoins_balance, streak_count, updated_at)
-           VALUES (?, ?, 0, 0, ?)
-           ON CONFLICT (user_id) DO UPDATE SET balance_paise = balance_paise + excluded.balance_paise, updated_at = excluded.updated_at`,
-        ).bind(ctx.userId, amountPaise, now),
-        ctx.env.DB.prepare(
-          `INSERT INTO wallet_ledger_entries
-           (id, user_id, idempotency_key, entry_type, delta_paise, delta_chahcoins, reference_id, description, created_at)
-           VALUES (?, ?, ?, 'TOPUP', ?, 0, ?, 'ChahWallet Verified UPI Top-Up', ?)`,
-        ).bind(`wle_${crypto.randomUUID().slice(0, 12)}`, ctx.userId, `topup_rzp_${rzpPaymentId}`, amountPaise, rzpPaymentId, now),
-      ]);
-      ctx.state.topupAmountPaise = amountPaise;
+    async execute() {
+      throw new AppHttpError(
+        410,
+        'WALLET_CASH_DISABLED',
+        'Use ChahPass Membership Instead',
+        'Cash wallet loads are disabled for 0% RBI PPI compliance risk. Activate ChahPass (₹99/month) via Direct UPI for ₹5 off every order.',
+      );
     },
   },
 

@@ -17,6 +17,8 @@ data class VendorBoardEvent(
     val status: String? = null,
     val message: String? = null,
     val vendorId: String? = null,
+    val paidPaise: Int? = null,
+    val grossPaise: Int? = null,
 )
 
 class VendorBoardWebSocketClient(
@@ -49,6 +51,8 @@ class VendorBoardWebSocketClient(
                                 status = json.optString("status").ifBlank { null },
                                 message = json.optString("message").ifBlank { null },
                                 vendorId = json.optString("vendorId").ifBlank { vendorId },
+                                paidPaise = if (json.has("paidPaise")) json.optInt("paidPaise") else null,
+                                grossPaise = if (json.has("grossPaise")) json.optInt("grossPaise") else null,
                             ),
                         )
                     }

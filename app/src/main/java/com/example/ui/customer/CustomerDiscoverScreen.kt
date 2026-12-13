@@ -1,6 +1,8 @@
 package com.example.ui.customer
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -28,7 +30,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Directions
 import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
@@ -45,6 +49,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -57,11 +62,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.domain.model.AppRole
 import com.example.domain.model.BootstrapConfig
@@ -70,11 +78,21 @@ import com.example.domain.model.TapriVendor
 import com.example.domain.model.UserSessionProfile
 import com.example.domain.model.formatRupees
 import com.example.ui.common.BackendStatusBanner
+import com.example.ui.common.CustomerTapriQrScannerDialog
+import com.example.ui.common.DualVerificationBanner
 import com.example.ui.common.EmptyStateCard
 import com.example.ui.common.ProblemErrorCard
+import com.example.ui.common.VendorBannerImage
 import com.example.ui.common.WorkspaceSwitcherChip
+import com.example.ui.common.calculateDistanceMeters
+import com.example.ui.common.formatDistanceLabel
+import com.example.ui.common.openTapriInGoogleMaps
 import com.example.ui.theme.CurrencyMonoStyle
+import com.example.ui.vendor.defaultDelhiNcrZones
 import com.example.ui.viewmodel.CustomerUiState
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
 
 @Composable
 fun CustomerDiscoverScreen(
@@ -85,14 +103,45 @@ fun CustomerDiscoverScreen(
     isBackendConfigured: Boolean,
     configuredBaseUrl: String,
     onSelectZone: (String) -> Unit,
+    onSelectPincode: (String?) -> Unit,
     onSelectCategory: (String) -> Unit,
+    onUpdateCustomerLocation: (lat: Double, lng: Double) -> Unit,
     onOpenVendor: (vendorId: String, mode: String) -> Unit,
+    onNavigateToProfile: () -> Unit,
     onRefresh: () -> Unit,
     onSwitchWorkspace: (AppRole) -> Unit,
 ) {
-    val zones = bootstrap?.zones.orEmpty()
-    val activeZone = zones.firstOrNull { it.id == selectedZoneId }
-    val categories = bootstrap?.categories ?: listOf("All", "Combos", "Kulhad Chai", "Hot Samosa", "Snacks")
+    val context = LocalContext.current
+    val zones = bootstrap?.zones?.takeIf { it.isNotEmpty() } ?: defaultDelhiNcrZones()
+    val activeZone = zones.firstOrNull { it.id == selectedZoneId } ?: zones.first()
+    val categories = bootstrap?.categories ?: listOf("All", "Combos", "Kulhad Chai", "Hot Samosa", "Snacks", "Other")
+    var showQrScanner by remember { mutableStateOf(false) }
+
+    @SuppressLint("MissingPermission")
+    fun captureCustomerGps() {
+        val client = LocationServices.getFusedLocationProviderClient(context)
+        val cts = CancellationTokenSource()
+        client.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, cts.token)
+            .addOnSuccessListener { loc ->
+                if (loc != null) {
+                    onUpdateCustomerLocation(loc.latitude, loc.longitude)
+                } else {
+                    client.lastLocation.addOnSuccessListener { last ->
+                        if (last != null) onUpdateCustomerLocation(last.latitude, last.longitude)
+                    }
+                }
+            }
+    }
+
+    val gpsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        if (grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        ) {
+            captureCustomerGps()
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -112,28 +161,48 @@ fun CustomerDiscoverScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Icon(
                             Icons.Rounded.LocationOn,
-                            contentDescription = "Micro-zone",
+                            contentDescription = "Delhi NCR Zone",
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = activeZone?.name ?: "Select Micro-Zone",
+                            text = "${activeZone.name} • Delhi NCR",
                             style = MaterialTheme.typography.titleMedium,
                         )
                     }
                     Text(
-                        text = activeZone?.tagline?.ifBlank { "Verified tapris • zero delivery burn" }
-                            ?: "Hi ${session.fullName.substringBefore(" ")}, grab hot chai & skip the line",
+                        text = activeZone.tagline.ifBlank { "Nearby registered Tapris & food counters" },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     WorkspaceSwitcherChip(
                         activeRole = session.activeWorkspace,
                         availableRoles = session.roles,
                         onSelectRole = onSwitchWorkspace,
                     )
+                    IconButton(
+                        onClick = {
+                            val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                            val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                            if (hasFine || hasCoarse) captureCustomerGps()
+                            else gpsLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                        },
+                        modifier = Modifier.testTag("discover_near_me_button"),
+                    ) {
+                        Icon(
+                            Icons.Rounded.MyLocation,
+                            contentDescription = "Sort nearest tapris by GPS",
+                            tint = if (state.userLat != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(
+                        onClick = { showQrScanner = true },
+                        modifier = Modifier.testTag("discover_scan_qr_button"),
+                    ) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Scan Tapri Counter QR")
+                    }
                     IconButton(
                         onClick = onRefresh,
                         modifier = Modifier.testTag("discover_refresh_button"),
@@ -144,29 +213,60 @@ fun CustomerDiscoverScreen(
             }
         }
 
+        if (!session.isDualVerified) {
+            item {
+                DualVerificationBanner(
+                    session = session,
+                    onVerifyNow = onNavigateToProfile,
+                )
+            }
+        }
+
         if (!isBackendConfigured) {
             item {
                 BackendStatusBanner(isConfigured = false, baseUrl = configuredBaseUrl)
             }
         }
 
-        // Micro-zone horizontal selector
-        if (zones.isNotEmpty()) {
+        // 5 Delhi NCR Zone Chips
+        item {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(zones, key = { it.id }) { zone ->
+                    FilterChip(
+                        selected = zone.id == selectedZoneId,
+                        onClick = { onSelectZone(zone.id) },
+                        label = { Text(zone.name) },
+                        modifier = Modifier.testTag("zone_chip_${zone.id}"),
+                    )
+                }
+            }
+        }
+
+        // Deduplicated Pincode Micro-Division Chips inside active Delhi NCR Zone
+        if (state.pincodes.isNotEmpty()) {
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(zones, key = { it.id }) { zone ->
+                    item {
                         FilterChip(
-                            selected = zone.id == selectedZoneId,
-                            onClick = { onSelectZone(zone.id) },
-                            label = { Text("${zone.name} (${zone.city})") },
-                            modifier = Modifier.testTag("zone_chip_${zone.id}"),
+                            selected = state.selectedPincode == null,
+                            onClick = { onSelectPincode(null) },
+                            label = { Text("All ${activeZone.name} Pincodes") },
+                            modifier = Modifier.testTag("pincode_chip_all"),
+                        )
+                    }
+                    items(state.pincodes, key = { it.pincode }) { pin ->
+                        FilterChip(
+                            selected = state.selectedPincode == pin.pincode,
+                            onClick = { onSelectPincode(pin.pincode) },
+                            label = { Text("${pin.pincode} • ${pin.localityName} (${pin.tapriCount})") },
+                            modifier = Modifier.testTag("pincode_chip_${pin.pincode}"),
                         )
                     }
                 }
             }
         }
 
-        // Editorial Banner + Quick Counter QR Scan CTA
+        // Editorial Banner + Live Camera QR Scan CTA
         item {
             Box(
                 modifier = Modifier
@@ -192,28 +292,25 @@ fun CustomerDiscoverScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = bootstrap?.banners?.firstOrNull()?.title ?: "Piping Hot Combos, Zero Queue",
+                        text = bootstrap?.banners?.firstOrNull()?.title ?: "Nearby Tapris & Street Food",
                         style = MaterialTheme.typography.headlineSmall,
                         color = Color.White,
                     )
                     Text(
                         text = bootstrap?.banners?.firstOrNull()?.subtitle
-                            ?: "Pay via ChahWallet for 3% instant cashback + 2x streaks",
+                            ?: "Discover nearby food counters across Delhi NCR, navigate via Maps, or scan counter QR",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFFDF7F0),
                     )
                     Spacer(Modifier.height(2.dp))
                     Button(
-                        onClick = {
-                            val firstVendorId = state.vendors.firstOrNull()?.id
-                            if (firstVendorId != null) onOpenVendor(firstVendorId, "WALKIN_QR")
-                        },
-                        enabled = state.vendors.isNotEmpty(),
-                        modifier = Modifier.testTag("scan_pay_counter_cta"),
+                        onClick = { showQrScanner = true },
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                        modifier = Modifier.height(48.dp).testTag("scan_pay_counter_cta"),
                     ) {
                         Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Scan & Pay at Tapri")
+                        Text("Scan Counter QR", maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -225,7 +322,7 @@ fun CustomerDiscoverScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(Icons.Rounded.Whatshot, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                        Text("Fresh Batch Frying Now!", style = MaterialTheme.typography.titleMedium)
+                        Text("Fresh Batch Ready Now!", style = MaterialTheme.typography.titleMedium)
                     }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(state.freshBatches, key = { it.id }) { alert ->
@@ -280,27 +377,47 @@ fun CustomerDiscoverScreen(
         } else if (state.vendors.isEmpty()) {
             item {
                 EmptyStateCard(
-                    title = "No Live Tapris in This Zone Yet",
-                    subtitle = "Once your Cloudflare D1 database has active tapris for this micro-zone, live stock and walk-in pre-orders appear here.",
+                    title = "No Live Tapris in ${state.selectedPincode ?: activeZone.name} Yet",
+                    subtitle = "Registered food counters and tapris in this Delhi NCR area will appear here with live menus, pincode tags, and Google Maps directions.",
                     actionLabel = "Refresh Zone",
                     onAction = onRefresh,
                 )
             }
         } else {
             items(state.vendors, key = { it.id }) { vendor ->
+                val distanceLabel = if (state.userLat != null && state.userLng != null && vendor.lat != 0.0 && vendor.lng != 0.0) {
+                    formatDistanceLabel(calculateDistanceMeters(state.userLat, state.userLng, vendor.lat, vendor.lng))
+                } else null
+
                 TapriVendorCard(
                     vendor = vendor,
+                    bannerUrl = vendor.bannerUrl(configuredBaseUrl),
+                    distanceLabel = distanceLabel,
+                    onDirections = { openTapriInGoogleMaps(context, vendor.lat, vendor.lng, vendor.name) },
                     onPreOrder = { onOpenVendor(vendor.id, "PREORDER") },
                     onWalkInPay = { onOpenVendor(vendor.id, "WALKIN_QR") },
                 )
             }
         }
     }
+
+    if (showQrScanner) {
+        CustomerTapriQrScannerDialog(
+            onDismiss = { showQrScanner = false },
+            onTapriQrScanned = { vendorId ->
+                showQrScanner = false
+                onOpenVendor(vendorId, "WALKIN_QR")
+            },
+        )
+    }
 }
 
 @Composable
 private fun TapriVendorCard(
     vendor: TapriVendor,
+    bannerUrl: String?,
+    distanceLabel: String?,
+    onDirections: () -> Unit,
     onPreOrder: () -> Unit,
     onWalkInPay: () -> Unit,
 ) {
@@ -313,17 +430,16 @@ private fun TapriVendorCard(
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
     ) {
         Column {
-            Box(modifier = Modifier.fillMaxWidth().height(126.dp)) {
-                Image(
-                    painter = painterResource(id = R.drawable.img_tapri_counter_1797090946039),
-                    contentDescription = stringResource(R.string.cd_tapri_counter),
-                    contentScale = ContentScale.Crop,
+            Box(modifier = Modifier.fillMaxWidth().height(138.dp)) {
+                VendorBannerImage(
+                    bannerUrl = bannerUrl,
+                    contentDescription = vendor.name,
                     modifier = Modifier.fillMaxSize(),
                 )
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xAA2B1810)))),
+                        .background(Brush.verticalGradient(listOf(Color(0x22000000), Color(0xBB2B1810)))),
                 )
                 Row(
                     modifier = Modifier
@@ -331,12 +447,26 @@ private fun TapriVendorCard(
                         .padding(10.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (vendor.isSponsored) {
-                        Surface(color = MaterialTheme.colorScheme.secondary, shape = CircleShape) {
+                    if (!vendor.isOpen) {
+                        Surface(color = Color(0xFFE65100), shape = CircleShape) {
                             Text(
-                                "HOT BATCH BOOST",
+                                text = "On Break",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    } else if (vendor.pincode.isNotBlank()) {
+                        Surface(color = Color(0xDD2B1810), shape = CircleShape) {
+                            Text(
+                                text = "${vendor.pincode}${if (vendor.localityName.isNotBlank()) " • ${vendor.localityName}" else ""}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             )
                         }
@@ -352,6 +482,8 @@ private fun TapriVendorCard(
                                 "Hygiene ${vendor.hygieneScore}/100",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Color.White,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -365,9 +497,10 @@ private fun TapriVendorCard(
                     verticalAlignment = Alignment.Bottom,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(vendor.name, style = MaterialTheme.typography.titleLarge, color = Color.White)
-                        Text(vendor.specialty, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFDF7F0))
+                        Text(vendor.name, style = MaterialTheme.typography.titleLarge, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(vendor.specialty, style = MaterialTheme.typography.bodySmall, color = Color(0xFFFDF7F0), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    Spacer(Modifier.width(8.dp))
                     Surface(color = Color(0xEE2B1810), shape = RoundedCornerShape(10.dp)) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -375,7 +508,13 @@ private fun TapriVendorCard(
                         ) {
                             Icon(Icons.Rounded.Star, contentDescription = null, tint = Color(0xFFF6B95E), modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(3.dp))
-                            Text("${vendor.rating}", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                            Text(
+                                text = if (vendor.ratingCount > 0) "${"%.1f".format(vendor.rating)} (${vendor.ratingCount})" else "${"%.1f".format(vendor.rating)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -388,40 +527,68 @@ private fun TapriVendorCard(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "${vendor.walkMinutesEstimate} min walk • ${vendor.address}",
+                        text = buildString {
+                            if (distanceLabel != null) append("$distanceLabel away • ")
+                            append(vendor.address)
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "${vendor.totalLiveStock} hot in stock",
+                        text = if (vendor.isOpen) "${vendor.totalLiveStock} in stock" else "Paused",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.tertiary,
+                        color = if (vendor.isOpen) MaterialTheme.colorScheme.tertiary else Color(0xFFE65100),
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
+                        onClick = onDirections,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(48.dp).testTag("vendor_directions_${vendor.id}"),
+                    ) {
+                        Icon(Icons.Rounded.Directions, contentDescription = "Open in Google Maps", modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Maps", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
                         onClick = onWalkInPay,
+                        enabled = vendor.isOpen,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         modifier = Modifier.weight(1f).height(48.dp),
                     ) {
                         Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Walk-In QR")
+                        Spacer(Modifier.width(4.dp))
+                        Text("Walk-In", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     Button(
                         onClick = onPreOrder,
+                        enabled = vendor.isOpen,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         modifier = Modifier.weight(1f).height(48.dp),
                     ) {
                         Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Pre-Order")
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (vendor.isOpen) "Order" else "On Break",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -431,15 +598,19 @@ private fun TapriVendorCard(
 
 @Composable
 fun CustomerTapriMenuScreen(
+    session: UserSessionProfile,
     vendor: TapriVendor,
     state: CustomerUiState,
     bootstrap: BootstrapConfig?,
+    configuredBaseUrl: String,
     onBack: () -> Unit,
+    onNavigateToProfile: () -> Unit,
     onUpdateQty: (MenuItem, Int) -> Unit,
     onSelectOrderMode: (String) -> Unit,
-    onSelectPaymentMethod: (String) -> Unit,
+    onToggleRedeemChahCoins: (Boolean) -> Unit,
     onPlaceOrder: (lat: Double?, lng: Double?) -> Unit,
 ) {
+    val context = LocalContext.current
     var locationGranted by remember { mutableStateOf(false) }
     val locationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -448,13 +619,8 @@ fun CustomerTapriMenuScreen(
             result[Manifest.permission.ACCESS_COARSE_LOCATION] == true
     }
 
-    val instantBps = if (state.paymentMethod == "CHAH_WALLET") {
-        bootstrap?.instantWalletBps ?: 300
-    } else {
-        bootstrap?.instantRazorpayBps ?: 200
-    }
-    val discountPreviewPaise = (state.cartSubtotalPaise * instantBps) / 10_000
-    val payablePaise = (state.cartSubtotalPaise - discountPreviewPaise).coerceAtLeast(0)
+    val discountPreviewPaise = state.totalDiscountPreviewPaise
+    val payablePaise = state.netPayablePaise
     val chahCoinsPreview = if (state.cartSubtotalPaise >= (bootstrap?.minOrderPaiseForPoints ?: 3000)) {
         maxOf(1, ((state.cartSubtotalPaise * (bootstrap?.chahCoinsBps ?: 250)) / 10_000) / 100)
     } else 0
@@ -475,12 +641,20 @@ fun CustomerTapriMenuScreen(
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.cd_back))
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(vendor.name, style = MaterialTheme.typography.titleLarge)
+                Text(vendor.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    "Hygiene ${vendor.hygieneScore}/100 • ${vendor.address}",
+                    "${vendor.pincode.ifBlank { "Delhi NCR" }} • ${vendor.address}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+            }
+            IconButton(
+                onClick = { openTapriInGoogleMaps(context, vendor.lat, vendor.lng, vendor.name) },
+                modifier = Modifier.testTag("menu_directions_button"),
+            ) {
+                Icon(Icons.Rounded.Directions, contentDescription = "Directions in Google Maps", tint = MaterialTheme.colorScheme.primary)
             }
         }
 
@@ -490,11 +664,97 @@ fun CustomerTapriMenuScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(132.dp)
+                        .clip(MaterialTheme.shapes.large),
+                ) {
+                    VendorBannerImage(
+                        bannerUrl = vendor.bannerUrl(configuredBaseUrl),
+                        contentDescription = vendor.name,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xBB2B1810)))),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(color = MaterialTheme.colorScheme.tertiary, shape = CircleShape) {
+                            Text(
+                                text = "Hygiene ${vendor.hygieneScore}/100",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                        Surface(color = Color(0xEE2B1810), shape = CircleShape) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Rounded.Star, contentDescription = null, tint = Color(0xFFF6B95E), modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = if (vendor.ratingCount > 0) "${"%.1f".format(vendor.rating)} (${vendor.ratingCount} ratings)" else "${"%.1f".format(vendor.rating)} ★",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!vendor.isOpen) {
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.medium,
+                        color = Color(0xFFFFF3E0),
+                        border = BorderStroke(1.dp, Color(0xFFE65100)),
+                    ) {
+                        Text(
+                            text = "This Tapri counter is currently on a short break and not accepting new orders.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFBF360C),
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+            }
+
+            if (!session.isDualVerified) {
+                item {
+                    DualVerificationBanner(
+                        session = session,
+                        onVerifyNow = {
+                            onBack()
+                            onNavigateToProfile()
+                        },
+                    )
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     FilterChip(
                         selected = state.orderMode == "PREORDER",
                         onClick = { onSelectOrderMode("PREORDER") },
-                        label = { Text("Pre-Order (Skip Queue)") },
+                        label = { Text("Pre-Order", maxLines = 1, softWrap = false) },
+                        modifier = Modifier.weight(1f),
                     )
                     FilterChip(
                         selected = state.orderMode == "WALKIN_QR",
@@ -509,7 +769,8 @@ fun CustomerTapriMenuScreen(
                                 )
                             }
                         },
-                        label = { Text("Walk-In Counter QR") },
+                        label = { Text("Walk-In QR", maxLines = 1, softWrap = false) },
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
@@ -553,11 +814,13 @@ fun CustomerTapriMenuScreen(
                                         }
                                     }
                                 }
-                                Text(item.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (item.description.isNotBlank()) {
+                                    Text(item.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text(formatRupees(item.pricePaise), style = CurrencyMonoStyle, color = MaterialTheme.colorScheme.primary)
                                     Text(
-                                        text = if (item.stockQty > 0) "${item.stockQty} left hot" else "Sold out",
+                                        text = if (item.stockQty > 0) "${item.stockQty} left" else "Sold out",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = if (item.stockQty > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
                                     )
@@ -591,7 +854,7 @@ fun CustomerTapriMenuScreen(
             }
         }
 
-        // Sticky Checkout Dock
+        // Sticky Direct Razorpay UPI Checkout Dock (0% MDR • Route Split • ChahPass • ChahCoins)
         if (state.cartItemCount > 0) {
             Surface(
                 tonalElevation = 8.dp,
@@ -604,27 +867,73 @@ fun CustomerTapriMenuScreen(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = state.paymentMethod == "CHAH_WALLET",
-                            onClick = { onSelectPaymentMethod("CHAH_WALLET") },
-                            label = { Text("ChahWallet (3% + ₹0 Fee)") },
-                            modifier = Modifier.weight(1f).testTag("pay_method_wallet"),
-                        )
-                        FilterChip(
-                            selected = state.paymentMethod == "RAZORPAY",
-                            onClick = { onSelectPaymentMethod("RAZORPAY") },
-                            label = { Text("Razorpay UPI (2%)") },
-                            modifier = Modifier.weight(1f).testTag("pay_method_razorpay"),
-                        )
-                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
                             Text(
-                                "Save ${formatRupees(discountPreviewPaise)} + Earn $chahCoinsPreview ChahCoins",
+                                text = "Direct Razorpay UPI • 0% MDR • Auto-Refund Protected",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                        if (state.wallet.isChahPassActive && state.chahPassDiscountPaise > 0) {
+                            Text(
+                                text = "ChahPass −₹5",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+
+                    if (state.wallet.chahCoinsBalance > 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Redeem ChahCoins (${state.wallet.chahCoinsBalance} available)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                                Text(
+                                    text = if (state.redeemChahCoins && state.chahCoinsRedeemableCount > 0) {
+                                        "Using ${state.chahCoinsRedeemableCount} coins (−₹${state.chahCoinsRedeemableCount} off • max 20%)"
+                                    } else {
+                                        "1 ChahCoin = ₹1 off (up to 20% of order)"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.redeemChahCoins,
+                                onCheckedChange = onToggleRedeemChahCoins,
+                                modifier = Modifier.testTag("redeem_chahcoins_switch"),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = buildString {
+                                    if (discountPreviewPaise > 0) append("Saved ${formatRupees(discountPreviewPaise)} • ")
+                                    append("Earn +$chahCoinsPreview ChahCoins")
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.tertiary,
                             )
@@ -636,11 +945,12 @@ fun CustomerTapriMenuScreen(
                         Button(
                             onClick = {
                                 onPlaceOrder(
-                                    if (locationGranted) vendor.lat else null,
-                                    if (locationGranted) vendor.lng else null,
+                                    state.userLat ?: if (locationGranted) vendor.lat else null,
+                                    state.userLng ?: if (locationGranted) vendor.lng else null,
                                 )
                             },
-                            enabled = !state.checkoutLoading,
+                            enabled = !state.checkoutLoading && session.isDualVerified && vendor.isOpen,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
                             modifier = Modifier
                                 .height(50.dp)
                                 .testTag("checkout_pay_button"),
@@ -652,7 +962,7 @@ fun CustomerTapriMenuScreen(
                                     color = MaterialTheme.colorScheme.onPrimary,
                                 )
                             } else {
-                                Text("Pay & Get Token")
+                                Text("Pay via UPI", maxLines = 1, softWrap = false)
                             }
                         }
                     }

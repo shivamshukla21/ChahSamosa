@@ -1,5 +1,9 @@
 package com.example.ui.customer
 
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -7,11 +11,11 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AccountBalanceWallet
+import androidx.compose.material.icons.outlined.CardMembership
 import androidx.compose.material.icons.outlined.ConfirmationNumber
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.CardMembership
 import androidx.compose.material.icons.rounded.ConfirmationNumber
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Person
@@ -34,11 +38,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.remote.RazorpayCheckoutBridge
 import com.example.domain.model.AppRole
 import com.example.domain.model.BootstrapConfig
 import com.example.domain.model.UserSessionProfile
@@ -53,10 +60,17 @@ private enum class CustomerTab(
 ) {
     DISCOVER(R.string.nav_discover, Icons.Rounded.Explore, Icons.Outlined.Explore, "customer_tab_discover"),
     TOKENS(R.string.nav_tokens, Icons.Rounded.ConfirmationNumber, Icons.Outlined.ConfirmationNumber, "customer_tab_tokens"),
-    WALLET(R.string.nav_wallet, Icons.Rounded.AccountBalanceWallet, Icons.Outlined.AccountBalanceWallet, "customer_tab_wallet"),
+    WALLET(R.string.nav_wallet, Icons.Rounded.CardMembership, Icons.Outlined.CardMembership, "customer_tab_wallet"),
     PROFILE(R.string.nav_profile, Icons.Rounded.Person, Icons.Outlined.Person, "customer_tab_profile"),
 }
 
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+@SuppressLint("UnusedBoxWithConstraintsScope")
 @Composable
 fun CustomerWorkspaceShell(
     session: UserSessionProfile,
@@ -67,11 +81,15 @@ fun CustomerWorkspaceShell(
     configuredBaseUrl: String,
     customerViewModel: CustomerViewModel,
     onSelectZone: (String) -> Unit,
+    onSendContactOtp: (channel: String, target: String) -> Unit,
+    onVerifyAndLinkContact: (channel: String, target: String, otpCode: String) -> Unit,
     onSwitchWorkspace: (AppRole) -> Unit,
-    onLoadSessions: () -> Unit,
+    onLoadSessions: (Boolean) -> Unit,
     onRevokeSession: (String) -> Unit,
     onLogout: () -> Unit,
+    onDeleteAccount: () -> Unit,
 ) {
+    val context = LocalContext.current
     var currentTab by rememberSaveable { mutableStateOf(CustomerTab.DISCOVER) }
     val state by customerViewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -80,9 +98,32 @@ fun CustomerWorkspaceShell(
         customerViewModel.bindCustomerContext(session.userId, selectedZoneId)
     }
 
+    // Native Razorpay UPI Checkout launcher for both Orders & ₹99 ChahPass Membership
+    LaunchedEffect(state.pendingRazorpayLaunch) {
+        val launch = state.pendingRazorpayLaunch ?: return@LaunchedEffect
+        customerViewModel.consumePendingRazorpayLaunch()
+        val activity = context.findActivity()
+        if (activity == null) {
+            customerViewModel.onRazorpayPaymentFailed(launch, -1, "Unable to open Razorpay Checkout Activity.")
+            return@LaunchedEffect
+        }
+        RazorpayCheckoutBridge.launchCheckout(
+            activity = activity,
+            keyId = launch.keyId,
+            razorpayOrderId = launch.razorpayOrderId,
+            amountPaise = launch.amountPaise,
+            description = launch.description,
+            customerEmail = session.email,
+            customerPhone = session.phone,
+            onSuccess = { proof -> customerViewModel.onRazorpayPaymentSuccess(launch, proof) },
+            onError = { code, message -> customerViewModel.onRazorpayPaymentFailed(launch, code, message) },
+        )
+    }
+
     LaunchedEffect(state.lastCreatedTokenCode) {
         if (!state.lastCreatedTokenCode.isNullOrBlank()) {
             currentTab = CustomerTab.TOKENS
+            customerViewModel.consumeLastCreatedToken()
         }
     }
 
@@ -111,7 +152,7 @@ fun CustomerWorkspaceShell(
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
+        val useRail = this.maxWidth >= 600.dp
 
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -130,7 +171,14 @@ fun CustomerWorkspaceShell(
                                         contentDescription = stringResource(tab.labelRes),
                                     )
                                 },
-                                label = { Text(stringResource(tab.labelRes)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(tab.labelRes),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                                 modifier = Modifier.testTag(tab.testTag),
                             )
                         }
@@ -156,7 +204,14 @@ fun CustomerWorkspaceShell(
                                         contentDescription = stringResource(tab.labelRes),
                                     )
                                 },
-                                label = { Text(stringResource(tab.labelRes)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(tab.labelRes),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                                 modifier = Modifier.testTag(tab.testTag),
                             )
                         }
@@ -165,13 +220,16 @@ fun CustomerWorkspaceShell(
 
                 when {
                     state.activeVendor != null -> CustomerTapriMenuScreen(
+                        session = session,
                         vendor = state.activeVendor!!,
                         state = state,
                         bootstrap = bootstrap,
+                        configuredBaseUrl = configuredBaseUrl,
                         onBack = customerViewModel::closeVendorMenu,
+                        onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
                         onUpdateQty = customerViewModel::updateCartItem,
                         onSelectOrderMode = customerViewModel::setOrderMode,
-                        onSelectPaymentMethod = customerViewModel::setPaymentMethod,
+                        onToggleRedeemChahCoins = customerViewModel::setRedeemChahCoins,
                         onPlaceOrder = customerViewModel::placeOrder,
                     )
                     currentTab == CustomerTab.DISCOVER -> CustomerDiscoverScreen(
@@ -182,23 +240,29 @@ fun CustomerWorkspaceShell(
                         isBackendConfigured = isBackendConfigured,
                         configuredBaseUrl = configuredBaseUrl,
                         onSelectZone = onSelectZone,
+                        onSelectPincode = customerViewModel::selectPincode,
                         onSelectCategory = customerViewModel::selectCategory,
+                        onUpdateCustomerLocation = customerViewModel::updateCustomerLocation,
                         onOpenVendor = { id, mode -> customerViewModel.openVendorMenu(id, mode) },
-                        onRefresh = { customerViewModel.refreshDiscovery(selectedZoneId) },
+                        onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
+                        onRefresh = { customerViewModel.refreshDiscovery(selectedZoneId, forceRefresh = true) },
                         onSwitchWorkspace = onSwitchWorkspace,
                     )
                     currentTab == CustomerTab.TOKENS -> CustomerTokensScreen(
                         state = state,
-                        onRefresh = customerViewModel::refreshOrders,
+                        onRefresh = { customerViewModel.refreshOrders(forceRefresh = true) },
                         onReorderVendor = { vendorId -> customerViewModel.openVendorMenu(vendorId, "PREORDER") },
+                        onCancelOrder = customerViewModel::cancelOrder,
+                        onRateOrder = { orderId, food, hygiene -> customerViewModel.rateOrder(orderId, food, hygiene) },
                     )
                     currentTab == CustomerTab.WALLET -> CustomerWalletAndRankScreen(
                         state = state,
+                        isDualVerified = session.isDualVerified,
                         onRefresh = {
-                            customerViewModel.refreshWallet()
-                            customerViewModel.refreshLeaderboard(selectedZoneId)
+                            customerViewModel.refreshWallet(forceRefresh = true)
+                            customerViewModel.refreshLeaderboard(selectedZoneId, forceRefresh = true)
                         },
-                        onTopUp = { amountPaise -> customerViewModel.topUpChahWallet(amountPaise) },
+                        onActivateChahPass = customerViewModel::startChahPassPurchase,
                     )
                     currentTab == CustomerTab.PROFILE -> CustomerProfileAndAiScreen(
                         session = session,
@@ -207,8 +271,11 @@ fun CustomerWorkspaceShell(
                         onLoadSessions = onLoadSessions,
                         onRevokeSession = onRevokeSession,
                         onSendChat = customerViewModel::sendSupportMessage,
+                        onSendContactOtp = onSendContactOtp,
+                        onVerifyAndLinkContact = onVerifyAndLinkContact,
                         onSwitchWorkspace = onSwitchWorkspace,
                         onLogout = onLogout,
+                        onDeleteAccount = onDeleteAccount,
                     )
                 }
             }

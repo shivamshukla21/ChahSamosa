@@ -62,8 +62,11 @@ data class BootstrapResponseDto(
 data class AuthUserDto(
     val id: String,
     val fullName: String,
-    val email: String,
-    val roles: List<String>,
+    val email: String = "",
+    val phone: String = "",
+    val roles: List<String> = emptyList(),
+    val emailVerified: Boolean = false,
+    val phoneVerified: Boolean = false,
 )
 
 @JsonClass(generateAdapter = true)
@@ -76,22 +79,12 @@ data class AuthSessionResponseDto(
 )
 
 @JsonClass(generateAdapter = true)
-data class LoginRequestDto(
-    val email: String,
-    val password: String,
-    val deviceName: String,
-    val previousSessionId: String? = null,
-)
-
-@JsonClass(generateAdapter = true)
-data class RegisterRequestDto(
-    val fullName: String,
-    val email: String,
+data class MobileOtpAuthRequestDto(
     val phone: String,
-    val password: String,
     val role: String,
+    val phoneVerificationToken: String,
+    val fullName: String? = null,
     val deviceName: String,
-    val verificationToken: String? = null,
     val previousSessionId: String? = null,
 )
 
@@ -107,12 +100,15 @@ data class GoogleAuthRequestDto(
 data class OtpSendRequestDto(
     val channel: String,
     val target: String,
+    val role: String? = null,
+    val purpose: String = "AUTH",
 )
 
 @JsonClass(generateAdapter = true)
 data class OtpSendResponseDto(
     val sent: Boolean = false,
-    val channel: String = "EMAIL",
+    val channel: String = "PHONE",
+    val isExistingUser: Boolean = false,
     val expiresInSeconds: Int = 300,
     val message: String = "",
 )
@@ -129,6 +125,19 @@ data class OtpVerifyResponseDto(
     val verified: Boolean = false,
     val verificationToken: String = "",
     val expiresInSeconds: Int = 600,
+)
+
+@JsonClass(generateAdapter = true)
+data class VerifyContactRequestDto(
+    val channel: String,
+    val target: String,
+    val verificationToken: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class VerifyContactResponseDto(
+    val updated: Boolean = false,
+    val user: AuthUserDto,
 )
 
 @JsonClass(generateAdapter = true)
@@ -152,9 +161,31 @@ data class SessionsResponseDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class PincodeValidationResponseDto(
+    val valid: Boolean = true,
+    val pincode: String = "",
+    val zoneId: String = "",
+    val zoneName: String = "",
+    val localityName: String = "",
+    val district: String = "",
+    val source: String = "",
+    val existingTapriCount: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class PincodeMicroDivisionDto(
+    val pincode: String,
+    @Json(name = "zone_id") val zoneId: String = "",
+    @Json(name = "locality_name") val localityName: String = "",
+    @Json(name = "tapri_count") val tapriCount: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
 data class VendorDto(
     val id: String,
     @Json(name = "zone_id") val zoneId: String = "",
+    val pincode: String = "",
+    @Json(name = "locality_name") val localityName: String = "",
     val name: String,
     val specialty: String = "",
     val address: String = "",
@@ -171,6 +202,11 @@ data class VendorDto(
     @Json(name = "free_cup_credits") val freeCupCredits: Int = 0,
     @Json(name = "monthly_cup_milestone_target") val monthlyCupTarget: Int = 250,
     @Json(name = "bypass_flag_status") val bypassFlagStatus: String = "CLEAN",
+    @Json(name = "payout_vpa") val payoutVpa: String = "",
+    @Json(name = "kyc_status") val kycStatus: String = "NOT_SUBMITTED",
+    @Json(name = "razorpay_account_id") val razorpayAccountId: String? = null,
+    @Json(name = "banner_updated_at") val bannerUpdatedAt: Long = 0L,
+    @Json(name = "rating_count") val ratingCount: Int = 0,
 )
 
 @JsonClass(generateAdapter = true)
@@ -189,6 +225,7 @@ data class ZoneVendorsResponseDto(
     val zoneId: String,
     val vendors: List<VendorDto> = emptyList(),
     val freshBatches: List<FreshBatchDto> = emptyList(),
+    val pincodes: List<PincodeMicroDivisionDto> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)
@@ -203,6 +240,8 @@ data class MenuItemDto(
     @Json(name = "is_combo") val isCombo: Int = 0,
     @Json(name = "combo_savings_paise") val comboSavingsPaise: Int = 0,
     @Json(name = "is_available") val isAvailable: Int = 1,
+    @Json(name = "default_daily_qty") val defaultDailyQty: Int = 25,
+    @Json(name = "is_available_today") val isAvailableToday: Int = 1,
 )
 
 @JsonClass(generateAdapter = true)
@@ -220,6 +259,8 @@ data class EngagementRequestDto(
 @JsonClass(generateAdapter = true)
 data class RazorpayOrderRequestDto(
     val amountPaise: Int,
+    val purpose: String = "ORDER",
+    val vendorId: String? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -228,6 +269,55 @@ data class RazorpayOrderResponseDto(
     val amountPaise: Int,
     val currency: String,
     val keyId: String,
+    val routeSplitAttached: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChahPassActivateRequestDto(
+    val razorpayOrderId: String,
+    val razorpayPaymentId: String,
+    val razorpaySignature: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class ChahPassActivateResponseDto(
+    val activated: Boolean = false,
+    val chahPassExpiresAt: Long = 0L,
+    val bonusChahCoins: Int = 25,
+)
+
+@JsonClass(generateAdapter = true)
+data class OrderCancelResponseDto(
+    val cancelled: Boolean = false,
+    val orderId: String = "",
+    val refundId: String? = null,
+    val restoredChahCoins: Int = 0,
+    val message: String = "",
+)
+
+@JsonClass(generateAdapter = true)
+data class OrderRateRequestDto(
+    val foodRating: Int,
+    val hygieneScore: Int,
+    val reviewNote: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class OrderRateResponseDto(
+    val rated: Boolean = true,
+    val orderId: String = "",
+    val vendorId: String = "",
+    val foodRating: Int = 5,
+    val hygieneScore: Int = 90,
+    val vendorAvgRating: Double = 5.0,
+    val vendorAvgHygiene: Int = 90,
+    val vendorRatingCount: Int = 1,
+)
+
+@JsonClass(generateAdapter = true)
+data class DeleteAccountResponseDto(
+    val deleted: Boolean = false,
+    val message: String = "",
 )
 
 @JsonClass(generateAdapter = true)
@@ -284,6 +374,13 @@ data class OrderDto(
     @Json(name = "vendor_net_payable_paise") val vendorNetPayablePaise: Int = 0,
     @Json(name = "receipt_emailed") val receiptEmailed: Int = 0,
     @Json(name = "customer_name") val customerName: String = "",
+    @Json(name = "vendor_lat") val vendorLat: Double = 0.0,
+    @Json(name = "vendor_lng") val vendorLng: Double = 0.0,
+    @Json(name = "chahcoins_redeemed") val chahCoinsRedeemed: Int = 0,
+    @Json(name = "refund_id") val refundId: String? = null,
+    @Json(name = "food_rating") val foodRating: Int? = null,
+    @Json(name = "hygiene_rating") val hygieneRating: Int? = null,
+    @Json(name = "rated_at") val ratedAt: Long? = null,
     @Json(name = "created_at") val createdAt: Long = 0L,
 )
 
@@ -298,6 +395,7 @@ data class WalletDto(
     @Json(name = "chahcoins_balance") val chahCoinsBalance: Int = 0,
     @Json(name = "streak_count") val streakCount: Int = 0,
     @Json(name = "corporate_allowance_paise") val corporateAllowancePaise: Int = 0,
+    @Json(name = "chahpass_expires_at") val chahPassExpiresAt: Long = 0L,
 )
 
 @JsonClass(generateAdapter = true)
@@ -368,12 +466,30 @@ data class PayoutBatchDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class VendorKycDto(
+    @Json(name = "vendor_id") val vendorId: String = "",
+    @Json(name = "legal_name") val legalName: String = "",
+    @Json(name = "pan_masked") val panMasked: String? = null,
+    @Json(name = "pan_verified") val panVerified: Int = 0,
+    @Json(name = "pan_holder_name") val panHolderName: String? = null,
+    @Json(name = "aadhaar_masked") val aadhaarMasked: String? = null,
+    @Json(name = "aadhaar_verified") val aadhaarVerified: Int = 0,
+    @Json(name = "bank_account_last4") val bankAccountLast4: String? = null,
+    @Json(name = "bank_ifsc") val bankIfsc: String? = null,
+    @Json(name = "payout_vpa") val payoutVpa: String = "",
+    @Json(name = "fssai_number") val fssaiNumber: String? = null,
+    @Json(name = "kyc_status") val kycStatus: String = "NOT_SUBMITTED",
+)
+
+@JsonClass(generateAdapter = true)
 data class VendorDashboardResponseDto(
     val vendor: VendorDto,
     val queue: List<OrderDto> = emptyList(),
     val menuItems: List<MenuItemDto> = emptyList(),
     val todaySettlement: TodaySettlementDto? = null,
+    val pendingHoldPaise: Int = 0,
     val payoutBatches: List<PayoutBatchDto> = emptyList(),
+    val kyc: VendorKycDto? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -394,13 +510,31 @@ data class CreateVendorProfileRequestDto(
     val specialty: String,
     val address: String,
     val zoneId: String,
+    val pincode: String,
+    val lat: Double,
+    val lng: Double,
     val payoutVpa: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class UpdateVendorProfileRequestDto(
+    val name: String,
+    val specialty: String,
+    val address: String,
+    val zoneId: String,
+    val pincode: String,
+    val lat: Double,
+    val lng: Double,
+    val payoutVpa: String,
+    val isOpen: Boolean,
 )
 
 @JsonClass(generateAdapter = true)
 data class CreateVendorProfileResponseDto(
     val vendorId: String,
     val zoneId: String,
+    val pincode: String = "",
+    val localityName: String = "",
     val name: String,
 )
 
@@ -411,8 +545,56 @@ data class CreateMenuItemRequestDto(
     val description: String,
     val pricePaise: Int,
     val stockQty: Int,
+    val defaultDailyQty: Int? = null,
+    val isAvailableToday: Boolean = true,
     val isCombo: Boolean = false,
     val comboSavingsPaise: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class UpdateMenuItemRequestDto(
+    val name: String,
+    val category: String,
+    val description: String,
+    val pricePaise: Int,
+    val stockQty: Int,
+    val defaultDailyQty: Int? = null,
+    val isAvailableToday: Boolean = true,
+    val isCombo: Boolean = false,
+    val comboSavingsPaise: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorStatusPatchRequestDto(
+    val isOpen: Boolean,
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorStatusPatchResponseDto(
+    val updated: Boolean = true,
+    val vendorId: String = "",
+    val isOpen: Boolean = true,
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorBannerUploadRequestDto(
+    val mimeType: String,
+    val imageBase64: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorBannerUploadResponseDto(
+    val uploaded: Boolean = true,
+    val vendorId: String = "",
+    val bannerUpdatedAt: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class DailyMenuToggleRequestDto(
+    val mode: String, // OPEN_ALL, CLOSE_ALL, TOGGLE_ITEM
+    val itemId: String? = null,
+    val isAvailableToday: Boolean? = null,
+    val resetStockToDefault: Boolean = false,
 )
 
 @JsonClass(generateAdapter = true)
@@ -422,6 +604,59 @@ data class CreateMenuItemResponseDto(
     val name: String,
     val pricePaise: Int,
     val stockQty: Int,
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorKycResponseDto(
+    val kyc: VendorKycDto,
+)
+
+@JsonClass(generateAdapter = true)
+data class KycPanVerifyRequestDto(
+    val pan: String,
+    val legalName: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class KycPanVerifyResponseDto(
+    val panVerified: Boolean = false,
+    val panMasked: String = "",
+    val panHolderName: String = "",
+    val kycStatus: String = "PARTIAL",
+)
+
+@JsonClass(generateAdapter = true)
+data class KycAadhaarOtpRequestDto(
+    val aadhaarNumber: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class KycAadhaarOtpResponseDto(
+    val otpSent: Boolean = false,
+    val aadhaarMasked: String = "",
+    val message: String = "",
+)
+
+@JsonClass(generateAdapter = true)
+data class KycAadhaarVerifyRequestDto(
+    val otp: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class KycAadhaarVerifyResponseDto(
+    val aadhaarVerified: Boolean = false,
+    val aadhaarMasked: String = "",
+    val verifiedName: String = "",
+    val kycStatus: String = "PARTIAL",
+)
+
+@JsonClass(generateAdapter = true)
+data class KycPayoutPatchRequestDto(
+    val payoutVpa: String,
+    val bankIfsc: String? = null,
+    val bankAccountNumber: String? = null,
+    val fssaiNumber: String? = null,
+    val razorpayAccountId: String? = null,
 )
 
 @JsonClass(generateAdapter = true)

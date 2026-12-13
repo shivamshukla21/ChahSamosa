@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.os.Build
+import android.util.Log
 import com.example.BuildConfig
 import com.example.data.local.CachedOrderEntity
 import com.example.data.local.CachedVendorEntity
@@ -9,12 +10,17 @@ import com.example.data.local.ChahCacheDao
 import com.example.data.local.SessionDataStore
 import com.example.data.remote.BootstrapResponseDto
 import com.example.data.remote.ChahApiService
+import com.example.data.remote.ChahPassActivateRequestDto
 import com.example.data.remote.CreateMenuItemRequestDto
 import com.example.data.remote.CreateVendorProfileRequestDto
 import com.example.data.remote.EngagementRequestDto
 import com.example.data.remote.GoogleAuthRequestDto
-import com.example.data.remote.LoginRequestDto
+import com.example.data.remote.KycAadhaarOtpRequestDto
+import com.example.data.remote.KycAadhaarVerifyRequestDto
+import com.example.data.remote.KycPanVerifyRequestDto
+import com.example.data.remote.KycPayoutPatchRequestDto
 import com.example.data.remote.MenuItemDto
+import com.example.data.remote.MobileOtpAuthRequestDto
 import com.example.data.remote.OrderDto
 import com.example.data.remote.OpsRulesPatchRequestDto
 import com.example.data.remote.OtpSendRequestDto
@@ -24,26 +30,38 @@ import com.example.data.remote.PipelineStepPatchItemDto
 import com.example.data.remote.ProblemDetailDto
 import com.example.data.remote.RazorpayOrderRequestDto
 import com.example.data.remote.RazorpayOrderResponseDto
-import com.example.data.remote.RegisterRequestDto
 import com.example.data.remote.RulePatchItemDto
 import com.example.data.remote.StepTraceDto
 import com.example.data.remote.SupportChatRequestDto
 import com.example.data.remote.TriggerExecuteRequestDto
 import com.example.data.remote.TriggerExecuteResponseDto
+import com.example.data.remote.UpdateMenuItemRequestDto
 import com.example.data.remote.UpdateOrderStatusRequestDto
 import com.example.data.remote.UpdateStockRequestDto
+import com.example.data.remote.UpdateVendorProfileRequestDto
 import com.example.data.remote.VendorBoardWebSocketClient
 import com.example.data.remote.VendorDto
+import com.example.data.remote.VendorKycDto
+import com.example.data.remote.VerifyContactRequestDto
 import com.example.domain.model.ActiveSession
 import com.example.domain.model.ApiResult
 import com.example.domain.model.AppRole
 import com.example.domain.model.BootstrapConfig
+import com.example.domain.model.ChahPassActivationSummary
 import com.example.domain.model.CommissionSlab
 import com.example.domain.model.FreshBatchAlert
 import com.example.domain.model.LeaderboardEntry
 import com.example.domain.model.MenuItem
 import com.example.domain.model.MicroZone
+import com.example.data.remote.DailyMenuToggleRequestDto
+import com.example.data.remote.OrderRateRequestDto
+import com.example.data.remote.VendorBannerUploadRequestDto
+import com.example.data.remote.VendorStatusPatchRequestDto
+import com.example.domain.model.OrderCancelSummary
+import com.example.domain.model.OrderRatingSummary
 import com.example.domain.model.OrderToken
+import com.example.domain.model.PincodeMicroDivision
+import com.example.domain.model.PincodeValidationInfo
 import com.example.domain.model.PipelineStep
 import com.example.domain.model.PipelineTrigger
 import com.example.domain.model.PlatformRuleItem
@@ -55,10 +73,12 @@ import com.example.domain.model.TriggerStepTraceItem
 import com.example.domain.model.UserSessionProfile
 import com.example.domain.model.VendorBypassAlert
 import com.example.domain.model.VendorDashboardData
+import com.example.domain.model.VendorKycInfo
 import com.example.domain.model.VendorLeaderboardEntry
 import com.example.domain.model.VendorPayoutBatch
 import com.example.domain.model.WalletLedgerItem
 import com.example.domain.model.WalletSummary
+import com.example.domain.model.ZoneVendorsBundle
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import java.io.IOException
@@ -140,8 +160,39 @@ class ChahSamosaRepository(
         }
     }
 
-    suspend fun sendOtp(channel: String, target: String): ApiResult<String> = executeCall(
-        call = { api.sendOtp(OtpSendRequestDto(channel = channel, target = target.trim())) },
+    suspend fun sendAuthMobileOtp(
+        phone: String,
+        role: AppRole,
+    ): ApiResult<Pair<String, Boolean>> = executeCall(
+        call = {
+            api.sendOtp(
+                OtpSendRequestDto(
+                    channel = "PHONE",
+                    target = phone.trim(),
+                    role = role.wireValue,
+                    purpose = "AUTH",
+                ),
+            )
+        },
+        mapper = { (it.message.ifBlank { "6-digit SMS OTP sent." }) to it.isExistingUser },
+    )
+
+    suspend fun sendOtp(
+        channel: String,
+        target: String,
+        role: AppRole? = null,
+        purpose: String = "VERIFY_CONTACT",
+    ): ApiResult<String> = executeCall(
+        call = {
+            api.sendOtp(
+                OtpSendRequestDto(
+                    channel = channel,
+                    target = target.trim(),
+                    role = role?.wireValue,
+                    purpose = purpose,
+                ),
+            )
+        },
         mapper = { it.message.ifBlank { "6-digit OTP sent." } },
     )
 
@@ -150,43 +201,25 @@ class ChahSamosaRepository(
         mapper = { it.verificationToken },
     )
 
-    suspend fun login(email: String, password: String): ApiResult<UserSessionProfile> {
-        val prevSid = sessionStore.getSessionId()
-        return executeCall(
-            call = {
-                api.login(
-                    LoginRequestDto(
-                        email = email.trim(),
-                        password = password,
-                        deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".take(60),
-                        previousSessionId = prevSid,
-                    ),
-                )
-            },
-            mapper = { dto -> persistSingleRoleSession(dto) },
-        )
-    }
-
-    suspend fun register(
-        fullName: String,
-        email: String,
+    suspend fun signInWithMobileOtp(
         phone: String,
-        password: String,
         role: AppRole,
-        verificationToken: String? = null,
+        otpCode: String,
+        fullName: String? = null,
     ): ApiResult<UserSessionProfile> {
+        val verifyRes = verifyOtp(channel = "PHONE", target = phone, code = otpCode)
+        if (verifyRes is ApiResult.Error) return verifyRes
+        val verificationToken = (verifyRes as ApiResult.Success).data
         val prevSid = sessionStore.getSessionId()
         return executeCall(
             call = {
-                api.register(
-                    RegisterRequestDto(
-                        fullName = fullName.trim(),
-                        email = email.trim(),
+                api.signInWithMobileOtp(
+                    MobileOtpAuthRequestDto(
                         phone = phone.trim(),
-                        password = password,
                         role = role.wireValue,
+                        phoneVerificationToken = verificationToken,
+                        fullName = fullName?.trim()?.takeIf { it.isNotBlank() },
                         deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".take(60),
-                        verificationToken = verificationToken?.takeIf { it.isNotBlank() },
                         previousSessionId = prevSid,
                     ),
                 )
@@ -212,6 +245,44 @@ class ChahSamosaRepository(
         )
     }
 
+    suspend fun refreshAccountProfile(): ApiResult<Unit> = executeCall(
+        call = { api.getMe() },
+        mapper = { dto ->
+            sessionStore.updateAccountProfile(
+                fullName = dto.fullName,
+                email = dto.email,
+                phone = dto.phone,
+                emailVerified = dto.emailVerified,
+                phoneVerified = dto.phoneVerified,
+            )
+        },
+    )
+
+    suspend fun verifyAccountContact(
+        channel: String,
+        target: String,
+        verificationToken: String,
+    ): ApiResult<Unit> = executeCall(
+        call = {
+            api.verifyAccountContact(
+                VerifyContactRequestDto(
+                    channel = channel,
+                    target = target.trim(),
+                    verificationToken = verificationToken,
+                ),
+            )
+        },
+        mapper = { dto ->
+            sessionStore.updateAccountProfile(
+                fullName = dto.user.fullName,
+                email = dto.user.email,
+                phone = dto.user.phone,
+                emailVerified = dto.user.emailVerified,
+                phoneVerified = dto.user.phoneVerified,
+            )
+        },
+    )
+
     private suspend fun persistSingleRoleSession(dto: com.example.data.remote.AuthSessionResponseDto): UserSessionProfile {
         val rawRoles = dto.user.roles.map { AppRole.fromWire(it) }.ifEmpty { listOf(AppRole.CUSTOMER) }
         val strictRole = when {
@@ -230,12 +301,19 @@ class ChahSamosaRepository(
             userId = dto.user.id,
             fullName = dto.user.fullName,
             email = dto.user.email,
+            phone = dto.user.phone,
+            emailVerified = dto.user.emailVerified,
+            phoneVerified = dto.user.phoneVerified,
             roles = roles,
         )
+        Log.d("ChahAuth", "Session persisted to DataStore: userId=${dto.user.id}, role=$strictRole, emailVerified=${dto.user.emailVerified}, phoneVerified=${dto.user.phoneVerified}")
         return UserSessionProfile(
             userId = dto.user.id,
             fullName = dto.user.fullName,
             email = dto.user.email,
+            phone = dto.user.phone,
+            emailVerified = dto.user.emailVerified,
+            phoneVerified = dto.user.phoneVerified,
             roles = roles,
             sessionId = dto.sessionId,
             activeWorkspace = strictRole,
@@ -250,13 +328,47 @@ class ChahSamosaRepository(
         cacheDao.clearAllCachedWallets()
     }
 
-    suspend fun fetchZoneVendors(zoneId: String): ApiResult<Pair<List<TapriVendor>, List<FreshBatchAlert>>> = executeCall(
-        call = { api.getZoneVendors(zoneId) },
+    suspend fun deleteMyAccount(): ApiResult<String> {
+        val result = executeCall(
+            call = { api.deleteMyAccount() },
+            mapper = { it.message.ifBlank { "Account deleted." } },
+        )
+        if (result is ApiResult.Success) {
+            webSocketClient.disconnect()
+            sessionStore.clearSession()
+            cacheDao.clearAllCachedOrders()
+            cacheDao.clearAllCachedWallets()
+        }
+        return result
+    }
+
+    suspend fun validateNcrPincode(pincode: String, zoneId: String): ApiResult<PincodeValidationInfo> = executeCall(
+        call = { api.validatePincode(pincode = pincode.trim(), zoneId = zoneId) },
+        mapper = { dto ->
+            PincodeValidationInfo(
+                pincode = dto.pincode,
+                zoneId = dto.zoneId,
+                zoneName = dto.zoneName,
+                localityName = dto.localityName,
+                district = dto.district,
+                source = dto.source,
+                existingTapriCount = dto.existingTapriCount,
+            )
+        },
+    )
+
+    suspend fun fetchZoneVendors(
+        zoneId: String,
+        pincode: String? = null,
+    ): ApiResult<ZoneVendorsBundle> = executeCall(
+        call = { api.getZoneVendors(zoneId = zoneId, pincode = pincode?.takeIf { it.length == 6 }) },
         mapper = { dto ->
             val now = System.currentTimeMillis()
             val vendors = dto.vendors.map { it.toDomain(now) }
-            cacheDao.clearVendorsForZone(zoneId)
-            cacheDao.upsertVendors(vendors.map { it.toEntity(now) })
+            if (pincode.isNullOrBlank()) {
+                cacheDao.clearVendorsForZone(zoneId)
+                cacheDao.upsertVendors(vendors.map { it.toEntity(now) })
+            }
             val alerts = dto.freshBatches.map {
                 FreshBatchAlert(
                     id = it.id,
@@ -268,7 +380,15 @@ class ChahSamosaRepository(
                     createdAt = it.createdAt,
                 )
             }
-            vendors to alerts
+            val pincodes = dto.pincodes.map {
+                PincodeMicroDivision(
+                    pincode = it.pincode,
+                    zoneId = it.zoneId,
+                    localityName = it.localityName,
+                    tapriCount = it.tapriCount,
+                )
+            }
+            ZoneVendorsBundle(vendors = vendors, freshBatches = alerts, pincodes = pincodes)
         },
     )
 
@@ -283,9 +403,88 @@ class ChahSamosaRepository(
         runCatching { api.recordEngagement(vendorId, EngagementRequestDto(eventType, distanceMeters)) }
     }
 
-    suspend fun createRazorpayOrder(amountPaise: Int): ApiResult<RazorpayOrderResponseDto> = executeCall(
-        call = { api.createRazorpayOrder(UUID.randomUUID().toString(), RazorpayOrderRequestDto(amountPaise)) },
+    suspend fun createRazorpayOrder(
+        amountPaise: Int,
+        purpose: String = "ORDER",
+        vendorId: String? = null,
+    ): ApiResult<RazorpayOrderResponseDto> = executeCall(
+        call = {
+            api.createRazorpayOrder(
+                UUID.randomUUID().toString(),
+                RazorpayOrderRequestDto(
+                    amountPaise = amountPaise,
+                    purpose = purpose,
+                    vendorId = vendorId,
+                ),
+            )
+        },
         mapper = { it },
+    )
+
+    suspend fun activateChahPass(
+        razorpayOrderId: String,
+        razorpayPaymentId: String,
+        razorpaySignature: String,
+    ): ApiResult<ChahPassActivationSummary> = executeCall(
+        call = {
+            api.activateChahPass(
+                idempotencyKey = UUID.randomUUID().toString(),
+                body = ChahPassActivateRequestDto(
+                    razorpayOrderId = razorpayOrderId,
+                    razorpayPaymentId = razorpayPaymentId,
+                    razorpaySignature = razorpaySignature,
+                ),
+            )
+        },
+        mapper = {
+            ChahPassActivationSummary(
+                activated = it.activated,
+                chahPassExpiresAt = it.chahPassExpiresAt,
+                bonusChahCoins = it.bonusChahCoins,
+            )
+        },
+    )
+
+    suspend fun cancelOrder(orderId: String): ApiResult<OrderCancelSummary> = executeCall(
+        call = { api.cancelOrder(orderId) },
+        mapper = {
+            OrderCancelSummary(
+                cancelled = it.cancelled,
+                orderId = it.orderId.ifBlank { orderId },
+                refundId = it.refundId,
+                restoredChahCoins = it.restoredChahCoins,
+                message = it.message.ifBlank { "Order cancelled." },
+            )
+        },
+    )
+
+    suspend fun rateServedOrder(
+        orderId: String,
+        foodRating: Int,
+        hygieneScore: Int,
+        reviewNote: String? = null,
+    ): ApiResult<OrderRatingSummary> = executeCall(
+        call = {
+            api.rateOrder(
+                orderId = orderId,
+                body = OrderRateRequestDto(
+                    foodRating = foodRating,
+                    hygieneScore = hygieneScore,
+                    reviewNote = reviewNote?.trim()?.takeIf { it.isNotBlank() },
+                ),
+            )
+        },
+        mapper = {
+            OrderRatingSummary(
+                orderId = it.orderId.ifBlank { orderId },
+                vendorId = it.vendorId,
+                foodRating = it.foodRating,
+                hygieneScore = it.hygieneScore,
+                vendorAvgRating = it.vendorAvgRating,
+                vendorAvgHygiene = it.vendorAvgHygiene,
+                vendorRatingCount = it.vendorRatingCount,
+            )
+        },
     )
 
     suspend fun executeCheckoutTrigger(
@@ -295,6 +494,7 @@ class ChahSamosaRepository(
         items: List<Pair<String, Int>>,
         userLat: Double?,
         userLng: Double?,
+        redeemChahCoins: Boolean = false,
         razorpayOrderId: String? = null,
         razorpayPaymentId: String? = null,
         razorpaySignature: String? = null,
@@ -309,6 +509,7 @@ class ChahSamosaRepository(
                         put("vendorId", vendorId)
                         put("orderMode", orderMode)
                         put("paymentMethod", paymentMethod)
+                        put("redeemChahCoins", redeemChahCoins)
                         put("items", items.map { mapOf("menuItemId" to it.first, "qty" to it.second) })
                         if (userLat != null) put("userLat", userLat)
                         if (userLng != null) put("userLng", userLng)
@@ -364,6 +565,7 @@ class ChahSamosaRepository(
                 chahCoinsBalance = dto.wallet.chahCoinsBalance,
                 streakCount = dto.wallet.streakCount,
                 corporateAllowancePaise = dto.wallet.corporateAllowancePaise,
+                chahPassExpiresAt = dto.wallet.chahPassExpiresAt,
             )
             cacheDao.upsertWallet(
                 CachedWalletEntity(
@@ -372,6 +574,7 @@ class ChahSamosaRepository(
                     chahCoinsBalance = summary.chahCoinsBalance,
                     streakCount = summary.streakCount,
                     corporateAllowancePaise = summary.corporateAllowancePaise,
+                    chahPassExpiresAt = summary.chahPassExpiresAt,
                     cachedAt = System.currentTimeMillis(),
                 ),
             )
@@ -422,7 +625,7 @@ class ChahSamosaRepository(
 
     suspend fun revokeDeviceSession(sessionId: String): ApiResult<Unit> = executeCall(
         call = { api.revokeSession(sessionId) },
-        mapper = { Unit },
+        mapper = {},
     )
 
     suspend fun sendAiSupportMessage(message: String, activeOrderId: String?): ApiResult<String> = executeCall(
@@ -435,8 +638,9 @@ class ChahSamosaRepository(
         call = { api.getVendorDashboard() },
         mapper = { dto ->
             val now = System.currentTimeMillis()
+            val vendor = dto.vendor.toDomain(now)
             VendorDashboardData(
-                vendor = dto.vendor.toDomain(now),
+                vendor = vendor,
                 queue = dto.queue.map { it.toDomain() },
                 menuItems = dto.menuItems.map { it.toDomain() },
                 todaySettlement = TodayVendorSettlement(
@@ -446,6 +650,7 @@ class ChahSamosaRepository(
                     bonusPaise = dto.todaySettlement?.bonusPaise ?: 0,
                     netPayablePaise = dto.todaySettlement?.netPayablePaise ?: 0,
                 ),
+                pendingHoldPaise = dto.pendingHoldPaise,
                 payoutBatches = dto.payoutBatches.map {
                     VendorPayoutBatch(
                         batchId = it.batchId,
@@ -461,6 +666,11 @@ class ChahSamosaRepository(
                         status = it.status,
                     )
                 },
+                kyc = dto.kyc?.toDomain() ?: VendorKycInfo(
+                    vendorId = vendor.id,
+                    payoutVpa = vendor.payoutVpa,
+                    kycStatus = vendor.kycStatus,
+                ),
             )
         },
     )
@@ -468,7 +678,7 @@ class ChahSamosaRepository(
     suspend fun updateVendorOrderStatus(orderId: String, nextStatus: String, tokenCode: String? = null): ApiResult<Unit> =
         executeCall(
             call = { api.updateVendorOrderStatus(orderId, UpdateOrderStatusRequestDto(nextStatus, tokenCode)) },
-            mapper = { Unit },
+            mapper = {},
         )
 
     suspend fun createVendorProfile(
@@ -476,6 +686,9 @@ class ChahSamosaRepository(
         specialty: String,
         address: String,
         zoneId: String,
+        pincode: String,
+        lat: Double,
+        lng: Double,
         payoutVpa: String,
     ): ApiResult<String> = executeCall(
         call = {
@@ -485,11 +698,72 @@ class ChahSamosaRepository(
                     specialty = specialty.trim(),
                     address = address.trim(),
                     zoneId = zoneId,
+                    pincode = pincode.trim(),
+                    lat = lat,
+                    lng = lng,
                     payoutVpa = payoutVpa.trim(),
                 ),
             )
         },
         mapper = { it.vendorId },
+    )
+
+    suspend fun updateVendorProfile(
+        name: String,
+        specialty: String,
+        address: String,
+        zoneId: String,
+        pincode: String,
+        lat: Double,
+        lng: Double,
+        payoutVpa: String,
+        isOpen: Boolean,
+    ): ApiResult<Unit> = executeCall(
+        call = {
+            api.updateVendorProfile(
+                UpdateVendorProfileRequestDto(
+                    name = name.trim(),
+                    specialty = specialty.trim(),
+                    address = address.trim(),
+                    zoneId = zoneId,
+                    pincode = pincode.trim(),
+                    lat = lat,
+                    lng = lng,
+                    payoutVpa = payoutVpa.trim(),
+                    isOpen = isOpen,
+                ),
+            )
+        },
+        mapper = {},
+    )
+
+    suspend fun toggleVendorOpenStatus(isOpen: Boolean): ApiResult<Boolean> = executeCall(
+        call = { api.updateVendorStatus(VendorStatusPatchRequestDto(isOpen = isOpen)) },
+        mapper = { it.isOpen },
+    )
+
+    suspend fun uploadVendorBanner(mimeType: String, imageBase64: String): ApiResult<Long> = executeCall(
+        call = { api.uploadVendorBanner(VendorBannerUploadRequestDto(mimeType = mimeType, imageBase64 = imageBase64)) },
+        mapper = { it.bannerUpdatedAt },
+    )
+
+    suspend fun dailyToggleVendorMenu(
+        mode: String,
+        itemId: String? = null,
+        isAvailableToday: Boolean? = null,
+        resetStockToDefault: Boolean = false,
+    ): ApiResult<Unit> = executeCall(
+        call = {
+            api.dailyToggleVendorMenu(
+                DailyMenuToggleRequestDto(
+                    mode = mode,
+                    itemId = itemId,
+                    isAvailableToday = isAvailableToday,
+                    resetStockToDefault = resetStockToDefault,
+                ),
+            )
+        },
+        mapper = {},
     )
 
     suspend fun createVendorMenuItem(
@@ -500,6 +774,8 @@ class ChahSamosaRepository(
         stockQty: Int,
         isCombo: Boolean,
         comboSavingsPaise: Int = 0,
+        defaultDailyQty: Int = stockQty.coerceAtLeast(1),
+        isAvailableToday: Boolean = true,
     ): ApiResult<String> = executeCall(
         call = {
             api.createVendorMenuItem(
@@ -509,6 +785,8 @@ class ChahSamosaRepository(
                     description = description.trim(),
                     pricePaise = pricePaise,
                     stockQty = stockQty,
+                    defaultDailyQty = defaultDailyQty.coerceAtLeast(1),
+                    isAvailableToday = isAvailableToday,
                     isCombo = isCombo,
                     comboSavingsPaise = comboSavingsPaise,
                 ),
@@ -517,11 +795,84 @@ class ChahSamosaRepository(
         mapper = { it.itemId },
     )
 
+    suspend fun updateVendorMenuItem(
+        itemId: String,
+        name: String,
+        category: String,
+        description: String,
+        pricePaise: Int,
+        stockQty: Int,
+        isCombo: Boolean,
+        comboSavingsPaise: Int = 0,
+        defaultDailyQty: Int = stockQty.coerceAtLeast(1),
+        isAvailableToday: Boolean = true,
+    ): ApiResult<Unit> = executeCall(
+        call = {
+            api.updateVendorMenuItem(
+                itemId = itemId,
+                body = UpdateMenuItemRequestDto(
+                    name = name.trim(),
+                    category = category,
+                    description = description.trim(),
+                    pricePaise = pricePaise,
+                    stockQty = stockQty,
+                    defaultDailyQty = defaultDailyQty.coerceAtLeast(1),
+                    isAvailableToday = isAvailableToday,
+                    isCombo = isCombo,
+                    comboSavingsPaise = comboSavingsPaise,
+                ),
+            )
+        },
+        mapper = {},
+    )
+
+    suspend fun deleteVendorMenuItem(itemId: String): ApiResult<Unit> = executeCall(
+        call = { api.deleteVendorMenuItem(itemId) },
+        mapper = {},
+    )
+
     suspend fun updateVendorStock(itemId: String, delta: Int? = null, setQty: Int? = null): ApiResult<Unit> =
         executeCall(
             call = { api.updateVendorItemStock(itemId, UpdateStockRequestDto(delta = delta, setQty = setQty)) },
-            mapper = { Unit },
+            mapper = {},
         )
+
+    // Automated System e-KYC (PAN + Aadhaar OTP)
+    suspend fun verifyVendorPan(pan: String, legalName: String): ApiResult<Pair<String, String>> = executeCall(
+        call = { api.verifyVendorPan(KycPanVerifyRequestDto(pan = pan.trim(), legalName = legalName.trim())) },
+        mapper = { it.panMasked to it.kycStatus },
+    )
+
+    suspend fun sendVendorAadhaarOtp(aadhaarNumber: String): ApiResult<String> = executeCall(
+        call = { api.sendVendorAadhaarOtp(KycAadhaarOtpRequestDto(aadhaarNumber = aadhaarNumber.trim())) },
+        mapper = { it.message.ifBlank { "Aadhaar OTP sent to your UIDAI-linked mobile." } },
+    )
+
+    suspend fun verifyVendorAadhaarOtp(otp: String): ApiResult<String> = executeCall(
+        call = { api.verifyVendorAadhaarOtp(KycAadhaarVerifyRequestDto(otp = otp.trim())) },
+        mapper = { it.kycStatus },
+    )
+
+    suspend fun updateVendorKycPayout(
+        payoutVpa: String,
+        bankIfsc: String?,
+        bankAccountNumber: String?,
+        fssaiNumber: String?,
+        razorpayAccountId: String? = null,
+    ): ApiResult<Unit> = executeCall(
+        call = {
+            api.updateVendorKycPayout(
+                KycPayoutPatchRequestDto(
+                    payoutVpa = payoutVpa.trim(),
+                    bankIfsc = bankIfsc?.trim()?.takeIf { it.isNotBlank() },
+                    bankAccountNumber = bankAccountNumber?.trim()?.takeIf { it.isNotBlank() },
+                    fssaiNumber = fssaiNumber?.trim()?.takeIf { it.isNotBlank() },
+                    razorpayAccountId = razorpayAccountId?.trim()?.takeIf { it.isNotBlank() },
+                ),
+            )
+        },
+        mapper = {},
+    )
 
     suspend fun broadcastFreshBatch(vendorId: String, itemName: String, batchQty: Int): ApiResult<String> = executeCall(
         call = {
@@ -579,7 +930,7 @@ class ChahSamosaRepository(
                 ),
             )
         },
-        mapper = { Unit },
+        mapper = {},
     )
 
     suspend fun fetchOpsRules(): ApiResult<List<PlatformRuleItem>> = executeCall(
@@ -589,7 +940,7 @@ class ChahSamosaRepository(
 
     suspend fun saveOpsRule(ruleKey: String, valueJson: String): ApiResult<Unit> = executeCall(
         call = { api.updateOpsRules(OpsRulesPatchRequestDto(listOf(RulePatchItemDto(ruleKey, valueJson)))) },
-        mapper = { Unit },
+        mapper = {},
     )
 
     suspend fun fetchOpsTraces(): ApiResult<List<TriggerExecutionTrace>> = executeCall(
@@ -643,13 +994,15 @@ class ChahSamosaRepository(
     private fun parseError(resp: Response<*>): ApiResult.Error {
         val raw = runCatching { resp.errorBody()?.string() }.getOrNull()
         val problem = raw?.let { runCatching { moshi.adapter(ProblemDetailDto::class.java).fromJson(it) }.getOrNull() }
-        return ApiResult.Error(
+        val err = ApiResult.Error(
             code = problem?.code ?: "HTTP_${resp.code()}",
             title = problem?.title ?: "Request Failed (${resp.code()})",
             detail = problem?.detail ?: "The server returned status ${resp.code()}. Please try again.",
             httpStatus = resp.code(),
             correlationId = problem?.correlationId ?: resp.headers()["X-Correlation-Id"],
         )
+        Log.e("ChahAuth", "API HTTP error: status=${err.httpStatus}, code=${err.code}, detail=${err.detail}, raw=${raw?.take(240)}")
+        return err
     }
 
     private fun mapException(e: Exception): ApiResult.Error = when (e) {
@@ -673,7 +1026,7 @@ class ChahSamosaRepository(
     private fun BootstrapResponseDto.toDomain() = BootstrapConfig(
         version = version,
         zones = zones.map { MicroZone(it.id, it.name, it.city, it.centerLat, it.centerLng, it.radiusMeters, it.isServiceable == 1, it.tagline) },
-        categories = categories.ifEmpty { listOf("All", "Combos", "Kulhad Chai", "Hot Samosa", "Snacks") },
+        categories = categories.ifEmpty { listOf("All", "Combos", "Kulhad Chai", "Hot Samosa", "Snacks", "Other") },
         banners = banners.map { PromoBanner(it.id, it.title, it.subtitle, it.badge) },
         commissionSlabs = commissionSlabs.map { CommissionSlab(it.maxOrders, it.bps) },
         walkinGeoRadiusMeters = rules["walkin_geo_radius_meters"]?.toIntOrNull() ?: 150,
@@ -688,6 +1041,8 @@ class ChahSamosaRepository(
     private fun VendorDto.toDomain(now: Long) = TapriVendor(
         id = id,
         zoneId = zoneId,
+        pincode = pincode,
+        localityName = localityName,
         name = name,
         specialty = specialty,
         address = address,
@@ -704,23 +1059,96 @@ class ChahSamosaRepository(
         freeCupCredits = freeCupCredits,
         monthlyCupTarget = monthlyCupTarget,
         bypassFlagStatus = bypassFlagStatus,
+        payoutVpa = payoutVpa,
+        kycStatus = kycStatus,
+        razorpayAccountId = razorpayAccountId,
+        bannerUpdatedAt = bannerUpdatedAt,
+        ratingCount = ratingCount,
+    )
+
+    private fun VendorKycDto.toDomain() = VendorKycInfo(
+        vendorId = vendorId,
+        legalName = legalName,
+        panMasked = panMasked,
+        panVerified = panVerified == 1,
+        panHolderName = panHolderName,
+        aadhaarMasked = aadhaarMasked,
+        aadhaarVerified = aadhaarVerified == 1,
+        bankAccountLast4 = bankAccountLast4,
+        bankIfsc = bankIfsc,
+        payoutVpa = payoutVpa,
+        fssaiNumber = fssaiNumber,
+        kycStatus = kycStatus,
     )
 
     private fun TapriVendor.toEntity(now: Long) = CachedVendorEntity(
-        id, zoneId, name, specialty, address, lat, lng, isOpen, rating, hygieneScore,
-        tapriProTier, isSponsored, totalLiveStock, comboCount, dailyOrderCount,
-        freeCupCredits, monthlyCupTarget, bypassFlagStatus, now,
+        id = id,
+        zoneId = zoneId,
+        pincode = pincode,
+        localityName = localityName,
+        name = name,
+        specialty = specialty,
+        address = address,
+        lat = lat,
+        lng = lng,
+        isOpen = isOpen,
+        rating = rating,
+        hygieneScore = hygieneScore,
+        tapriProTier = tapriProTier,
+        isSponsored = isSponsored,
+        totalLiveStock = totalLiveStock,
+        comboCount = comboCount,
+        dailyOrderCount = dailyOrderCount,
+        freeCupCredits = freeCupCredits,
+        monthlyCupTarget = monthlyCupTarget,
+        bypassFlagStatus = bypassFlagStatus,
+        payoutVpa = payoutVpa,
+        kycStatus = kycStatus,
+        bannerUpdatedAt = bannerUpdatedAt,
+        ratingCount = ratingCount,
+        cachedAt = now,
     )
 
     private fun CachedVendorEntity.toDomain() = TapriVendor(
-        id, zoneId, name, specialty, address, lat, lng, isOpen, rating, hygieneScore,
-        tapriProTier, isSponsored, totalLiveStock, comboCount, dailyOrderCount,
-        freeCupCredits, monthlyCupTarget, bypassFlagStatus,
+        id = id,
+        zoneId = zoneId,
+        pincode = pincode,
+        localityName = localityName,
+        name = name,
+        specialty = specialty,
+        address = address,
+        lat = lat,
+        lng = lng,
+        isOpen = isOpen,
+        rating = rating,
+        hygieneScore = hygieneScore,
+        tapriProTier = tapriProTier,
+        isSponsored = isSponsored,
+        totalLiveStock = totalLiveStock,
+        comboCount = comboCount,
+        dailyOrderCount = dailyOrderCount,
+        freeCupCredits = freeCupCredits,
+        monthlyCupTarget = monthlyCupTarget,
+        bypassFlagStatus = bypassFlagStatus,
+        payoutVpa = payoutVpa,
+        kycStatus = kycStatus,
+        bannerUpdatedAt = bannerUpdatedAt,
+        ratingCount = ratingCount,
     )
 
     private fun MenuItemDto.toDomain() = MenuItem(
-        id, vendorId, name, category, description, pricePaise, stockQty,
-        isCombo == 1, comboSavingsPaise, isAvailable == 1,
+        id = id,
+        vendorId = vendorId,
+        name = name,
+        category = category,
+        description = description,
+        pricePaise = pricePaise,
+        stockQty = stockQty,
+        isCombo = isCombo == 1,
+        comboSavingsPaise = comboSavingsPaise,
+        isAvailable = isAvailable == 1,
+        defaultDailyQty = defaultDailyQty.coerceAtLeast(1),
+        isAvailableToday = isAvailableToday == 1,
     )
 
     private fun OrderDto.toDomain() = OrderToken(
@@ -739,13 +1167,38 @@ class ChahSamosaRepository(
         vendorNetPayablePaise = vendorNetPayablePaise,
         receiptEmailed = receiptEmailed == 1,
         customerName = customerName,
+        vendorLat = vendorLat,
+        vendorLng = vendorLng,
+        chahCoinsRedeemed = chahCoinsRedeemed,
+        refundId = refundId,
+        foodRating = foodRating,
+        hygieneRating = hygieneRating,
+        ratedAt = ratedAt,
         createdAt = createdAt,
     )
 
     private fun OrderToken.toEntity(userId: String) = CachedOrderEntity(
-        id, userId, vendorId, vendorName, vendorAddress, tokenCode, status, orderMode,
-        paymentMethod, grossPaise, instantDiscountPaise, chahCoinsEarned, commissionSlabBps,
-        vendorNetPayablePaise, receiptEmailed, createdAt,
+        id = id,
+        userId = userId,
+        vendorId = vendorId,
+        vendorName = vendorName,
+        vendorAddress = vendorAddress,
+        tokenCode = tokenCode,
+        status = status,
+        orderMode = orderMode,
+        paymentMethod = paymentMethod,
+        grossPaise = grossPaise,
+        instantDiscountPaise = instantDiscountPaise,
+        chahCoinsEarned = chahCoinsEarned,
+        commissionSlabBps = commissionSlabBps,
+        vendorNetPayablePaise = vendorNetPayablePaise,
+        receiptEmailed = receiptEmailed,
+        vendorLat = vendorLat,
+        vendorLng = vendorLng,
+        foodRating = foodRating,
+        hygieneRating = hygieneRating,
+        ratedAt = ratedAt,
+        createdAt = createdAt,
     )
 
     private fun CachedOrderEntity.toDomain() = OrderToken(
@@ -763,10 +1216,19 @@ class ChahSamosaRepository(
         commissionSlabBps = commissionSlabBps,
         vendorNetPayablePaise = vendorNetPayablePaise,
         receiptEmailed = receiptEmailed,
+        vendorLat = vendorLat,
+        vendorLng = vendorLng,
+        foodRating = foodRating,
+        hygieneRating = hygieneRating,
+        ratedAt = ratedAt,
         createdAt = createdAt,
     )
 
     private fun CachedWalletEntity.toDomain() = WalletSummary(
-        balancePaise, chahCoinsBalance, streakCount, corporateAllowancePaise,
+        balancePaise = balancePaise,
+        chahCoinsBalance = chahCoinsBalance,
+        streakCount = streakCount,
+        corporateAllowancePaise = corporateAllowancePaise,
+        chahPassExpiresAt = chahPassExpiresAt,
     )
 }

@@ -8,10 +8,15 @@ import {
   hmacSha256Hex,
   sha256Hex,
   signAccessJwt,
-  verifyPassword,
 } from './crypto';
 import { handleScheduledCron } from './cron';
 import { VendorTokenBoardDO } from './durableObject';
+import {
+  sendAadhaarOtpAutomated,
+  validateIfsc,
+  verifyAadhaarOtpAutomated,
+  verifyPanAutomated,
+} from './ekyc';
 import {
   authGuardMiddleware,
   buildProblemResponse,
@@ -20,7 +25,9 @@ import {
   requireIdempotencyKey,
   requireRole,
 } from './middleware';
+import { isValidNcrCoordinate, validateNcrPincode } from './ncrPincodes';
 import { executeTriggerPipeline, loadDynamicRules } from './pipeline';
+import { createRazorpayOrderWithRoute, createRazorpayRefund } from './razorpay';
 import { AppHttpError, type AppRole, type AuthClaims, type Env } from './types';
 
 export { VendorTokenBoardDO };
@@ -53,7 +60,7 @@ app.get('/api/v1/bootstrap', rateLimitMiddleware(120, 'bootstrap'), async (c) =>
       version: 1,
       serverTime: Date.now(),
       zones: zonesRes.results ?? [],
-      categories: ['All', 'Combos', 'Kulhad Chai', 'Hot Samosa', 'Snacks'],
+      categories: ['All', 'Combos', 'Kulhad Chai', 'Hot Samosa', 'Snacks', 'Other'],
       rules,
       banners: JSON.parse(rules.promo_banners_json ?? '[]'),
       commissionSlabs: JSON.parse(rules.commission_slabs_json ?? '[]'),
@@ -87,9 +94,17 @@ const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 const INDIAN_PHONE_REGEX = /^[6-9]\d{9}$/;
 
 function normalizeStrictSingleRole(rolesJson: string): AppRole[] {
-  const parsed = JSON.parse(rolesJson) as AppRole[];
-  if (parsed.includes('OPS_ADMIN')) return ['OPS_ADMIN'];
-  if (parsed.includes('VENDOR')) return ['VENDOR'];
+  try {
+    const parsed = JSON.parse(rolesJson) as AppRole[];
+    if (Array.isArray(parsed)) {
+      if (parsed.includes('OPS_ADMIN')) return ['OPS_ADMIN'];
+      if (parsed.includes('VENDOR')) return ['VENDOR'];
+      return ['CUSTOMER'];
+    }
+  } catch {
+    if (rolesJson.includes('OPS_ADMIN')) return ['OPS_ADMIN'];
+    if (rolesJson.includes('VENDOR')) return ['VENDOR'];
+  }
   return ['CUSTOMER'];
 }
 
@@ -167,9 +182,56 @@ async function revokeAllUserAndDeviceSessions(env: Env, userId: string, previous
   );
 }
 
+interface DbUserRow {
+  id: string;
+  full_name: string;
+  primary_role: string;
+  email: string | null;
+  phone: string | null;
+  roles_json: string;
+  email_verified: number;
+  phone_verified: number;
+}
+
+async function requireDualVerifiedUser(
+  env: Env,
+  userId: string,
+): Promise<{ email: string; phone: string }> {
+  const row = await env.DB.prepare(
+    `SELECT email, phone, email_verified, phone_verified, primary_role FROM users WHERE id = ?`,
+  )
+    .bind(userId)
+    .first<{
+      email: string | null;
+      phone: string | null;
+      email_verified: number;
+      phone_verified: number;
+      primary_role: string;
+    }>();
+
+  if (!row) {
+    throw new AppHttpError(401, 'USER_NOT_FOUND', 'Session Invalid', 'Account not found. Please sign in again.');
+  }
+  if (row.primary_role === 'OPS_ADMIN') {
+    return { email: row.email ?? '', phone: row.phone ?? '' };
+  }
+  if (row.email_verified !== 1 || row.phone_verified !== 1) {
+    const missing: string[] = [];
+    if (row.phone_verified !== 1) missing.push('Mobile Number (SMS OTP)');
+    if (row.email_verified !== 1) missing.push('Email Address (Email OTP)');
+    throw new AppHttpError(
+      403,
+      'DUAL_VERIFICATION_REQUIRED',
+      'Complete Account Verification',
+      `Verify your ${missing.join(' and ')} in Profile before using or providing ChahSamosa services.`,
+    );
+  }
+  return { email: row.email ?? '', phone: row.phone ?? '' };
+}
+
 async function createAuthSession(
   env: Env,
-  user: { id: string; email: string; full_name: string; roles_json: string },
+  user: DbUserRow,
   deviceName: string,
   userAgent: string,
   ipAddress: string,
@@ -185,6 +247,8 @@ async function createAuthSession(
   const refreshTokenHash = await sha256Hex(refreshToken);
   const now = Date.now();
   const expiresAt = now + 14 * 24 * 60 * 60 * 1000;
+  const emailValue = user.email ?? '';
+  const phoneValue = user.phone ?? '';
 
   await env.DB.prepare(
     `INSERT INTO user_sessions
@@ -195,7 +259,7 @@ async function createAuthSession(
     .run();
 
   const accessToken = await signAccessJwt(
-    { sub: user.id, sid: sessionId, roles, email: user.email, name: user.full_name },
+    { sub: user.id, sid: sessionId, roles, email: emailValue, name: user.full_name },
     env.JWT_SIGNING_SECRET,
     900,
   );
@@ -205,15 +269,25 @@ async function createAuthSession(
     refreshToken,
     expiresInSeconds: 900,
     sessionId,
-    user: { id: user.id, fullName: user.full_name, email: user.email, roles },
+    user: {
+      id: user.id,
+      fullName: user.full_name,
+      email: emailValue,
+      phone: phoneValue,
+      roles,
+      emailVerified: user.email_verified === 1,
+      phoneVerified: user.phone_verified === 1,
+    },
   };
 }
 
-// Real Email / Phone OTP Send (hashed CSPRNG 6-digit OTP stored in D1, zero mock OTPs)
+// Real Email / Phone OTP Send (hashed CSPRNG 6-digit OTP stored in D1, early role-scoped duplicate check)
 app.post('/api/v1/auth/otp/send', rateLimitMiddleware(10, 'otp_send'), async (c) => {
   const body = (await c.req.json()) as Record<string, unknown>;
   const channel = String(body.channel ?? 'EMAIL').toUpperCase();
   const rawTarget = String(body.target ?? '').trim();
+  const requestedRole = String(body.role ?? 'CUSTOMER').toUpperCase() === 'VENDOR' ? 'VENDOR' : 'CUSTOMER';
+  const purpose = String(body.purpose ?? 'AUTH').toUpperCase();
 
   if (channel !== 'EMAIL' && channel !== 'PHONE') {
     throw new AppHttpError(400, 'INVALID_OTP_CHANNEL', 'Invalid Channel', 'OTP channel must be EMAIL or PHONE.');
@@ -227,11 +301,22 @@ app.post('/api/v1/auth/otp/send', rateLimitMiddleware(10, 'otp_send'), async (c)
     throw new AppHttpError(400, 'INVALID_PHONE', 'Invalid Mobile Number', 'Enter a valid 10-digit Indian mobile number starting with 6-9.');
   }
 
+  let isExistingUser = false;
+  if (channel === 'PHONE' && purpose === 'AUTH') {
+    const existing = await c.env.DB.prepare(
+      `SELECT id FROM users WHERE phone = ? AND (primary_role = ? OR primary_role = 'OPS_ADMIN') LIMIT 1`,
+    )
+      .bind(target, requestedRole)
+      .first<{ id: string }>();
+    isExistingUser = Boolean(existing);
+  }
+
   const otpCode = generateSixDigitOtp();
   const otpHash = await sha256Hex(`${channel}:${target}:${otpCode}:${c.env.JWT_SIGNING_SECRET}`);
   const now = Date.now();
   const expiresAt = now + 5 * 60 * 1000;
 
+  let deliveryChannelLabel = 'Email';
   if (channel === 'EMAIL') {
     if (!c.env.RESEND_API_KEY) {
       throw new AppHttpError(
@@ -257,15 +342,22 @@ app.post('/api/v1/auth/otp/send', rateLimitMiddleware(10, 'otp_send'), async (c)
     if (!resendResp.ok) {
       throw new AppHttpError(502, 'OTP_EMAIL_SEND_FAILED', 'Email Delivery Failed', 'Could not deliver OTP email. Verify your Resend API key and sender domain.');
     }
-  } else {
-    if (!c.env.SMS_API_KEY) {
+  } else if (c.env.TWO_FACTOR_API_KEY) {
+    // Primary Indian SMS OTP: 2Factor.in (instant API key, free starter credits, pre-configured OTP routing)
+    deliveryChannelLabel = 'SMS';
+    const tfUrl = `https://2factor.in/API/V1/${encodeURIComponent(c.env.TWO_FACTOR_API_KEY.trim())}/SMS/+91${encodeURIComponent(target)}/${encodeURIComponent(otpCode)}`;
+    const tfResp = await fetch(tfUrl, { method: 'GET' });
+    const tfBody = (await tfResp.json().catch(() => null)) as { Status?: string; Details?: string } | null;
+    if (!tfResp.ok || tfBody?.Status?.toLowerCase() !== 'success') {
       throw new AppHttpError(
-        503,
-        'OTP_SMS_PROVIDER_UNCONFIGURED',
-        'SMS OTP Not Configured',
-        'Set SMS_API_KEY (Fast2SMS) in Cloudflare Worker Secrets (npx wrangler secret put SMS_API_KEY) to send real SMS OTPs, or verify via Email / Google Sign-In.',
+        502,
+        'OTP_SMS_SEND_FAILED',
+        'SMS OTP Delivery Failed',
+        `Could not deliver SMS OTP via 2Factor.${tfBody?.Details ? ` (${tfBody.Details})` : ''}`,
       );
     }
+  } else if (c.env.SMS_API_KEY) {
+    deliveryChannelLabel = 'SMS';
     const smsResp = await fetch('https://www.fast2sms.com/dev/bulkV2', {
       method: 'POST',
       headers: {
@@ -281,6 +373,13 @@ app.post('/api/v1/auth/otp/send', rateLimitMiddleware(10, 'otp_send'), async (c)
     if (!smsResp.ok) {
       throw new AppHttpError(502, 'OTP_SMS_SEND_FAILED', 'SMS Delivery Failed', 'Could not deliver SMS OTP. Verify your Fast2SMS API key.');
     }
+  } else {
+    throw new AppHttpError(
+      503,
+      'OTP_MOBILE_PROVIDER_UNCONFIGURED',
+      'Mobile OTP Not Configured',
+      'Set TWO_FACTOR_API_KEY (2Factor.in) or SMS_API_KEY in Cloudflare Worker Secrets.',
+    );
   }
 
   await c.env.DB.prepare(
@@ -293,8 +392,13 @@ app.post('/api/v1/auth/otp/send', rateLimitMiddleware(10, 'otp_send'), async (c)
   return c.json({
     sent: true,
     channel,
+    provider: deliveryChannelLabel,
+    isExistingUser,
     expiresInSeconds: 300,
-    message: channel === 'EMAIL' ? `6-digit OTP sent to ${target}` : `6-digit SMS OTP sent to +91-${target}`,
+    message:
+      channel === 'EMAIL'
+        ? `6-digit Email OTP sent to ${target}`
+        : `6-digit ${deliveryChannelLabel} OTP sent to +91-${target}`,
   });
 });
 
@@ -341,90 +445,77 @@ app.post('/api/v1/auth/otp/verify', rateLimitMiddleware(20, 'otp_verify'), async
   });
 });
 
-app.post('/api/v1/auth/register', rateLimitMiddleware(20, 'auth'), async (c) => {
+// Unified Passwordless Mobile SMS OTP Sign-In / Sign-Up (auto-login if existing role account, auto-register if new)
+app.post('/api/v1/auth/otp/login', rateLimitMiddleware(25, 'auth_otp'), async (c) => {
   const body = (await c.req.json()) as Record<string, unknown>;
-  const fullName = String(body.fullName ?? '').trim();
-  const email = String(body.email ?? '').trim().toLowerCase();
   const phone = String(body.phone ?? '').replace(/\D/g, '');
-  const password = String(body.password ?? '');
-  const requestedRole = String(body.role ?? 'CUSTOMER').toUpperCase();
+  const fullNameInput = String(body.fullName ?? '').trim();
+  const primaryRole: AppRole = String(body.role ?? 'CUSTOMER').toUpperCase() === 'VENDOR' ? 'VENDOR' : 'CUSTOMER';
   const deviceName = String(body.deviceName ?? 'Android Device').slice(0, 64);
   const previousSessionId = typeof body.previousSessionId === 'string' ? body.previousSessionId : null;
-  const verificationToken = typeof body.verificationToken === 'string' ? body.verificationToken.trim() : '';
+  const phoneVerificationToken = String(body.phoneVerificationToken ?? body.verificationToken ?? '').trim();
 
-  if (fullName.length < 2) {
-    throw new AppHttpError(400, 'INVALID_NAME', 'Invalid Name', 'Please enter your full name (at least 2 characters).');
-  }
-  if (!EMAIL_REGEX.test(email)) {
-    throw new AppHttpError(400, 'INVALID_EMAIL', 'Invalid Email Format', 'Please enter a valid email address (e.g., rahul@gmail.com).');
-  }
   if (!INDIAN_PHONE_REGEX.test(phone)) {
     throw new AppHttpError(400, 'INVALID_PHONE', 'Invalid Mobile Number', 'Enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
   }
-  if (password.length < 8) {
-    throw new AppHttpError(400, 'WEAK_PASSWORD', 'Weak Password', 'Password must be at least 8 characters long.');
+  if (!phoneVerificationToken) {
+    throw new AppHttpError(403, 'MOBILE_OTP_REQUIRED', 'Mobile OTP Required', 'Verify your 10-digit mobile number with SMS OTP to continue.');
   }
 
-  // Enforce OTP verification whenever an OTP delivery provider (Resend or SMS) is configured
-  const otpProviderConfigured = Boolean(c.env.RESEND_API_KEY || c.env.SMS_API_KEY);
-  if (verificationToken) {
-    const verified = await verifyVerificationToken(c.env.JWT_SIGNING_SECRET, verificationToken);
-    if (!verified || (verified.target !== email && verified.target !== phone)) {
-      throw new AppHttpError(401, 'INVALID_VERIFICATION_TOKEN', 'Verification Expired', 'OTP verification token is invalid or expired. Verify your OTP again.');
+  const verifiedPhone = await verifyVerificationToken(c.env.JWT_SIGNING_SECRET, phoneVerificationToken);
+  if (!verifiedPhone || verifiedPhone.channel !== 'PHONE' || verifiedPhone.target !== phone) {
+    throw new AppHttpError(401, 'INVALID_VERIFICATION_TOKEN', 'Mobile OTP Expired', 'Mobile OTP verification is invalid or expired. Request a new OTP.');
+  }
+
+  let user = await c.env.DB.prepare(
+    `SELECT id, full_name, primary_role, email, phone, roles_json, email_verified, phone_verified
+     FROM users WHERE phone = ? AND (primary_role = ? OR primary_role = 'OPS_ADMIN')
+     ORDER BY CASE WHEN primary_role = ? THEN 0 ELSE 1 END LIMIT 1`,
+  )
+    .bind(phone, primaryRole, primaryRole)
+    .first<DbUserRow>();
+
+  let isNewUser = false;
+  if (!user) {
+    if (fullNameInput.length < 2) {
+      throw new AppHttpError(400, 'INVALID_NAME', 'Name Required', 'Enter your full name (at least 2 characters) to create your account.');
     }
-  } else if (otpProviderConfigured) {
-    throw new AppHttpError(403, 'OTP_VERIFICATION_REQUIRED', 'Verification Required', 'Please verify your Email or Mobile Number with OTP before creating an account.');
-  }
+    const roles: AppRole[] = [primaryRole];
+    const userId = `usr_${crypto.randomUUID().slice(0, 12)}`;
+    const now = Date.now();
+    const [randomPassHash, phoneHash] = await Promise.all([
+      hashPassword(generateOpaqueToken(24)),
+      sha256Hex(phone),
+    ]);
 
-  // Strict single-role separation: VENDOR gets ONLY ['VENDOR'], CUSTOMER gets ONLY ['CUSTOMER']
-  const roles: AppRole[] = requestedRole === 'VENDOR' ? ['VENDOR'] : ['CUSTOMER'];
-  const userId = `usr_${crypto.randomUUID().slice(0, 12)}`;
-  const now = Date.now();
-  const [passwordHash, phoneHash] = await Promise.all([hashPassword(password), sha256Hex(phone)]);
-
-  try {
     await c.env.DB.batch([
       c.env.DB.prepare(
-        `INSERT INTO users (id, full_name, phone, phone_hash, email, password_hash, roles_json, home_zone_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'zone_blr_hsr', ?, ?)`,
-      ).bind(userId, fullName, phone, phoneHash, email, passwordHash, JSON.stringify(roles), now, now),
+        `INSERT INTO users
+         (id, full_name, primary_role, phone, phone_hash, email, password_hash, roles_json, email_verified, phone_verified, home_zone_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 0, 1, 'zone_delhi', ?, ?)`,
+      ).bind(userId, fullNameInput.slice(0, 80), primaryRole, phone, phoneHash, randomPassHash, JSON.stringify(roles), now, now),
       c.env.DB.prepare(
         `INSERT INTO wallets (user_id, balance_paise, chahcoins_balance, streak_count, corporate_allowance_paise, updated_at)
          VALUES (?, 0, 0, 0, 0, ?)`,
       ).bind(userId, now),
     ]);
-  } catch {
-    throw new AppHttpError(409, 'ACCOUNT_EXISTS', 'Account Already Exists', 'Email or phone number is already registered.');
-  }
 
-  const session = await createAuthSession(
-    c.env,
-    { id: userId, email, full_name: fullName, roles_json: JSON.stringify(roles) },
-    deviceName,
-    c.req.header('User-Agent') ?? 'ChahSamosa-Android',
-    c.req.header('CF-Connecting-IP') ?? '0.0.0.0',
-    previousSessionId,
-  );
-  return c.json(session, 201);
-});
-
-app.post('/api/v1/auth/login', rateLimitMiddleware(30, 'auth'), async (c) => {
-  const body = (await c.req.json()) as Record<string, unknown>;
-  const email = String(body.email ?? '').trim().toLowerCase();
-  const password = String(body.password ?? '');
-  const deviceName = String(body.deviceName ?? 'Android Device').slice(0, 64);
-  const previousSessionId = typeof body.previousSessionId === 'string' ? body.previousSessionId : null;
-
-  if (!EMAIL_REGEX.test(email)) {
-    throw new AppHttpError(400, 'INVALID_EMAIL', 'Invalid Email Format', 'Please enter a valid email address.');
-  }
-
-  const user = await c.env.DB.prepare(`SELECT id, full_name, email, password_hash, roles_json FROM users WHERE email = ?`)
-    .bind(email)
-    .first<{ id: string; full_name: string; email: string; password_hash: string; roles_json: string }>();
-
-  if (!user || !(await verifyPassword(password, user.password_hash))) {
-    throw new AppHttpError(401, 'INVALID_CREDENTIALS', 'Invalid Credentials', 'Incorrect email or password.');
+    user = {
+      id: userId,
+      full_name: fullNameInput.slice(0, 80),
+      primary_role: primaryRole,
+      email: null,
+      phone,
+      roles_json: JSON.stringify(roles),
+      email_verified: 0,
+      phone_verified: 1,
+    };
+    isNewUser = true;
+  } else if (user.phone_verified !== 1) {
+    await c.env.DB.prepare(`UPDATE users SET phone_verified = 1, updated_at = ? WHERE id = ?`)
+      .bind(Date.now(), user.id)
+      .run();
+    user.phone_verified = 1;
   }
 
   const session = await createAuthSession(
@@ -435,14 +526,14 @@ app.post('/api/v1/auth/login', rateLimitMiddleware(30, 'auth'), async (c) => {
     c.req.header('CF-Connecting-IP') ?? '0.0.0.0',
     previousSessionId,
   );
-  return c.json(session, 200);
+  return c.json(session, isNewUser ? 201 : 200);
 });
 
-// Real Google OAuth Sign-In / Sign-Up (Verifies Google ID Token & aud against GOOGLE_WEB_CLIENT_ID)
+// Real Google OAuth Sign-In / Sign-Up: 1-tap instant account creation (email_verified = 1, phone_verified = 0)
 app.post('/api/v1/auth/google', rateLimitMiddleware(25, 'auth_google'), async (c) => {
   const body = (await c.req.json()) as Record<string, unknown>;
   const idToken = String(body.idToken ?? '').trim();
-  const requestedRole = String(body.role ?? 'CUSTOMER').toUpperCase();
+  const primaryRole: AppRole = String(body.role ?? 'CUSTOMER').toUpperCase() === 'VENDOR' ? 'VENDOR' : 'CUSTOMER';
   const deviceName = String(body.deviceName ?? 'Android Device').slice(0, 64);
   const previousSessionId = typeof body.previousSessionId === 'string' ? body.previousSessionId : null;
 
@@ -482,33 +573,48 @@ app.post('/api/v1/auth/google', rateLimitMiddleware(25, 'auth_google'), async (c
     throw new AppHttpError(401, 'GOOGLE_TOKEN_REJECTED', 'Google Sign-In Rejected', 'Google token audience, expiry, or email verification failed.');
   }
 
-  let user = await c.env.DB.prepare(`SELECT id, full_name, email, roles_json FROM users WHERE email = ?`)
-    .bind(email)
-    .first<{ id: string; full_name: string; email: string; roles_json: string }>();
+  let user = await c.env.DB.prepare(
+    `SELECT id, full_name, primary_role, email, phone, roles_json, email_verified, phone_verified
+     FROM users WHERE email = ? AND (primary_role = ? OR primary_role = 'OPS_ADMIN')
+     ORDER BY CASE WHEN primary_role = ? THEN 0 ELSE 1 END LIMIT 1`,
+  )
+    .bind(email, primaryRole, primaryRole)
+    .first<DbUserRow>();
 
   if (!user) {
-    const roles: AppRole[] = requestedRole === 'VENDOR' ? ['VENDOR'] : ['CUSTOMER'];
+    const roles: AppRole[] = [primaryRole];
     const userId = `usr_${crypto.randomUUID().slice(0, 12)}`;
     const fullName = (info.name?.trim() || email.split('@')[0]).slice(0, 80);
-    const placeholderPhone = `g_${(info.sub ?? crypto.randomUUID()).slice(0, 14)}`;
     const now = Date.now();
-    const [randomPassHash, phoneHash] = await Promise.all([
-      hashPassword(generateOpaqueToken(24)),
-      sha256Hex(placeholderPhone),
-    ]);
+    const randomPassHash = await hashPassword(generateOpaqueToken(24));
 
     await c.env.DB.batch([
       c.env.DB.prepare(
-        `INSERT INTO users (id, full_name, phone, phone_hash, email, password_hash, roles_json, home_zone_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'zone_blr_hsr', ?, ?)`,
-      ).bind(userId, fullName, placeholderPhone, phoneHash, email, randomPassHash, JSON.stringify(roles), now, now),
+        `INSERT INTO users
+         (id, full_name, primary_role, phone, phone_hash, email, password_hash, roles_json, email_verified, phone_verified, home_zone_id, created_at, updated_at)
+         VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, 1, 0, 'zone_delhi', ?, ?)`,
+      ).bind(userId, fullName, primaryRole, email, randomPassHash, JSON.stringify(roles), now, now),
       c.env.DB.prepare(
         `INSERT INTO wallets (user_id, balance_paise, chahcoins_balance, streak_count, corporate_allowance_paise, updated_at)
          VALUES (?, 0, 0, 0, 0, ?)`,
       ).bind(userId, now),
     ]);
 
-    user = { id: userId, full_name: fullName, email, roles_json: JSON.stringify(roles) };
+    user = {
+      id: userId,
+      full_name: fullName,
+      primary_role: primaryRole,
+      email,
+      phone: null,
+      roles_json: JSON.stringify(roles),
+      email_verified: 1,
+      phone_verified: 0,
+    };
+  } else if (user.email_verified !== 1) {
+    await c.env.DB.prepare(`UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?`)
+      .bind(Date.now(), user.id)
+      .run();
+    user.email_verified = 1;
   }
 
   const session = await createAuthSession(
@@ -520,6 +626,146 @@ app.post('/api/v1/auth/google', rateLimitMiddleware(25, 'auth_google'), async (c
     previousSessionId,
   );
   return c.json(session, 200);
+});
+
+// Live Authenticated Account Identity + Dual-Verification Status
+app.get('/api/v1/auth/me', authGuardMiddleware, async (c) => {
+  const auth = c.get('auth')!;
+  const user = await c.env.DB.prepare(
+    `SELECT id, full_name, primary_role, email, phone, roles_json, email_verified, phone_verified
+     FROM users WHERE id = ? LIMIT 1`,
+  )
+    .bind(auth.sub)
+    .first<DbUserRow>();
+
+  if (!user) {
+    throw new AppHttpError(404, 'USER_NOT_FOUND', 'Account Not Found', 'User account could not be found.');
+  }
+
+  return c.json({
+    id: user.id,
+    fullName: user.full_name,
+    email: user.email ?? '',
+    phone: user.phone ?? '',
+    roles: normalizeStrictSingleRole(user.roles_json),
+    emailVerified: user.email_verified === 1,
+    phoneVerified: user.phone_verified === 1,
+  });
+});
+
+// Google Play Store Mandatory Account Deletion Endpoint
+app.delete('/api/v1/auth/me', authGuardMiddleware, async (c) => {
+  const auth = c.get('auth')!;
+  const now = Date.now();
+  const anonymizedEmail = `deleted_${auth.sub}_${now}@deleted.chahsamosa.local`;
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE user_sessions SET is_revoked = 1, revoked_reason = 'ACCOUNT_DELETED' WHERE user_id = ? AND is_revoked = 0`,
+    ).bind(auth.sub),
+    c.env.DB.prepare(
+      `UPDATE users
+       SET full_name = 'Deleted User',
+           phone = NULL,
+           phone_hash = NULL,
+           email = ?,
+           email_verified = 0,
+           phone_verified = 0,
+           updated_at = ?
+       WHERE id = ?`,
+    ).bind(anonymizedEmail, now, auth.sub),
+    c.env.DB.prepare(`UPDATE vendors SET is_open = 0 WHERE owner_user_id = ?`).bind(auth.sub),
+  ]);
+
+  return c.json({ deleted: true, message: 'Your account PII has been erased and all active sessions revoked.' });
+});
+
+// Verify missing Mobile/Email OR Change Email anytime in Profile (requires signed OTP verification token + role-scoped uniqueness)
+app.post('/api/v1/auth/me/verify-contact', authGuardMiddleware, rateLimitMiddleware(20, 'verify_contact'), async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const channel = String(body.channel ?? '').toUpperCase();
+  const rawTarget = String(body.target ?? '').trim();
+  const verificationToken = String(body.verificationToken ?? '').trim();
+
+  if (channel !== 'EMAIL' && channel !== 'PHONE') {
+    throw new AppHttpError(400, 'INVALID_OTP_CHANNEL', 'Invalid Channel', 'Channel must be EMAIL or PHONE.');
+  }
+  const target = channel === 'EMAIL' ? rawTarget.toLowerCase() : rawTarget.replace(/\D/g, '');
+  if (channel === 'EMAIL' && !EMAIL_REGEX.test(target)) {
+    throw new AppHttpError(400, 'INVALID_EMAIL', 'Invalid Email', 'Enter a valid email address.');
+  }
+  if (channel === 'PHONE' && !INDIAN_PHONE_REGEX.test(target)) {
+    throw new AppHttpError(400, 'INVALID_PHONE', 'Invalid Mobile Number', 'Enter a valid 10-digit Indian mobile number.');
+  }
+
+  const verified = await verifyVerificationToken(c.env.JWT_SIGNING_SECRET, verificationToken);
+  if (!verified || verified.channel !== channel || verified.target !== target) {
+    throw new AppHttpError(401, 'INVALID_VERIFICATION_TOKEN', 'Verification Expired', 'OTP verification token is invalid or expired. Verify OTP again.');
+  }
+
+  const current = await c.env.DB.prepare(
+    `SELECT id, full_name, primary_role, email, phone, roles_json, email_verified, phone_verified FROM users WHERE id = ? LIMIT 1`,
+  )
+    .bind(auth.sub)
+    .first<DbUserRow>();
+  if (!current) {
+    throw new AppHttpError(404, 'USER_NOT_FOUND', 'Account Not Found', 'User account not found.');
+  }
+
+  // Enforce role-scoped uniqueness against OTHER accounts in the same role
+  const collision =
+    channel === 'EMAIL'
+      ? await c.env.DB.prepare(`SELECT id FROM users WHERE primary_role = ? AND email = ? AND id != ? LIMIT 1`)
+          .bind(current.primary_role, target, auth.sub)
+          .first<{ id: string }>()
+      : await c.env.DB.prepare(`SELECT id FROM users WHERE primary_role = ? AND phone = ? AND id != ? LIMIT 1`)
+          .bind(current.primary_role, target, auth.sub)
+          .first<{ id: string }>();
+
+  if (collision) {
+    throw new AppHttpError(
+      409,
+      'CONTACT_ALREADY_IN_USE',
+      'Already Linked to Another Account',
+      `This ${channel === 'EMAIL' ? 'email' : 'mobile number'} is already linked to another ${current.primary_role.toLowerCase()} account.`,
+    );
+  }
+
+  const now = Date.now();
+  if (channel === 'EMAIL') {
+    await c.env.DB.prepare(`UPDATE users SET email = ?, email_verified = 1, updated_at = ? WHERE id = ?`)
+      .bind(target, now, auth.sub)
+      .run();
+    current.email = target;
+    current.email_verified = 1;
+  } else {
+    const phoneHash = await sha256Hex(target);
+    await c.env.DB.batch([
+      c.env.DB.prepare(`UPDATE users SET phone = ?, phone_hash = ?, phone_verified = 1, updated_at = ? WHERE id = ?`).bind(
+        target,
+        phoneHash,
+        now,
+        auth.sub,
+      ),
+      c.env.DB.prepare(`UPDATE vendors SET owner_phone_hash = ? WHERE owner_user_id = ?`).bind(phoneHash, auth.sub),
+    ]);
+    current.phone = target;
+    current.phone_verified = 1;
+  }
+
+  return c.json({
+    updated: true,
+    user: {
+      id: current.id,
+      fullName: current.full_name,
+      email: current.email ?? '',
+      phone: current.phone ?? '',
+      roles: normalizeStrictSingleRole(current.roles_json),
+      emailVerified: current.email_verified === 1,
+      phoneVerified: current.phone_verified === 1,
+    },
+  });
 });
 
 // Refresh Token Rotation + Reuse Detection
@@ -564,7 +810,8 @@ app.post('/api/v1/auth/refresh', rateLimitMiddleware(40, 'auth'), async (c) => {
   }
 
   const session = await c.env.DB.prepare(
-    `SELECT s.session_id, s.user_id, s.is_revoked, s.expires_at, u.email, u.full_name, u.roles_json
+    `SELECT s.session_id, s.user_id, s.is_revoked, s.expires_at,
+            u.email, u.phone, u.full_name, u.roles_json, u.email_verified, u.phone_verified
      FROM user_sessions s
      JOIN users u ON u.id = s.user_id
      WHERE s.refresh_token_hash = ?`,
@@ -575,9 +822,12 @@ app.post('/api/v1/auth/refresh', rateLimitMiddleware(40, 'auth'), async (c) => {
       user_id: string;
       is_revoked: number;
       expires_at: number;
-      email: string;
+      email: string | null;
+      phone: string | null;
       full_name: string;
       roles_json: string;
+      email_verified: number;
+      phone_verified: number;
     }>();
 
   if (!session || session.is_revoked === 1 || session.expires_at <= now) {
@@ -596,7 +846,7 @@ app.post('/api/v1/auth/refresh', rateLimitMiddleware(40, 'auth'), async (c) => {
 
   const roles = normalizeStrictSingleRole(session.roles_json);
   const accessToken = await signAccessJwt(
-    { sub: session.user_id, sid: session.session_id, roles, email: session.email, name: session.full_name },
+    { sub: session.user_id, sid: session.session_id, roles, email: session.email ?? '', name: session.full_name },
     c.env.JWT_SIGNING_SECRET,
     900,
   );
@@ -606,7 +856,15 @@ app.post('/api/v1/auth/refresh', rateLimitMiddleware(40, 'auth'), async (c) => {
     refreshToken: nextRefreshToken,
     expiresInSeconds: 900,
     sessionId: session.session_id,
-    user: { id: session.user_id, fullName: session.full_name, email: session.email, roles },
+    user: {
+      id: session.user_id,
+      fullName: session.full_name,
+      email: session.email ?? '',
+      phone: session.phone ?? '',
+      roles,
+      emailVerified: session.email_verified === 1,
+      phoneVerified: session.phone_verified === 1,
+    },
   });
 });
 
@@ -643,28 +901,60 @@ app.delete('/api/v1/auth/sessions/:sid', authGuardMiddleware, async (c) => {
 // ---------------------------------------------------------------------------
 // 3. CUSTOMER DISCOVERY, MENUS & ANTI-BYPASS TELEMETRY
 // ---------------------------------------------------------------------------
+// Validate a 6-digit Delhi NCR pincode against a Phase 1 zone (India Post + NCR fallback)
+app.get('/api/v1/pincodes/validate', rateLimitMiddleware(60, 'pincode_validate'), async (c) => {
+  const pincode = c.req.query('pincode') ?? '';
+  const zoneId = c.req.query('zoneId') ?? 'zone_delhi';
+  const validated = await validateNcrPincode(pincode, zoneId);
+  const countRow = await c.env.DB.prepare(
+    `SELECT COUNT(*) AS cnt FROM vendors WHERE zone_id = ? AND pincode = ?`,
+  )
+    .bind(validated.zoneId, validated.pincode)
+    .first<{ cnt: number }>();
+  return c.json({
+    valid: true,
+    ...validated,
+    existingTapriCount: Number(countRow?.cnt ?? 0),
+  });
+});
+
 app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), async (c) => {
   const zoneId = c.req.param('zoneId');
-  const kvKey = `vendors:${zoneId}`;
+  const rawPincode = (c.req.query('pincode') ?? '').replace(/\D/g, '');
+  const selectedPincode = /^\d{6}$/.test(rawPincode) ? rawPincode : '';
+  const kvKey = selectedPincode ? `vendors:${zoneId}:${selectedPincode}` : `vendors:${zoneId}`;
   const cached = await c.env.CACHE_KV.get(kvKey);
   if (cached) {
     return new Response(cached, { headers: { 'Content-Type': 'application/json', 'X-Cache': 'HIT' } });
   }
 
   const now = Date.now();
-  const [vendorsRes, alertsRes] = await Promise.all([
-    c.env.DB.prepare(
-      `SELECT v.*,
-              (SELECT COALESCE(SUM(m.stock_qty), 0) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_available = 1) AS total_live_stock,
-              (SELECT COUNT(*) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_combo = 1 AND m.is_available = 1) AS combo_count
-       FROM vendors v
-       WHERE v.zone_id = ? AND v.is_open = 1
-       ORDER BY (CASE WHEN v.bypass_flag_status = 'FLAGGED_BYPASS' THEN 0 ELSE 1 END) DESC,
-                (CASE WHEN v.sponsored_until > ? THEN 1 ELSE 0 END) DESC,
-                v.rating DESC`,
-    )
-      .bind(zoneId, now)
-      .all(),
+  const vendorsStmt = selectedPincode
+    ? c.env.DB.prepare(
+        `SELECT v.*,
+                (SELECT COALESCE(SUM(m.stock_qty), 0) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_available = 1 AND m.is_available_today = 1) AS total_live_stock,
+                (SELECT COUNT(*) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_combo = 1 AND m.is_available = 1 AND m.is_available_today = 1) AS combo_count
+         FROM vendors v
+         WHERE v.zone_id = ? AND v.pincode = ?
+         ORDER BY v.is_open DESC,
+                  (CASE WHEN v.bypass_flag_status = 'FLAGGED_BYPASS' THEN 0 ELSE 1 END) DESC,
+                  (CASE WHEN v.sponsored_until > ? THEN 1 ELSE 0 END) DESC,
+                  v.rating DESC`,
+      ).bind(zoneId, selectedPincode, now)
+    : c.env.DB.prepare(
+        `SELECT v.*,
+                (SELECT COALESCE(SUM(m.stock_qty), 0) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_available = 1 AND m.is_available_today = 1) AS total_live_stock,
+                (SELECT COUNT(*) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_combo = 1 AND m.is_available = 1 AND m.is_available_today = 1) AS combo_count
+         FROM vendors v
+         WHERE v.zone_id = ?
+         ORDER BY v.is_open DESC,
+                  (CASE WHEN v.bypass_flag_status = 'FLAGGED_BYPASS' THEN 0 ELSE 1 END) DESC,
+                  (CASE WHEN v.sponsored_until > ? THEN 1 ELSE 0 END) DESC,
+                  v.rating DESC`,
+      ).bind(zoneId, now);
+
+  const [vendorsRes, alertsRes, pincodesRes] = await Promise.all([
+    vendorsStmt.all(),
     c.env.DB.prepare(
       `SELECT f.*, v.name AS vendor_name
        FROM fresh_batch_alerts f
@@ -674,15 +964,49 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
     )
       .bind(zoneId, now)
       .all(),
+    c.env.DB.prepare(
+      `SELECT p.pincode, p.zone_id, p.locality_name, COUNT(v.id) AS tapri_count
+       FROM pincode_micro_divisions p
+       JOIN vendors v ON v.zone_id = p.zone_id AND v.pincode = p.pincode
+       WHERE p.zone_id = ?
+       GROUP BY p.pincode, p.zone_id, p.locality_name
+       ORDER BY tapri_count DESC, p.pincode ASC`,
+    )
+      .bind(zoneId)
+      .all(),
   ]);
 
   const payload = JSON.stringify({
     zoneId,
+    selectedPincode: selectedPincode || null,
     vendors: vendorsRes.results ?? [],
     freshBatches: alertsRes.results ?? [],
+    pincodes: pincodesRes.results ?? [],
   });
   await c.env.CACHE_KV.put(kvKey, payload, { expirationTtl: 60 });
   return new Response(payload, { headers: { 'Content-Type': 'application/json', 'X-Cache': 'MISS' } });
+});
+
+// Public Cacheable Vendor Food Banner Image
+app.get('/api/v1/vendors/:vendorId/banner', async (c) => {
+  const vendorId = c.req.param('vendorId');
+  const row = await c.env.DB.prepare(`SELECT mime_type, image_base64 FROM vendor_banners WHERE vendor_id = ? LIMIT 1`)
+    .bind(vendorId)
+    .first<{ mime_type: string; image_base64: string }>();
+  if (!row || !row.image_base64) {
+    return c.notFound();
+  }
+  const binaryString = atob(row.image_base64);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return new Response(bytes, {
+    headers: {
+      'Content-Type': row.mime_type || 'image/jpeg',
+      'Cache-Control': 'public, max-age=86400',
+    },
+  });
 });
 
 app.get('/api/v1/vendors/:vendorId/menu', rateLimitMiddleware(120, 'menu'), async (c) => {
@@ -696,7 +1020,9 @@ app.get('/api/v1/vendors/:vendorId/menu', rateLimitMiddleware(120, 'menu'), asyn
   const [vendor, itemsRes] = await Promise.all([
     c.env.DB.prepare(`SELECT * FROM vendors WHERE id = ?`).bind(vendorId).first(),
     c.env.DB.prepare(
-      `SELECT * FROM menu_items WHERE vendor_id = ? AND is_available = 1 ORDER BY is_combo DESC, price_paise ASC`,
+      `SELECT * FROM menu_items
+       WHERE vendor_id = ? AND is_available = 1 AND is_available_today = 1
+       ORDER BY is_combo DESC, price_paise ASC`,
     )
       .bind(vendorId)
       .all(),
@@ -733,38 +1059,314 @@ app.post('/api/v1/vendors/:vendorId/engagement', authGuardMiddleware, async (c) 
 // 4. RAZORPAY ORDER CREATION & WEBHOOK + SAGA TRIGGER EXECUTION
 // ---------------------------------------------------------------------------
 app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempotencyKey, async (c) => {
+  const auth = c.get('auth')!;
+  await requireDualVerifiedUser(c.env, auth.sub);
   const body = (await c.req.json()) as Record<string, unknown>;
+  const purpose = String(body.purpose ?? 'ORDER').toUpperCase();
+  const vendorId = String(body.vendorId ?? '').trim();
   const amountPaise = Math.floor(Number(body.amountPaise ?? 0));
-  if (amountPaise < 1000 || amountPaise > 500_000) {
-    throw new AppHttpError(400, 'INVALID_AMOUNT', 'Bad Request', 'Amount must be between ₹10 and ₹5,000.');
-  }
-  if (!c.env.RAZORPAY_KEY_ID || !c.env.RAZORPAY_KEY_SECRET) {
-    throw new AppHttpError(503, 'RAZORPAY_UNCONFIGURED', 'Payment Gateway Not Configured', 'Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.');
+  if (amountPaise < 100 || amountPaise > 500_000) {
+    throw new AppHttpError(400, 'INVALID_AMOUNT', 'Bad Request', 'Amount must be between ₹1 and ₹5,000.');
   }
 
-  const basicAuth = btoa(`${c.env.RAZORPAY_KEY_ID}:${c.env.RAZORPAY_KEY_SECRET}`);
-  const rzpResp = await fetch('https://api.razorpay.com/v1/orders', {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${basicAuth}`,
-      'Content-Type': 'application/json',
+  let routeTransfer: { vendorAccountId: string; vendorTransferPaise: number; vendorId: string; onHold?: boolean } | undefined;
+  if (purpose === 'ORDER' && vendorId) {
+    const [vendorRow, priorOrdersRow, rules] = await Promise.all([
+      c.env.DB.prepare(`SELECT id, razorpay_account_id, kyc_status, zero_commission_until FROM vendors WHERE id = ? LIMIT 1`)
+        .bind(vendorId)
+        .first<{ id: string; razorpay_account_id: string | null; kyc_status: string; zero_commission_until: number }>(),
+      c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM orders WHERE customer_id = ? AND vendor_id = ? AND status != 'CANCELLED'`)
+        .bind(auth.sub, vendorId)
+        .first<{ cnt: number }>(),
+      loadDynamicRules(c.env),
+    ]);
+
+    if (vendorRow?.razorpay_account_id?.startsWith('acc_') && vendorRow.kyc_status === 'VERIFIED') {
+      const now = Date.now();
+      const bps =
+        Number(vendorRow.zero_commission_until ?? 0) > now
+          ? 0
+          : (priorOrdersRow?.cnt ?? 0) > 0
+            ? Number(rules.repeat_order_commission_bps ?? '200')
+            : Number(rules.discovery_order_commission_bps ?? '800');
+      const commission = Math.round((amountPaise * bps) / 10_000);
+      const gst = Math.round((commission * 18) / 100);
+      const transferPaise = Math.max(0, amountPaise - commission - gst);
+      if (transferPaise > 0) {
+        routeTransfer = {
+          vendorAccountId: vendorRow.razorpay_account_id,
+          vendorTransferPaise: transferPaise,
+          vendorId: vendorRow.id,
+          onHold: false,
+        };
+      }
+    }
+  }
+
+  const order = await createRazorpayOrderWithRoute(c.env, {
+    amountPaise,
+    receipt: c.get('idempotencyKey')!,
+    notes: {
+      purpose,
+      user_id: auth.sub,
+      vendor_id: vendorId || 'platform',
     },
-    body: JSON.stringify({
-      amount: amountPaise,
-      currency: 'INR',
-      receipt: c.get('idempotencyKey')!.slice(0, 40),
-    }),
+    routeTransfer,
   });
 
-  if (!rzpResp.ok) {
-    throw new AppHttpError(502, 'RAZORPAY_UPSTREAM_ERROR', 'Payment Gateway Error', 'Could not create Razorpay order.');
-  }
-  const rzpData = (await rzpResp.json()) as Record<string, unknown>;
   return c.json({
-    razorpayOrderId: rzpData.id,
+    razorpayOrderId: order.razorpayOrderId,
     amountPaise,
     currency: 'INR',
-    keyId: c.env.RAZORPAY_KEY_ID,
+    keyId: order.keyId,
+    routeSplitAttached: order.routeSplitAttached,
+  });
+});
+
+// 0-RBI-PPI-Risk ChahPass Monthly Membership Activation (₹99/month via verified Razorpay UPI)
+app.post('/api/v1/chahpass/activate', authGuardMiddleware, requireIdempotencyKey, async (c) => {
+  const auth = c.get('auth')!;
+  await requireDualVerifiedUser(c.env, auth.sub);
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const rzpOrderId = String(body.razorpayOrderId ?? '').trim();
+  const rzpPaymentId = String(body.razorpayPaymentId ?? '').trim();
+  const rzpSignature = String(body.razorpaySignature ?? '').trim();
+
+  if (!rzpOrderId || !rzpPaymentId || !rzpSignature) {
+    throw new AppHttpError(400, 'MISSING_RAZORPAY_PROOF', 'Payment Required', 'Complete ₹99 Razorpay UPI checkout to activate ChahPass.');
+  }
+  const secret = c.env.RAZORPAY_KEY_SECRET;
+  if (!secret) {
+    throw new AppHttpError(503, 'RAZORPAY_UNCONFIGURED', 'Payment Gateway Unconfigured', 'Set RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.');
+  }
+  const expected = await hmacSha256Hex(secret, `${rzpOrderId}|${rzpPaymentId}`);
+  if (!constantTimeEqual(expected, rzpSignature)) {
+    throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Verification Failed', 'Razorpay HMAC-SHA256 payment signature mismatch.');
+  }
+
+  const replay = await c.env.DB.prepare(`SELECT id FROM wallet_ledger_entries WHERE idempotency_key = ? LIMIT 1`)
+    .bind(`chahpass_rzp_${rzpPaymentId}`)
+    .first<{ id: string }>();
+  if (replay) {
+    throw new AppHttpError(409, 'DUPLICATE_PAYMENT_PROOF', 'Already Activated', 'This payment has already activated ChahPass.');
+  }
+
+  const now = Date.now();
+  const existingWallet = await c.env.DB.prepare(`SELECT chahpass_expires_at FROM wallets WHERE user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ chahpass_expires_at: number }>();
+  const baseExpiry = Math.max(now, Number(existingWallet?.chahpass_expires_at ?? 0));
+  const newExpiresAt = baseExpiry + 30 * 24 * 60 * 60 * 1000;
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO wallets (user_id, balance_paise, chahcoins_balance, streak_count, chahpass_expires_at, updated_at)
+       VALUES (?, 0, 25, 0, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         chahcoins_balance = wallets.chahcoins_balance + 25,
+         chahpass_expires_at = ?,
+         updated_at = ?`,
+    ).bind(auth.sub, newExpiresAt, now, newExpiresAt, now),
+    c.env.DB.prepare(
+      `INSERT INTO wallet_ledger_entries
+       (id, user_id, idempotency_key, entry_type, delta_paise, delta_chahcoins, reference_id, description, created_at)
+       VALUES (?, ?, ?, 'CHAHPASS', 0, 25, ?, 'ChahPass 30-Day Membership Activated (+25 Bonus ChahCoins)', ?)`,
+    ).bind(`wle_${crypto.randomUUID().slice(0, 12)}`, auth.sub, `chahpass_rzp_${rzpPaymentId}`, rzpPaymentId, now),
+  ]);
+
+  return c.json({ activated: true, chahPassExpiresAt: newExpiresAt, bonusChahCoins: 25 });
+});
+
+// Order Cancellation & Automatic Razorpay Refund + Stock/ChahCoins Restoration
+app.post('/api/v1/orders/:orderId/cancel', authGuardMiddleware, async (c) => {
+  const auth = c.get('auth')!;
+  const orderId = c.req.param('orderId');
+  const order = await c.env.DB.prepare(
+    `SELECT o.*, v.owner_user_id
+     FROM orders o
+     JOIN vendors v ON v.id = o.vendor_id
+     WHERE o.id = ? LIMIT 1`,
+  )
+    .bind(orderId)
+    .first<Record<string, unknown>>();
+
+  if (!order) {
+    throw new AppHttpError(404, 'ORDER_NOT_FOUND', 'Order Not Found', 'Order does not exist.');
+  }
+  const isCustomer = String(order.customer_id) === auth.sub;
+  const isVendorOwner = String(order.owner_user_id) === auth.sub || auth.roles.includes('OPS_ADMIN');
+  if (!isCustomer && !isVendorOwner) {
+    throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot cancel this order.');
+  }
+  const currentStatus = String(order.status);
+  if (isCustomer && currentStatus !== 'NEW') {
+    throw new AppHttpError(409, 'CANNOT_CANCEL_IN_PROGRESS', 'Order Already Preparing', 'Orders can only be cancelled by the customer before preparation starts.');
+  }
+  if (currentStatus === 'SERVED' || currentStatus === 'CANCELLED') {
+    throw new AppHttpError(409, 'ORDER_FINALIZED', 'Order Finalized', `Order is already ${currentStatus}.`);
+  }
+
+  const paidPaise = Math.max(0, Number(order.gross_paise ?? 0) - Number(order.instant_discount_paise ?? 0));
+  const razorpayPaymentId = String(order.razorpay_payment_id ?? '').trim();
+  let refundId: string | null = null;
+  let refundedPaise = paidPaise;
+  if (razorpayPaymentId && paidPaise > 0) {
+    const refund = await createRazorpayRefund(
+      c.env,
+      razorpayPaymentId,
+      paidPaise,
+      isVendorOwner ? 'Cancelled by Tapri Vendor' : 'Cancelled by Customer before prep',
+    );
+    refundId = refund.refundId;
+    refundedPaise = refund.refundedPaise;
+  }
+
+  const now = Date.now();
+  const orderItems = await c.env.DB.prepare(`SELECT menu_item_id, qty FROM order_items WHERE order_id = ?`)
+    .bind(orderId)
+    .all<{ menu_item_id: string; qty: number }>();
+
+  const stmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(`UPDATE orders SET status = 'CANCELLED', payment_status = 'REFUNDED', refund_id = ?, updated_at = ? WHERE id = ?`)
+      .bind(refundId, now, orderId),
+    c.env.DB.prepare(`UPDATE vendor_settlement_ledger SET settlement_status = 'VOIDED' WHERE order_id = ? AND settlement_status = 'PENDING'`)
+      .bind(orderId),
+  ];
+
+  const redeemedCoins = Number(order.chahcoins_redeemed ?? 0);
+  if (redeemedCoins > 0) {
+    stmts.push(
+      c.env.DB.prepare(`UPDATE wallets SET chahcoins_balance = chahcoins_balance + ?, updated_at = ? WHERE user_id = ?`)
+        .bind(redeemedCoins, now, String(order.customer_id)),
+    );
+  }
+  for (const item of orderItems.results ?? []) {
+    stmts.push(
+      c.env.DB.prepare(`UPDATE menu_items SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?`)
+        .bind(item.qty, now, item.menu_item_id),
+    );
+  }
+
+  await c.env.DB.batch(stmts);
+  c.executionCtx.waitUntil(
+    Promise.all([
+      c.env.CACHE_KV.delete(`menu:${String(order.vendor_id)}`),
+      broadcastToVendorBoard(c.env, String(order.vendor_id), {
+        type: 'ORDER_STATUS_CHANGED',
+        orderId,
+        tokenCode: String(order.token_code ?? ''),
+        status: 'CANCELLED',
+        updatedAt: now,
+      }),
+    ]),
+  );
+
+  return c.json({
+    cancelled: true,
+    orderId,
+    refundId,
+    refundedPaise,
+    message: refundId
+      ? `Order cancelled & Razorpay refund initiated (${refundId}).`
+      : 'Order cancelled and stock restored.',
+  });
+});
+
+// Verified Post-Serve Order Rating (5-Star Food + 0-100 Hygiene Slider -> Live Vendor Averages)
+app.post('/api/v1/orders/:orderId/rate', authGuardMiddleware, async (c) => {
+  const auth = c.get('auth')!;
+  const orderId = c.req.param('orderId');
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const foodRating = Math.round(Number(body.foodRating ?? 0));
+  const hygieneScore = Math.round(Number(body.hygieneScore ?? -1));
+  const reviewNote = String(body.reviewNote ?? '').trim().slice(0, 240);
+
+  if (foodRating < 1 || foodRating > 5) {
+    throw new AppHttpError(400, 'INVALID_FOOD_RATING', 'Invalid Food Rating', 'Choose a Food rating between 1 and 5 stars.');
+  }
+  if (hygieneScore < 0 || hygieneScore > 100) {
+    throw new AppHttpError(400, 'INVALID_HYGIENE_SCORE', 'Invalid Hygiene Score', 'Select a Hygiene rating between 0 and 100.');
+  }
+
+  const order = await c.env.DB.prepare(
+    `SELECT o.id, o.customer_id, o.vendor_id, o.status, o.rated_at, v.zone_id, v.pincode
+     FROM orders o
+     JOIN vendors v ON v.id = o.vendor_id
+     WHERE o.id = ? LIMIT 1`,
+  )
+    .bind(orderId)
+    .first<{
+      id: string;
+      customer_id: string;
+      vendor_id: string;
+      status: string;
+      rated_at: number | null;
+      zone_id: string;
+      pincode: string;
+    }>();
+
+  if (!order) {
+    throw new AppHttpError(404, 'ORDER_NOT_FOUND', 'Order Not Found', 'Order does not exist.');
+  }
+  if (order.customer_id !== auth.sub) {
+    throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You can only rate your own orders.');
+  }
+  if (order.status !== 'SERVED') {
+    throw new AppHttpError(409, 'ORDER_NOT_SERVED', 'Not Served Yet', 'You can rate Food & Hygiene once your order is served.');
+  }
+  if (order.rated_at) {
+    throw new AppHttpError(409, 'ALREADY_RATED', 'Already Rated', 'You have already rated this order.');
+  }
+
+  const now = Date.now();
+  const ratingId = `rtg_${crypto.randomUUID().slice(0, 12)}`;
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO order_ratings (id, order_id, vendor_id, customer_id, food_rating, hygiene_score, review_note, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(ratingId, order.id, order.vendor_id, auth.sub, foodRating, hygieneScore, reviewNote || null, now),
+    c.env.DB.prepare(
+      `UPDATE orders SET food_rating = ?, hygiene_rating = ?, rated_at = ?, updated_at = ? WHERE id = ?`,
+    ).bind(foodRating, hygieneScore, now, now, order.id),
+  ]);
+
+  const agg = await c.env.DB.prepare(
+    `SELECT ROUND(AVG(food_rating), 2) AS avg_rating,
+            ROUND(AVG(hygiene_score)) AS avg_hygiene,
+            COUNT(*) AS rating_count
+     FROM order_ratings
+     WHERE vendor_id = ?`,
+  )
+    .bind(order.vendor_id)
+    .first<{ avg_rating: number; avg_hygiene: number; rating_count: number }>();
+
+  const newAvgRating = Number(agg?.avg_rating ?? foodRating);
+  const newAvgHygiene = Math.max(0, Math.min(100, Math.round(Number(agg?.avg_hygiene ?? hygieneScore))));
+  const newRatingCount = Number(agg?.rating_count ?? 1);
+
+  await c.env.DB.prepare(
+    `UPDATE vendors SET rating = ?, hygiene_score = ?, rating_count = ? WHERE id = ?`,
+  )
+    .bind(newAvgRating, newAvgHygiene, newRatingCount, order.vendor_id)
+    .run();
+
+  c.executionCtx.waitUntil(
+    Promise.all([
+      c.env.CACHE_KV.delete(`menu:${order.vendor_id}`),
+      c.env.CACHE_KV.delete(`vendors:${order.zone_id}`),
+      order.pincode ? c.env.CACHE_KV.delete(`vendors:${order.zone_id}:${order.pincode}`) : Promise.resolve(),
+    ]),
+  );
+
+  return c.json({
+    rated: true,
+    orderId: order.id,
+    vendorId: order.vendor_id,
+    foodRating,
+    hygieneScore,
+    vendorAvgRating: newAvgRating,
+    vendorAvgHygiene: newAvgHygiene,
+    vendorRatingCount: newRatingCount,
   });
 });
 
@@ -797,6 +1399,7 @@ app.post('/api/v1/webhooks/razorpay', async (c) => {
 
 app.post('/api/v1/triggers/execute', authGuardMiddleware, rateLimitMiddleware(40, 'triggers'), requireIdempotencyKey, async (c) => {
   const auth = c.get('auth')!;
+  const verifiedContact = await requireDualVerifiedUser(c.env, auth.sub);
   const idempotencyKey = c.get('idempotencyKey')!;
   const body = (await c.req.json()) as { triggerCode?: string; payload?: Record<string, unknown> };
   const triggerCode = String(body.triggerCode ?? '').trim();
@@ -823,7 +1426,7 @@ app.post('/api/v1/triggers/execute', authGuardMiddleware, rateLimitMiddleware(40
     triggerCode,
     idempotencyKey,
     userId: auth.sub,
-    userEmail: auth.email,
+    userEmail: verifiedContact.email || auth.email,
     userName: auth.name,
     roles: auth.roles,
     payload: body.payload ?? {},
@@ -840,7 +1443,11 @@ app.post('/api/v1/triggers/execute', authGuardMiddleware, rateLimitMiddleware(40
 app.get('/api/v1/orders/me', authGuardMiddleware, async (c) => {
   const auth = c.get('auth')!;
   const ordersRes = await c.env.DB.prepare(
-    `SELECT o.*, v.name AS vendor_name, v.address AS vendor_address
+    `SELECT o.*,
+            v.name AS vendor_name,
+            COALESCE(NULLIF(o.pickup_address, ''), v.address) AS vendor_address,
+            COALESCE(NULLIF(o.pickup_lat, 0), v.lat) AS vendor_lat,
+            COALESCE(NULLIF(o.pickup_lng, 0), v.lng) AS vendor_lng
      FROM orders o
      JOIN vendors v ON v.id = o.vendor_id
      WHERE o.customer_id = ?
@@ -864,7 +1471,7 @@ app.get('/api/v1/wallet/me', authGuardMiddleware, async (c) => {
       .all(),
   ]);
   return c.json({
-    wallet: wallet ?? { user_id: auth.sub, balance_paise: 0, chahcoins_balance: 0, streak_count: 0, corporate_allowance_paise: 0 },
+    wallet: wallet ?? { user_id: auth.sub, balance_paise: 0, chahcoins_balance: 0, streak_count: 0, corporate_allowance_paise: 0, chahpass_expires_at: 0 },
     ledger: ledger.results ?? [],
   });
 });
@@ -912,7 +1519,7 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
   const vendorId = String(vendor.id);
   const todayIst = getIstDateKey();
 
-  const [queueRes, menuRes, todayLedgerRes, batchesRes] = await Promise.all([
+  const [queueRes, menuRes, todayLedgerRes, pendingHoldRes, batchesRes, kycRow] = await Promise.all([
     c.env.DB.prepare(
       `SELECT o.*, u.full_name AS customer_name
        FROM orders o
@@ -922,7 +1529,7 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
     )
       .bind(vendorId)
       .all(),
-    c.env.DB.prepare(`SELECT * FROM menu_items WHERE vendor_id = ? ORDER BY is_combo DESC, name ASC`)
+    c.env.DB.prepare(`SELECT * FROM menu_items WHERE vendor_id = ? AND is_available = 1 ORDER BY is_combo DESC, name ASC`)
       .bind(vendorId)
       .all(),
     c.env.DB.prepare(
@@ -937,10 +1544,20 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
       .bind(vendorId, todayIst)
       .first(),
     c.env.DB.prepare(
+      `SELECT COALESCE(SUM(net_delta_paise), 0) AS pending_hold_paise
+       FROM vendor_settlement_ledger
+       WHERE vendor_id = ? AND settlement_status = 'PENDING'`,
+    )
+      .bind(vendorId)
+      .first<{ pending_hold_paise: number }>(),
+    c.env.DB.prepare(
       `SELECT * FROM vendor_payout_batches WHERE vendor_id = ? ORDER BY created_at DESC LIMIT 15`,
     )
       .bind(vendorId)
       .all(),
+    c.env.DB.prepare(`SELECT * FROM vendor_kyc WHERE vendor_id = ? LIMIT 1`)
+      .bind(vendorId)
+      .first<Record<string, unknown>>(),
   ]);
 
   return c.json({
@@ -948,25 +1565,45 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
     queue: queueRes.results ?? [],
     menuItems: menuRes.results ?? [],
     todaySettlement: todayLedgerRes,
+    pendingHoldPaise: Number(pendingHoldRes?.pending_hold_paise ?? 0),
     payoutBatches: batchesRes.results ?? [],
+    kyc: kycRow ?? {
+      vendor_id: vendorId,
+      kyc_status: String(vendor.kyc_status ?? 'NOT_SUBMITTED'),
+      pan_verified: 0,
+      aadhaar_verified: 0,
+      payout_vpa: String(vendor.payout_vpa ?? ''),
+    },
   });
 });
 
-// Create Vendor Tapri Profile (Real Onboarding for Newly Registered Vendors)
+// Create Vendor Tapri Profile (Requires dual-verified account, compulsory Delhi NCR GPS & validated NCR pincode)
 app.post('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
   const auth = c.get('auth')!;
+  await requireDualVerifiedUser(c.env, auth.sub);
   const body = (await c.req.json()) as Record<string, unknown>;
   const name = String(body.name ?? '').trim();
   const specialty = String(body.specialty ?? '').trim();
   const address = String(body.address ?? '').trim();
-  const zoneId = String(body.zoneId ?? 'zone_blr_hsr').trim();
+  const zoneId = String(body.zoneId ?? 'zone_delhi').trim();
+  const rawPincode = String(body.pincode ?? '').trim();
   const payoutVpa = String(body.payoutVpa ?? '').trim();
+  const lat = Number(body.lat);
+  const lng = Number(body.lng);
 
   if (name.length < 3 || address.length < 4) {
     throw new AppHttpError(400, 'INVALID_TAPRI_PROFILE', 'Invalid Tapri Details', 'Enter a Tapri name (3+ chars) and counter address.');
   }
   if (!payoutVpa.includes('@') || payoutVpa.length < 5) {
     throw new AppHttpError(400, 'INVALID_VPA', 'Invalid UPI VPA', 'Enter a valid payout UPI ID (e.g., mytapri@okaxis).');
+  }
+  if (!isValidNcrCoordinate(lat, lng)) {
+    throw new AppHttpError(
+      400,
+      'INVALID_NCR_LOCATION',
+      'Tapri Map Location Required',
+      'Capture your Tapri GPS coordinates or paste a Delhi NCR Google Maps link (Lat 28.10–29.05, Lng 76.70–77.80).',
+    );
   }
 
   const existing = await c.env.DB.prepare(`SELECT id FROM vendors WHERE owner_user_id = ? LIMIT 1`)
@@ -976,54 +1613,267 @@ app.post('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', 'O
     throw new AppHttpError(409, 'VENDOR_PROFILE_EXISTS', 'Tapri Already Linked', 'Your account already has a linked Tapri counter.');
   }
 
+  const validatedPincode = await validateNcrPincode(rawPincode, zoneId);
   const [zone, owner] = await Promise.all([
-    c.env.DB.prepare(`SELECT id, center_lat, center_lng FROM micro_zones WHERE id = ?`)
-      .bind(zoneId)
-      .first<{ id: string; center_lat: number; center_lng: number }>(),
+    c.env.DB.prepare(`SELECT id FROM micro_zones WHERE id = ? AND is_serviceable = 1`)
+      .bind(validatedPincode.zoneId)
+      .first<{ id: string }>(),
     c.env.DB.prepare(`SELECT phone_hash FROM users WHERE id = ?`)
       .bind(auth.sub)
-      .first<{ phone_hash: string }>(),
+      .first<{ phone_hash: string | null }>(),
   ]);
   if (!zone) {
-    throw new AppHttpError(400, 'INVALID_ZONE', 'Invalid Micro-Zone', 'Selected micro-zone does not exist.');
+    throw new AppHttpError(400, 'INVALID_ZONE', 'Invalid Delhi NCR Zone', 'Selected zone is not serviceable in Phase 1.');
   }
 
   const vendorId = `vnd_${crypto.randomUUID().slice(0, 12)}`;
   const now = Date.now();
-  await c.env.DB.prepare(
-    `INSERT INTO vendors
-     (id, owner_user_id, owner_phone_hash, zone_id, name, specialty, address, lat, lng, is_open, rating, hygiene_score, payout_vpa, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 4.8, 95, ?, ?, ?)`,
-  )
-    .bind(
+  await c.env.DB.batch([
+    // Deduplicated pincode micro-division: multiple tapris in the same pincode link cleanly to 1 row
+    c.env.DB.prepare(
+      `INSERT OR IGNORE INTO pincode_micro_divisions (pincode, zone_id, locality_name, district, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).bind(validatedPincode.pincode, zone.id, validatedPincode.localityName, validatedPincode.district, now),
+    c.env.DB.prepare(
+      `INSERT INTO vendors
+       (id, owner_user_id, owner_phone_hash, zone_id, pincode, locality_name, name, specialty, address, lat, lng, is_open, rating, hygiene_score, payout_vpa, kyc_status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 4.8, 95, ?, 'NOT_SUBMITTED', ?)`,
+    ).bind(
       vendorId,
       auth.sub,
       owner?.phone_hash ?? (await sha256Hex(auth.sub)),
       zone.id,
+      validatedPincode.pincode,
+      validatedPincode.localityName,
       name.slice(0, 80),
-      (specialty || 'Kadak Adrak Chai & Crispy Aloo Samosa').slice(0, 120),
+      (specialty || 'Fresh Tapri Chai, Samosa & Street Snacks').slice(0, 120),
       address.slice(0, 160),
-      zone.center_lat,
-      zone.center_lng,
+      lat,
+      lng,
       payoutVpa.slice(0, 80),
       now,
-      now,
-    )
-    .run();
+    ),
+  ]);
 
-  c.executionCtx.waitUntil(c.env.CACHE_KV.delete(`vendors:${zone.id}`));
-  return c.json({ vendorId, zoneId: zone.id, name }, 201);
+  c.executionCtx.waitUntil(
+    Promise.all([
+      c.env.CACHE_KV.delete(`vendors:${zone.id}`),
+      c.env.CACHE_KV.delete(`vendors:${zone.id}:${validatedPincode.pincode}`),
+    ]),
+  );
+  return c.json(
+    {
+      vendorId,
+      zoneId: zone.id,
+      pincode: validatedPincode.pincode,
+      localityName: validatedPincode.localityName,
+      name,
+    },
+    201,
+  );
 });
 
-// Add Real Menu Item / Combo for Vendor Counter
+// Edit Vendor Tapri Profile, Map Location, Pincode & Open/Closed Status
+app.patch('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  await requireDualVerifiedUser(c.env, auth.sub);
+  const body = (await c.req.json()) as Record<string, unknown>;
+
+  const existing = await c.env.DB.prepare(`SELECT * FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{
+      id: string;
+      zone_id: string;
+      pincode: string;
+      locality_name: string;
+      name: string;
+      specialty: string;
+      address: string;
+      lat: number;
+      lng: number;
+      payout_vpa: string;
+      is_open: number;
+    }>();
+
+  if (!existing) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first.');
+  }
+
+  const name = body.name !== undefined ? String(body.name).trim() : existing.name;
+  const specialty = body.specialty !== undefined ? String(body.specialty).trim() : existing.specialty;
+  const address = body.address !== undefined ? String(body.address).trim() : existing.address;
+  const zoneId = body.zoneId !== undefined ? String(body.zoneId).trim() : existing.zone_id;
+  const rawPincode = body.pincode !== undefined ? String(body.pincode).trim() : existing.pincode;
+  const payoutVpa = body.payoutVpa !== undefined ? String(body.payoutVpa).trim() : existing.payout_vpa;
+  const lat = body.lat !== undefined ? Number(body.lat) : existing.lat;
+  const lng = body.lng !== undefined ? Number(body.lng) : existing.lng;
+  const isOpen = body.isOpen !== undefined ? (Boolean(body.isOpen) ? 1 : 0) : existing.is_open;
+
+  if (name.length < 3 || address.length < 4) {
+    throw new AppHttpError(400, 'INVALID_TAPRI_PROFILE', 'Invalid Tapri Details', 'Enter a Tapri name (3+ chars) and counter address.');
+  }
+  if (!payoutVpa.includes('@') || payoutVpa.length < 5) {
+    throw new AppHttpError(400, 'INVALID_VPA', 'Invalid UPI VPA', 'Enter a valid payout UPI ID (e.g., mytapri@okaxis).');
+  }
+  if (!isValidNcrCoordinate(lat, lng)) {
+    throw new AppHttpError(400, 'INVALID_NCR_LOCATION', 'Invalid NCR Location', 'Map location must be inside Delhi NCR (Lat 28.10–29.05, Lng 76.70–77.80).');
+  }
+
+  const validatedPincode = await validateNcrPincode(rawPincode, zoneId);
+
+  // STRICT PREPAID ORDER LOCATION PROTECTION:
+  // Block changing GPS coordinates, pincode, zone, or counter address while any paid order is unserved.
+  const locationChanged =
+    Math.abs(lat - existing.lat) > 0.0002 ||
+    Math.abs(lng - existing.lng) > 0.0002 ||
+    validatedPincode.pincode !== existing.pincode ||
+    validatedPincode.zoneId !== existing.zone_id ||
+    address !== existing.address;
+
+  if (locationChanged) {
+    const activeOrdersRow = await c.env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM orders
+       WHERE vendor_id = ? AND status IN ('NEW', 'FRYING', 'PREPARING', 'READY')`,
+    )
+      .bind(existing.id)
+      .first<{ cnt: number }>();
+    const activeCount = Number(activeOrdersRow?.cnt ?? 0);
+    if (activeCount > 0) {
+      throw new AppHttpError(
+        409,
+        'ACTIVE_ORDERS_BLOCK_RELOCATION',
+        'Active Prepaid Orders Pending',
+        `You have ${activeCount} active paid order(s). Serve all active orders first before changing your counter location, address, or pincode.`,
+      );
+    }
+  }
+
+  const now = Date.now();
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT OR IGNORE INTO pincode_micro_divisions (pincode, zone_id, locality_name, district, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).bind(validatedPincode.pincode, validatedPincode.zoneId, validatedPincode.localityName, validatedPincode.district, now),
+    c.env.DB.prepare(
+      `UPDATE vendors
+       SET name = ?, specialty = ?, address = ?, zone_id = ?, pincode = ?, locality_name = ?,
+           lat = ?, lng = ?, payout_vpa = ?, is_open = ?
+       WHERE id = ? AND owner_user_id = ?`,
+    ).bind(
+      name.slice(0, 80),
+      (specialty || 'Fresh Tapri Chai, Samosa & Street Snacks').slice(0, 120),
+      address.slice(0, 160),
+      validatedPincode.zoneId,
+      validatedPincode.pincode,
+      validatedPincode.localityName,
+      lat,
+      lng,
+      payoutVpa.slice(0, 80),
+      isOpen,
+      existing.id,
+      auth.sub,
+    ),
+  ]);
+
+  c.executionCtx.waitUntil(
+    Promise.all([
+      c.env.CACHE_KV.delete(`menu:${existing.id}`),
+      c.env.CACHE_KV.delete(`vendors:${existing.zone_id}`),
+      c.env.CACHE_KV.delete(`vendors:${validatedPincode.zoneId}`),
+      existing.pincode ? c.env.CACHE_KV.delete(`vendors:${existing.zone_id}:${existing.pincode}`) : Promise.resolve(),
+      c.env.CACHE_KV.delete(`vendors:${validatedPincode.zoneId}:${validatedPincode.pincode}`),
+    ]),
+  );
+
+  return c.json({
+    updated: true,
+    vendorId: existing.id,
+    zoneId: validatedPincode.zoneId,
+    pincode: validatedPincode.pincode,
+    localityName: validatedPincode.localityName,
+    isOpen: isOpen === 1,
+  });
+});
+
+// Fast 1-Tap Vendor Accepting Orders / Tea Break Switch (No profile validation overhead)
+app.patch('/api/v1/vendor/status', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json()) as { isOpen?: boolean };
+  const isOpen = body.isOpen ? 1 : 0;
+
+  const existing = await c.env.DB.prepare(`SELECT id, zone_id, pincode FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string; zone_id: string; pincode: string }>();
+  if (!existing) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first.');
+  }
+
+  await c.env.DB.prepare(`UPDATE vendors SET is_open = ? WHERE id = ?`).bind(isOpen, existing.id).run();
+
+  c.executionCtx.waitUntil(
+    Promise.all([
+      c.env.CACHE_KV.delete(`menu:${existing.id}`),
+      c.env.CACHE_KV.delete(`vendors:${existing.zone_id}`),
+      existing.pincode ? c.env.CACHE_KV.delete(`vendors:${existing.zone_id}:${existing.pincode}`) : Promise.resolve(),
+    ]),
+  );
+  return c.json({ updated: true, vendorId: existing.id, isOpen: isOpen === 1 });
+});
+
+// Upload Compressed Vendor Food Banner Image (stored in D1 vendor_banners, served via cacheable URL)
+app.post('/api/v1/vendor/banner', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json()) as { mimeType?: string; imageBase64?: string };
+  const mimeType = String(body.mimeType ?? 'image/jpeg').trim().toLowerCase();
+  const imageBase64 = String(body.imageBase64 ?? '').trim().replace(/^data:image\/[a-z]+;base64,/i, '');
+
+  if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mimeType)) {
+    throw new AppHttpError(400, 'INVALID_IMAGE_TYPE', 'Unsupported Format', 'Upload a JPEG, PNG, or WebP food photo.');
+  }
+  if (!imageBase64 || imageBase64.length > 350_000) {
+    throw new AppHttpError(400, 'BANNER_TOO_LARGE', 'Photo Too Large', 'Banner photo must be compressed under 250 KB.');
+  }
+
+  const vendor = await c.env.DB.prepare(`SELECT id, zone_id, pincode FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string; zone_id: string; pincode: string }>();
+  if (!vendor) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first.');
+  }
+
+  const now = Date.now();
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO vendor_banners (vendor_id, mime_type, image_base64, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(vendor_id) DO UPDATE SET mime_type = excluded.mime_type, image_base64 = excluded.image_base64, updated_at = excluded.updated_at`,
+    ).bind(vendor.id, mimeType === 'image/jpg' ? 'image/jpeg' : mimeType, imageBase64, now),
+    c.env.DB.prepare(`UPDATE vendors SET banner_updated_at = ? WHERE id = ?`).bind(now, vendor.id),
+  ]);
+
+  c.executionCtx.waitUntil(
+    Promise.all([
+      c.env.CACHE_KV.delete(`menu:${vendor.id}`),
+      c.env.CACHE_KV.delete(`vendors:${vendor.zone_id}`),
+      vendor.pincode ? c.env.CACHE_KV.delete(`vendors:${vendor.zone_id}:${vendor.pincode}`) : Promise.resolve(),
+    ]),
+  );
+
+  return c.json({ uploaded: true, vendorId: vendor.id, bannerUpdatedAt: now });
+});
+
+// Add Real Menu Item / Combo to Saved Daily Master Menu
 app.post('/api/v1/vendor/menu', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
   const auth = c.get('auth')!;
+  await requireDualVerifiedUser(c.env, auth.sub);
   const body = (await c.req.json()) as Record<string, unknown>;
   const name = String(body.name ?? '').trim();
   const category = String(body.category ?? 'Kulhad Chai').trim();
   const description = String(body.description ?? '').trim();
   const pricePaise = Math.floor(Number(body.pricePaise ?? 0));
   const stockQty = Math.max(0, Math.floor(Number(body.stockQty ?? 20)));
+  const defaultDailyQty = Math.max(1, Math.floor(Number(body.defaultDailyQty ?? (stockQty > 0 ? stockQty : 25))));
+  const isAvailableToday = body.isAvailableToday !== undefined ? (Boolean(body.isAvailableToday) ? 1 : 0) : 1;
   const isCombo = Boolean(body.isCombo) ? 1 : 0;
   const comboSavingsPaise = isCombo ? Math.max(0, Math.floor(Number(body.comboSavingsPaise ?? 500))) : 0;
 
@@ -1031,9 +1881,9 @@ app.post('/api/v1/vendor/menu', authGuardMiddleware, requireRole('VENDOR', 'OPS_
     throw new AppHttpError(400, 'INVALID_MENU_ITEM', 'Invalid Item', 'Enter an item name and price between ₹5 and ₹1,000.');
   }
 
-  const vendor = await c.env.DB.prepare(`SELECT id, zone_id FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+  const vendor = await c.env.DB.prepare(`SELECT id, zone_id, pincode FROM vendors WHERE owner_user_id = ? LIMIT 1`)
     .bind(auth.sub)
-    .first<{ id: string; zone_id: string }>();
+    .first<{ id: string; zone_id: string; pincode: string }>();
   if (!vendor) {
     throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first before adding menu items.');
   }
@@ -1042,16 +1892,195 @@ app.post('/api/v1/vendor/menu', authGuardMiddleware, requireRole('VENDOR', 'OPS_
   const now = Date.now();
   await c.env.DB.prepare(
     `INSERT INTO menu_items
-     (id, vendor_id, name, category, description, price_paise, stock_qty, is_combo, combo_savings_paise, is_available, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+     (id, vendor_id, name, category, description, price_paise, stock_qty, default_daily_qty, is_available_today, is_combo, combo_savings_paise, is_available, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
   )
-    .bind(itemId, vendor.id, name.slice(0, 80), category.slice(0, 40), description.slice(0, 160), pricePaise, stockQty, isCombo, comboSavingsPaise, now)
+    .bind(itemId, vendor.id, name.slice(0, 80), category.slice(0, 40), description.slice(0, 160), pricePaise, stockQty, defaultDailyQty, isAvailableToday, isCombo, comboSavingsPaise, now)
     .run();
 
   c.executionCtx.waitUntil(
-    Promise.all([c.env.CACHE_KV.delete(`menu:${vendor.id}`), c.env.CACHE_KV.delete(`vendors:${vendor.zone_id}`)]),
+    Promise.all([
+      c.env.CACHE_KV.delete(`menu:${vendor.id}`),
+      c.env.CACHE_KV.delete(`vendors:${vendor.zone_id}`),
+      vendor.pincode ? c.env.CACHE_KV.delete(`vendors:${vendor.zone_id}:${vendor.pincode}`) : Promise.resolve(),
+    ]),
   );
-  return c.json({ itemId, vendorId: vendor.id, name, pricePaise, stockQty }, 201);
+  return c.json({ itemId, vendorId: vendor.id, name, pricePaise, stockQty, defaultDailyQty, isAvailableToday: isAvailableToday === 1 }, 201);
+});
+
+// One-Tap Daily Master Menu Control: Open All Today, Close All, or Toggle Single Item
+app.post('/api/v1/vendor/menu/daily-toggle', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json()) as {
+    mode?: string;
+    itemId?: string;
+    isAvailableToday?: boolean;
+    resetStockToDefault?: boolean;
+  };
+  const mode = String(body.mode ?? '').toUpperCase();
+
+  const vendor = await c.env.DB.prepare(`SELECT id, zone_id, pincode FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string; zone_id: string; pincode: string }>();
+  if (!vendor) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first.');
+  }
+
+  const now = Date.now();
+  if (mode === 'OPEN_ALL') {
+    if (body.resetStockToDefault) {
+      await c.env.DB.prepare(
+        `UPDATE menu_items
+         SET is_available_today = 1, stock_qty = CASE WHEN default_daily_qty > 0 THEN default_daily_qty ELSE 25 END, updated_at = ?
+         WHERE vendor_id = ? AND is_available = 1`,
+      )
+        .bind(now, vendor.id)
+        .run();
+    } else {
+      await c.env.DB.prepare(
+        `UPDATE menu_items
+         SET is_available_today = 1,
+             stock_qty = CASE WHEN stock_qty <= 0 THEN (CASE WHEN default_daily_qty > 0 THEN default_daily_qty ELSE 25 END) ELSE stock_qty END,
+             updated_at = ?
+         WHERE vendor_id = ? AND is_available = 1`,
+      )
+        .bind(now, vendor.id)
+        .run();
+    }
+  } else if (mode === 'CLOSE_ALL') {
+    await c.env.DB.prepare(
+      `UPDATE menu_items SET is_available_today = 0, updated_at = ? WHERE vendor_id = ? AND is_available = 1`,
+    )
+      .bind(now, vendor.id)
+      .run();
+  } else if (mode === 'TOGGLE_ITEM' && body.itemId) {
+    const open = body.isAvailableToday ? 1 : 0;
+    if (open === 1) {
+      await c.env.DB.prepare(
+        `UPDATE menu_items
+         SET is_available_today = 1,
+             stock_qty = CASE WHEN stock_qty <= 0 THEN (CASE WHEN default_daily_qty > 0 THEN default_daily_qty ELSE 25 END) ELSE stock_qty END,
+             updated_at = ?
+         WHERE id = ? AND vendor_id = ? AND is_available = 1`,
+      )
+        .bind(now, body.itemId, vendor.id)
+        .run();
+    } else {
+      await c.env.DB.prepare(
+        `UPDATE menu_items SET is_available_today = 0, updated_at = ? WHERE id = ? AND vendor_id = ? AND is_available = 1`,
+      )
+        .bind(now, body.itemId, vendor.id)
+        .run();
+    }
+  } else {
+    throw new AppHttpError(400, 'INVALID_DAILY_TOGGLE', 'Bad Request', 'mode must be OPEN_ALL, CLOSE_ALL, or TOGGLE_ITEM.');
+  }
+
+  c.executionCtx.waitUntil(
+    Promise.all([
+      c.env.CACHE_KV.delete(`menu:${vendor.id}`),
+      c.env.CACHE_KV.delete(`vendors:${vendor.zone_id}`),
+      vendor.pincode ? c.env.CACHE_KV.delete(`vendors:${vendor.zone_id}:${vendor.pincode}`) : Promise.resolve(),
+    ]),
+  );
+
+  return c.json({ updated: true, mode });
+});
+
+// Edit Menu Item Details
+app.patch('/api/v1/vendor/menu/:itemId', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const itemId = c.req.param('itemId');
+  const body = (await c.req.json()) as Record<string, unknown>;
+
+  const item = await c.env.DB.prepare(
+    `SELECT m.*, v.owner_user_id, v.zone_id, v.pincode
+     FROM menu_items m JOIN vendors v ON v.id = m.vendor_id WHERE m.id = ?`,
+  )
+    .bind(itemId)
+    .first<{
+      id: string;
+      vendor_id: string;
+      name: string;
+      category: string;
+      description: string;
+      price_paise: number;
+      stock_qty: number;
+      is_combo: number;
+      combo_savings_paise: number;
+      owner_user_id: string;
+      zone_id: string;
+      pincode: string;
+    }>();
+
+  if (!item || (item.owner_user_id !== auth.sub && !auth.roles.includes('OPS_ADMIN'))) {
+    throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot edit this menu item.');
+  }
+
+  const name = body.name !== undefined ? String(body.name).trim() : item.name;
+  const category = body.category !== undefined ? String(body.category).trim() : item.category;
+  const description = body.description !== undefined ? String(body.description).trim() : item.description;
+  const pricePaise = body.pricePaise !== undefined ? Math.floor(Number(body.pricePaise)) : item.price_paise;
+  const stockQty = body.stockQty !== undefined ? Math.max(0, Math.floor(Number(body.stockQty))) : item.stock_qty;
+  const defaultDailyQty = body.defaultDailyQty !== undefined ? Math.max(1, Math.floor(Number(body.defaultDailyQty))) : Math.max(1, stockQty || 25);
+  const isAvailableToday = body.isAvailableToday !== undefined ? (Boolean(body.isAvailableToday) ? 1 : 0) : 1;
+  const isCombo = body.isCombo !== undefined ? (Boolean(body.isCombo) ? 1 : 0) : item.is_combo;
+  const comboSavingsPaise =
+    isCombo === 1
+      ? body.comboSavingsPaise !== undefined
+        ? Math.max(0, Math.floor(Number(body.comboSavingsPaise)))
+        : item.combo_savings_paise
+      : 0;
+
+  if (name.length < 2 || pricePaise < 500 || pricePaise > 100_000) {
+    throw new AppHttpError(400, 'INVALID_MENU_ITEM', 'Invalid Item', 'Enter an item name and price between ₹5 and ₹1,000.');
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE menu_items
+     SET name = ?, category = ?, description = ?, price_paise = ?, stock_qty = ?, default_daily_qty = ?, is_available_today = ?, is_combo = ?, combo_savings_paise = ?, updated_at = ?
+     WHERE id = ?`,
+  )
+    .bind(name.slice(0, 80), category.slice(0, 40), description.slice(0, 160), pricePaise, stockQty, defaultDailyQty, isAvailableToday, isCombo, comboSavingsPaise, Date.now(), itemId)
+    .run();
+
+  c.executionCtx.waitUntil(
+    Promise.all([
+      c.env.CACHE_KV.delete(`menu:${item.vendor_id}`),
+      c.env.CACHE_KV.delete(`vendors:${item.zone_id}`),
+      item.pincode ? c.env.CACHE_KV.delete(`vendors:${item.zone_id}:${item.pincode}`) : Promise.resolve(),
+    ]),
+  );
+  return c.json({ updated: true, itemId, name, pricePaise, stockQty });
+});
+
+// Delete / Remove Menu Item cleanly (soft-removes if referenced in past orders)
+app.delete('/api/v1/vendor/menu/:itemId', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const itemId = c.req.param('itemId');
+  const item = await c.env.DB.prepare(
+    `SELECT m.id, m.vendor_id, v.owner_user_id, v.zone_id, v.pincode
+     FROM menu_items m JOIN vendors v ON v.id = m.vendor_id WHERE m.id = ?`,
+  )
+    .bind(itemId)
+    .first<{ id: string; vendor_id: string; owner_user_id: string; zone_id: string; pincode: string }>();
+
+  if (!item || (item.owner_user_id !== auth.sub && !auth.roles.includes('OPS_ADMIN'))) {
+    throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot remove this menu item.');
+  }
+
+  await c.env.DB.prepare(`UPDATE menu_items SET is_available = 0, stock_qty = 0, updated_at = ? WHERE id = ?`)
+    .bind(Date.now(), itemId)
+    .run();
+
+  c.executionCtx.waitUntil(
+    Promise.all([
+      c.env.CACHE_KV.delete(`menu:${item.vendor_id}`),
+      c.env.CACHE_KV.delete(`vendors:${item.zone_id}`),
+      item.pincode ? c.env.CACHE_KV.delete(`vendors:${item.zone_id}:${item.pincode}`) : Promise.resolve(),
+    ]),
+  );
+  return c.json({ deleted: true, itemId });
 });
 
 app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
@@ -1075,7 +2104,7 @@ app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireR
     throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot modify this order.');
   }
   if (nextStatus === 'SERVED' && body.tokenCode && body.tokenCode.toUpperCase() !== order.token_code.toUpperCase()) {
-    throw new AppHttpError(400, 'TOKEN_MISMATCH', 'Token Mismatch', 'Scanned/entered pickup token does not match this order.');
+    throw new AppHttpError(400, 'TOKEN_MISMATCH', 'Token Mismatch', 'Entered pickup token does not match this order.');
   }
 
   const now = Date.now();
@@ -1102,11 +2131,11 @@ app.patch('/api/v1/vendor/menu/:itemId/stock', authGuardMiddleware, requireRole(
   const itemId = c.req.param('itemId');
   const body = (await c.req.json()) as { delta?: number; setQty?: number };
   const item = await c.env.DB.prepare(
-    `SELECT m.id, m.vendor_id, m.stock_qty, v.owner_user_id, v.zone_id
+    `SELECT m.id, m.vendor_id, m.stock_qty, v.owner_user_id, v.zone_id, v.pincode
      FROM menu_items m JOIN vendors v ON v.id = m.vendor_id WHERE m.id = ?`,
   )
     .bind(itemId)
-    .first<{ id: string; vendor_id: string; stock_qty: number; owner_user_id: string; zone_id: string }>();
+    .first<{ id: string; vendor_id: string; stock_qty: number; owner_user_id: string; zone_id: string; pincode: string }>();
 
   if (!item || (item.owner_user_id !== auth.sub && !auth.roles.includes('OPS_ADMIN'))) {
     throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot edit this menu item.');
@@ -1122,9 +2151,241 @@ app.patch('/api/v1/vendor/menu/:itemId/stock', authGuardMiddleware, requireRole(
     .run();
 
   c.executionCtx.waitUntil(
-    Promise.all([c.env.CACHE_KV.delete(`menu:${item.vendor_id}`), c.env.CACHE_KV.delete(`vendors:${item.zone_id}`)]),
+    Promise.all([
+      c.env.CACHE_KV.delete(`menu:${item.vendor_id}`),
+      c.env.CACHE_KV.delete(`vendors:${item.zone_id}`),
+      item.pincode ? c.env.CACHE_KV.delete(`vendors:${item.zone_id}:${item.pincode}`) : Promise.resolve(),
+    ]),
   );
   return c.json({ itemId, stockQty: nextQty });
+});
+
+// ---------------------------------------------------------------------------
+// 6B. AUTOMATED SYSTEM e-KYC (PAN + AADHAAR OTP, ZERO MANUAL REVIEW TEAM)
+// ---------------------------------------------------------------------------
+async function recomputeVendorKycStatus(env: Env, vendorId: string, now: number): Promise<string> {
+  const row = await env.DB.prepare(`SELECT pan_verified, aadhaar_verified FROM vendor_kyc WHERE vendor_id = ? LIMIT 1`)
+    .bind(vendorId)
+    .first<{ pan_verified: number; aadhaar_verified: number }>();
+
+  const nextStatus =
+    row && row.pan_verified === 1 && row.aadhaar_verified === 1
+      ? 'VERIFIED'
+      : row && (row.pan_verified === 1 || row.aadhaar_verified === 1)
+        ? 'PARTIAL'
+        : 'NOT_SUBMITTED';
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE vendor_kyc SET kyc_status = ?, verified_at = CASE WHEN ? = 'VERIFIED' THEN COALESCE(verified_at, ?) ELSE verified_at END, updated_at = ? WHERE vendor_id = ?`,
+    ).bind(nextStatus, nextStatus, now, now, vendorId),
+    env.DB.prepare(`UPDATE vendors SET kyc_status = ? WHERE id = ?`).bind(nextStatus, vendorId),
+  ]);
+  return nextStatus;
+}
+
+app.get('/api/v1/vendor/kyc', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const vendor = await c.env.DB.prepare(`SELECT id, payout_vpa, kyc_status FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string; payout_vpa: string; kyc_status: string }>();
+  if (!vendor) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile before starting e-KYC.');
+  }
+
+  const kyc = await c.env.DB.prepare(`SELECT * FROM vendor_kyc WHERE vendor_id = ? LIMIT 1`)
+    .bind(vendor.id)
+    .first<Record<string, unknown>>();
+
+  return c.json({
+    kyc: kyc ?? {
+      vendor_id: vendor.id,
+      legal_name: '',
+      pan_masked: null,
+      pan_verified: 0,
+      pan_holder_name: null,
+      aadhaar_masked: null,
+      aadhaar_verified: 0,
+      bank_account_last4: null,
+      bank_ifsc: null,
+      payout_vpa: vendor.payout_vpa,
+      fssai_number: null,
+      kyc_status: vendor.kyc_status,
+    },
+  });
+});
+
+app.post('/api/v1/vendor/kyc/pan', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), rateLimitMiddleware(10, 'kyc_pan'), async (c) => {
+  const auth = c.get('auth')!;
+  await requireDualVerifiedUser(c.env, auth.sub);
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const pan = String(body.pan ?? '').trim();
+  const legalName = String(body.legalName ?? auth.name).trim();
+
+  const vendor = await c.env.DB.prepare(`SELECT id, payout_vpa, zone_id, pincode FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string; payout_vpa: string; zone_id: string; pincode: string }>();
+  if (!vendor) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first.');
+  }
+
+  const verifiedPan = await verifyPanAutomated(c.env, pan, legalName);
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `INSERT INTO vendor_kyc (vendor_id, owner_user_id, legal_name, pan_masked, pan_hash, pan_verified, pan_holder_name, payout_vpa, kyc_status, updated_at)
+     VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'PARTIAL', ?)
+     ON CONFLICT(vendor_id) DO UPDATE SET
+       legal_name = excluded.legal_name,
+       pan_masked = excluded.pan_masked,
+       pan_hash = excluded.pan_hash,
+       pan_verified = 1,
+       pan_holder_name = excluded.pan_holder_name,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(vendor.id, auth.sub, verifiedPan.registeredName, verifiedPan.panMasked, verifiedPan.panHash, verifiedPan.registeredName, vendor.payout_vpa, now)
+    .run();
+
+  const kycStatus = await recomputeVendorKycStatus(c.env, vendor.id, now);
+  c.executionCtx.waitUntil(c.env.CACHE_KV.delete(`vendors:${vendor.zone_id}`));
+
+  return c.json({
+    panVerified: true,
+    panMasked: verifiedPan.panMasked,
+    panHolderName: verifiedPan.registeredName,
+    kycStatus,
+  });
+});
+
+app.post('/api/v1/vendor/kyc/aadhaar/otp', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), rateLimitMiddleware(8, 'kyc_aadhaar_otp'), async (c) => {
+  const auth = c.get('auth')!;
+  await requireDualVerifiedUser(c.env, auth.sub);
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const aadhaarNumber = String(body.aadhaarNumber ?? '');
+
+  const vendor = await c.env.DB.prepare(`SELECT id, payout_vpa FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string; payout_vpa: string }>();
+  if (!vendor) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first.');
+  }
+
+  const result = await sendAadhaarOtpAutomated(c.env, aadhaarNumber);
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `INSERT INTO vendor_kyc (vendor_id, owner_user_id, legal_name, aadhaar_masked, aadhaar_ref_id, aadhaar_verified, payout_vpa, kyc_status, updated_at)
+     VALUES (?, ?, ?, ?, ?, 0, ?, 'PARTIAL', ?)
+     ON CONFLICT(vendor_id) DO UPDATE SET
+       aadhaar_masked = excluded.aadhaar_masked,
+       aadhaar_ref_id = excluded.aadhaar_ref_id,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(vendor.id, auth.sub, auth.name, result.aadhaarMasked, result.refId, vendor.payout_vpa, now)
+    .run();
+
+  return c.json({
+    otpSent: true,
+    aadhaarMasked: result.aadhaarMasked,
+    message: result.message,
+  });
+});
+
+app.post('/api/v1/vendor/kyc/aadhaar/verify', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), rateLimitMiddleware(10, 'kyc_aadhaar_verify'), async (c) => {
+  const auth = c.get('auth')!;
+  await requireDualVerifiedUser(c.env, auth.sub);
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const otp = String(body.otp ?? '');
+
+  const vendor = await c.env.DB.prepare(`SELECT id, zone_id FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string; zone_id: string }>();
+  if (!vendor) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first.');
+  }
+
+  const kycRow = await c.env.DB.prepare(`SELECT aadhaar_ref_id, aadhaar_masked FROM vendor_kyc WHERE vendor_id = ? LIMIT 1`)
+    .bind(vendor.id)
+    .first<{ aadhaar_ref_id: string | null; aadhaar_masked: string | null }>();
+  if (!kycRow?.aadhaar_ref_id) {
+    throw new AppHttpError(400, 'MISSING_AADHAAR_REF', 'Request Aadhaar OTP First', 'Please send Aadhaar OTP before verifying.');
+  }
+
+  const verified = await verifyAadhaarOtpAutomated(c.env, kycRow.aadhaar_ref_id, otp);
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `UPDATE vendor_kyc
+     SET aadhaar_verified = 1,
+         legal_name = CASE WHEN legal_name = '' THEN ? ELSE legal_name END,
+         updated_at = ?
+     WHERE vendor_id = ?`,
+  )
+    .bind(verified.verifiedName || auth.name, now, vendor.id)
+    .run();
+
+  const kycStatus = await recomputeVendorKycStatus(c.env, vendor.id, now);
+  c.executionCtx.waitUntil(c.env.CACHE_KV.delete(`vendors:${vendor.zone_id}`));
+
+  return c.json({
+    aadhaarVerified: true,
+    aadhaarMasked: kycRow.aadhaar_masked ?? '',
+    verifiedName: verified.verifiedName,
+    kycStatus,
+  });
+});
+
+app.patch('/api/v1/vendor/kyc/payout', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  await requireDualVerifiedUser(c.env, auth.sub);
+  const body = (await c.req.json()) as Record<string, unknown>;
+  const payoutVpa = String(body.payoutVpa ?? '').trim();
+  const bankIfscRaw = String(body.bankIfsc ?? '').trim();
+  const bankAccountNumber = String(body.bankAccountNumber ?? '').replace(/\D/g, '');
+  const fssaiNumber = String(body.fssaiNumber ?? '').replace(/\D/g, '').slice(0, 14);
+  const razorpayAccountId = String(body.razorpayAccountId ?? '').trim().slice(0, 40);
+
+  if (!payoutVpa.includes('@') || payoutVpa.length < 5) {
+    throw new AppHttpError(400, 'INVALID_VPA', 'Invalid UPI VPA', 'Enter a valid UPI ID (e.g., mytapri@okaxis).');
+  }
+  if (razorpayAccountId && !razorpayAccountId.startsWith('acc_')) {
+    throw new AppHttpError(400, 'INVALID_ROUTE_ACCOUNT', 'Invalid Route Account ID', 'Razorpay Route Linked Account ID must start with acc_.');
+  }
+  const bankIfsc = bankIfscRaw ? validateIfsc(bankIfscRaw) : null;
+  const bankLast4 = bankAccountNumber.length >= 4 ? bankAccountNumber.slice(-4) : null;
+
+  const vendor = await c.env.DB.prepare(`SELECT id FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string }>();
+  if (!vendor) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first.');
+  }
+
+  const now = Date.now();
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO vendor_kyc (vendor_id, owner_user_id, legal_name, bank_account_last4, bank_ifsc, payout_vpa, fssai_number, kyc_status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'NOT_SUBMITTED', ?)
+       ON CONFLICT(vendor_id) DO UPDATE SET
+         bank_account_last4 = COALESCE(excluded.bank_account_last4, vendor_kyc.bank_account_last4),
+         bank_ifsc = COALESCE(excluded.bank_ifsc, vendor_kyc.bank_ifsc),
+         payout_vpa = excluded.payout_vpa,
+         fssai_number = COALESCE(NULLIF(excluded.fssai_number, ''), vendor_kyc.fssai_number),
+         updated_at = excluded.updated_at`,
+    ).bind(vendor.id, auth.sub, auth.name, bankLast4, bankIfsc, payoutVpa.slice(0, 80), fssaiNumber || null, now),
+    c.env.DB.prepare(
+      `UPDATE vendors
+       SET payout_vpa = ?,
+           razorpay_account_id = COALESCE(NULLIF(?, ''), razorpay_account_id)
+       WHERE id = ?`,
+    ).bind(payoutVpa.slice(0, 80), razorpayAccountId, vendor.id),
+  ]);
+
+  return c.json({
+    updated: true,
+    payoutVpa,
+    bankIfsc,
+    bankAccountLast4: bankLast4,
+    fssaiNumber: fssaiNumber || null,
+    razorpayAccountId: razorpayAccountId || null,
+  });
 });
 
 // ---------------------------------------------------------------------------

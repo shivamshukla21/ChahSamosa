@@ -1,4 +1,5 @@
 import { getIstDateKey, getIstMonthKey } from './crypto';
+import { executeRazorpayRouteTransfer } from './razorpay';
 import type { Env } from './types';
 
 export async function handleScheduledCron(event: ScheduledController, env: Env): Promise<void> {
@@ -11,7 +12,7 @@ export async function handleScheduledCron(event: ScheduledController, env: Env):
     return;
   }
 
-  // 2. Nightly 11:30 PM IST (18:00 UTC): EOD vendor settlement batches + Resend statements
+  // 2. Nightly 11:30 PM IST (18:00 UTC): Real Razorpay Route transfers for KYC-verified linked vendors
   if (event.cron === '0 18 * * *') {
     await runNightlyVendorSettlement(env, now);
     return;
@@ -58,7 +59,6 @@ async function evaluateVendorBypassRisk(env: Env, now: number): Promise<void> {
   for (const row of stats.results ?? []) {
     if (row.nearby_opens < 15) continue;
     const conversionPct = Math.round((row.paid_orders / Math.max(row.nearby_opens, 1)) * 100);
-    // Conversion cliff below 8% with high nearby counter scans indicates likely personal-UPI bypass
     const riskScore = conversionPct < 8 ? Math.min(100, 100 - conversionPct * 6) : Math.max(0, 25 - conversionPct);
     const status = riskScore >= 70 ? 'FLAGGED_BYPASS' : riskScore >= 40 ? 'WATCH' : 'CLEAN';
     await env.DB.prepare(`UPDATE vendors SET bypass_risk_score = ?, bypass_flag_status = ? WHERE id = ?`)
@@ -72,6 +72,7 @@ async function runNightlyVendorSettlement(env: Env, now: number): Promise<void> 
   const pendingVendors = await env.DB.prepare(
     `SELECT l.vendor_id,
             v.payout_vpa,
+            v.razorpay_account_id,
             v.name AS vendor_name,
             u.email AS owner_email,
             COUNT(CASE WHEN l.entry_type = 'ORDER_PAYABLE' THEN 1 END) AS order_count,
@@ -83,7 +84,9 @@ async function runNightlyVendorSettlement(env: Env, now: number): Promise<void> 
      FROM vendor_settlement_ledger l
      JOIN vendors v ON v.id = l.vendor_id
      JOIN users u ON u.id = v.owner_user_id
-     WHERE l.settlement_status = 'PENDING' AND l.settlement_date <= ?
+     WHERE l.settlement_status = 'PENDING'
+       AND l.settlement_date <= ?
+       AND v.kyc_status = 'VERIFIED'
      GROUP BY l.vendor_id
      HAVING net_payout_paise > 0`,
   )
@@ -91,8 +94,9 @@ async function runNightlyVendorSettlement(env: Env, now: number): Promise<void> 
     .all<{
       vendor_id: string;
       payout_vpa: string;
+      razorpay_account_id: string | null;
       vendor_name: string;
-      owner_email: string;
+      owner_email: string | null;
       order_count: number;
       total_gross_paise: number;
       total_commission_paise: number;
@@ -102,17 +106,30 @@ async function runNightlyVendorSettlement(env: Env, now: number): Promise<void> 
     }>();
 
   for (const row of pendingVendors.results ?? []) {
+    const linkedAccountId = (row.razorpay_account_id ?? '').trim();
+    if (!linkedAccountId.startsWith('acc_')) {
+      // Honest accounting: never fabricate fake UTRs; keep ledger PENDING until Razorpay Route linked account is configured
+      continue;
+    }
+
+    const transfer = await executeRazorpayRouteTransfer(env, linkedAccountId, row.net_payout_paise, {
+      vendor_id: row.vendor_id,
+      settlement_date: settlementDate,
+    });
+    if (!transfer) {
+      continue;
+    }
+
     const batchId = `batch_${crypto.randomUUID().slice(0, 12)}`;
     const idempotencyKey = `payout_${row.vendor_id}_${settlementDate}`;
-    const utrNumber = `UTR${settlementDate.replace(/-/g, '')}${batchId.slice(-6).toUpperCase()}`;
 
     await env.DB.batch([
       env.DB.prepare(
         `INSERT OR IGNORE INTO vendor_payout_batches
          (batch_id, idempotency_key, vendor_id, settlement_date, order_count, total_gross_paise,
           total_commission_paise, total_gst_paise, total_bonus_paise, net_payout_paise, payout_vpa,
-          utr_number, status, created_at, settled_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SETTLED', ?, ?)`,
+          utr_number, route_transfer_id, status, created_at, settled_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SETTLED', ?, ?)`,
       ).bind(
         batchId,
         idempotencyKey,
@@ -125,7 +142,8 @@ async function runNightlyVendorSettlement(env: Env, now: number): Promise<void> 
         row.total_bonus_paise,
         row.net_payout_paise,
         row.payout_vpa,
-        utrNumber,
+        transfer.transferId,
+        transfer.transferId,
         now,
         now,
       ),
@@ -136,7 +154,7 @@ async function runNightlyVendorSettlement(env: Env, now: number): Promise<void> 
       ).bind(batchId, row.vendor_id, settlementDate),
     ]);
 
-    if (env.RESEND_API_KEY && env.RESEND_FROM_EMAIL) {
+    if (env.RESEND_API_KEY && row.owner_email) {
       await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
@@ -144,17 +162,17 @@ async function runNightlyVendorSettlement(env: Env, now: number): Promise<void> 
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          from: env.RESEND_FROM_EMAIL,
+          from: env.RESEND_FROM_EMAIL || 'ChahSamosa <onboarding@resend.dev>',
           to: [row.owner_email],
-          subject: `ChahSamosa EOD Settlement (${settlementDate}) — ₹${(row.net_payout_paise / 100).toFixed(2)} Settled`,
-          html: `<h2>${row.vendor_name} — Daily Settlement Statement</h2>
+          subject: `ChahSamosa Route Settlement (${settlementDate}) — ₹${(row.net_payout_paise / 100).toFixed(2)} Transferred`,
+          html: `<h2>${row.vendor_name} — Daily Razorpay Route Settlement</h2>
                  <p>Date: ${settlementDate} | Orders: ${row.order_count}</p>
                  <p>Gross Sales: ₹${(row.total_gross_paise / 100).toFixed(2)}<br/>
                     Platform Commission: -₹${(row.total_commission_paise / 100).toFixed(2)}<br/>
                     GST on Commission: -₹${(row.total_gst_paise / 100).toFixed(2)}<br/>
-                    Wallet Referral Bonuses: +₹${(row.total_bonus_paise / 100).toFixed(2)}<br/>
-                    <strong>Net Settled to ${row.payout_vpa}: ₹${(row.net_payout_paise / 100).toFixed(2)}</strong><br/>
-                    UTR: ${utrNumber}</p>`,
+                    Promo / Referral Credits: +₹${(row.total_bonus_paise / 100).toFixed(2)}<br/>
+                    <strong>Net Transferred via Razorpay Route (${linkedAccountId}): ₹${(row.net_payout_paise / 100).toFixed(2)}</strong><br/>
+                    Transfer ID: ${transfer.transferId}</p>`,
         }),
       }).catch(() => undefined);
     }

@@ -1,5 +1,6 @@
 package com.example.ui.vendor
 
+import android.annotation.SuppressLint
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -20,28 +21,43 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.AccountBalance
 import androidx.compose.material.icons.outlined.ConfirmationNumber
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Storefront
 import androidx.compose.material.icons.rounded.AccountBalance
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ConfirmationNumber
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Storefront
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Whatshot
+import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,6 +73,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -68,35 +85,34 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilterChip
-import androidx.compose.ui.text.input.KeyboardType
 import com.example.R
 import com.example.domain.model.AppRole
+import com.example.domain.model.MenuItem
 import com.example.domain.model.MicroZone
 import com.example.domain.model.OrderToken
 import com.example.domain.model.UserSessionProfile
 import com.example.domain.model.VendorDashboardData
 import com.example.domain.model.formatRupees
+import com.example.ui.common.AccountVerificationCard
+import com.example.ui.common.DualVerificationBanner
 import com.example.ui.common.EmptyStateCard
+import com.example.ui.common.LegalComplianceCard
 import com.example.ui.common.ProblemErrorCard
 import com.example.ui.common.TokenQrMatrix
 import com.example.ui.common.WorkspaceSwitcherChip
+import com.example.ui.common.openTapriInGoogleMaps
 import com.example.ui.theme.CurrencyMonoStyle
 import com.example.ui.theme.TokenDisplayStyle
+import com.example.ui.viewmodel.AppSessionUiState
+import com.example.ui.viewmodel.VendorUiState
 import com.example.ui.viewmodel.VendorViewModel
 
 private enum class VendorTab(
@@ -111,20 +127,40 @@ private enum class VendorTab(
     HUB(R.string.nav_vendor_hub, Icons.Rounded.Storefront, Icons.Outlined.Storefront, "vendor_tab_hub"),
 }
 
+@SuppressLint("UnusedBoxWithConstraintsScope")
 @Composable
 fun VendorWorkspaceShell(
     session: UserSessionProfile,
+    sessionUiState: AppSessionUiState,
     zones: List<MicroZone>,
     vendorViewModel: VendorViewModel,
+    onSendContactOtp: (channel: String, target: String) -> Unit,
+    onVerifyAndLinkContact: (channel: String, target: String, otpCode: String) -> Unit,
     onSwitchWorkspace: (AppRole) -> Unit,
     onLogout: () -> Unit,
+    onDeleteAccount: () -> Unit,
 ) {
     var currentTab by rememberSaveable { mutableStateOf(VendorTab.QUEUE) }
+    var soundboxEnabled by rememberSaveable { mutableStateOf(true) }
+    var soundboxLanguage by rememberSaveable { mutableStateOf(SoundboxLanguage.HINDI) }
     val state by vendorViewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val soundbox = rememberVendorSoundboxController()
 
     LaunchedEffect(session.userId) {
-        vendorViewModel.refreshDashboard()
+        vendorViewModel.refreshDashboard(forceRefresh = false, userId = session.userId)
+    }
+
+    LaunchedEffect(state.soundboxAnnouncement?.id) {
+        val alert = state.soundboxAnnouncement ?: return@LaunchedEffect
+        if (soundboxEnabled) {
+            soundbox.announceOrderPayment(
+                amountPaise = alert.amountPaise,
+                tokenCode = alert.tokenCode,
+                language = soundboxLanguage,
+            )
+        }
+        vendorViewModel.consumeSoundboxAnnouncement()
     }
 
     LaunchedEffect(state.actionBanner) {
@@ -140,13 +176,13 @@ fun VendorWorkspaceShell(
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
+        val useRail = this.maxWidth >= 600.dp
 
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && state.dashboard != null) {
                     NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                         VendorTab.entries.forEach { tab ->
                             val selected = tab == currentTab
@@ -159,7 +195,14 @@ fun VendorWorkspaceShell(
                                         contentDescription = stringResource(tab.labelRes),
                                     )
                                 },
-                                label = { Text(stringResource(tab.labelRes)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(tab.labelRes),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                                 modifier = Modifier.testTag(tab.testTag),
                             )
                         }
@@ -168,7 +211,7 @@ fun VendorWorkspaceShell(
             },
         ) { innerPadding ->
             Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                if (useRail) {
+                if (useRail && state.dashboard != null) {
                     NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
                         VendorTab.entries.forEach { tab ->
                             val selected = tab == currentTab
@@ -181,7 +224,14 @@ fun VendorWorkspaceShell(
                                         contentDescription = stringResource(tab.labelRes),
                                     )
                                 },
-                                label = { Text(stringResource(tab.labelRes)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(tab.labelRes),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                                 modifier = Modifier.testTag(tab.testTag),
                             )
                         }
@@ -194,7 +244,6 @@ fun VendorWorkspaceShell(
                         .background(MaterialTheme.colorScheme.background)
                         .statusBarsPadding(),
                 ) {
-                    // Dedicated Vendor Counter Header
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -208,26 +257,47 @@ fun VendorWorkspaceShell(
                                 style = MaterialTheme.typography.headlineSmall,
                             )
                             Text(
-                                text = "One-Handed Rush Board • Live Durable Object Sync",
+                                text = state.dashboard?.vendor?.let {
+                                    "${it.localityName.ifBlank { "Delhi NCR" }} • ${it.pincode.ifBlank { "Pin Pending" }} • Live Sync"
+                                } ?: "One-Handed Rush Board • Delhi NCR",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                             WorkspaceSwitcherChip(
                                 activeRole = session.activeWorkspace,
                                 availableRoles = session.roles,
                                 onSelectRole = onSwitchWorkspace,
                             )
-                            IconButton(onClick = vendorViewModel::refreshDashboard) {
+                            IconButton(
+                                onClick = { soundboxEnabled = !soundboxEnabled },
+                                modifier = Modifier.testTag("vendor_header_soundbox_toggle"),
+                            ) {
+                                Icon(
+                                    imageVector = if (soundboxEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                                    contentDescription = if (soundboxEnabled) "Mute Voice Soundbox" else "Unmute Voice Soundbox",
+                                    tint = if (soundboxEnabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(onClick = { vendorViewModel.refreshDashboard(forceRefresh = true) }) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.cd_refresh))
                             }
                         }
                     }
 
+                    if (!session.isDualVerified && state.dashboard != null) {
+                        Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                            DualVerificationBanner(
+                                session = session,
+                                onVerifyNow = { currentTab = VendorTab.HUB },
+                            )
+                        }
+                    }
+
                     if (state.error != null && state.error?.code != "VENDOR_PROFILE_NOT_FOUND") {
                         Box(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                            ProblemErrorCard(error = state.error!!, onRetry = vendorViewModel::refreshDashboard)
+                            ProblemErrorCard(error = state.error!!, onRetry = { vendorViewModel.refreshDashboard(forceRefresh = true) })
                         }
                     }
 
@@ -236,18 +306,64 @@ fun VendorWorkspaceShell(
                             CircularProgressIndicator()
                         }
                     } else if (state.dashboard == null) {
-                        VendorOnboardingForm(
-                            zones = zones,
-                            isMutating = state.isMutating,
-                            onCreateTapri = vendorViewModel::createTapriProfile,
-                            onLogout = onLogout,
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            if (!session.isDualVerified) {
+                                AccountVerificationCard(
+                                    session = session,
+                                    isBusy = sessionUiState.profileVerifyBusy,
+                                    statusMessage = sessionUiState.profileVerifyStatus,
+                                    errorMessage = sessionUiState.profileVerifyError,
+                                    onSendContactOtp = onSendContactOtp,
+                                    onVerifyAndLinkContact = onVerifyAndLinkContact,
+                                )
+                            }
+                            VendorTapriProfileForm(
+                                title = "Launch Your Tapri Counter",
+                                submitLabel = "Launch Tapri Counter",
+                                zones = zones,
+                                isMutating = state.isMutating,
+                                isDualVerified = session.isDualVerified,
+                                pincodeBusy = state.pincodeBusy,
+                                pincodeValidation = state.pincodeValidation,
+                                pincodeError = state.pincodeError,
+                                onValidatePincode = vendorViewModel::validatePincode,
+                                onClearPincodeValidation = vendorViewModel::clearPincodeValidation,
+                                onSubmit = { name, specialty, address, zoneId, pincode, lat, lng, vpa, _ ->
+                                    vendorViewModel.createTapriProfile(name, specialty, address, zoneId, pincode, lat, lng, vpa)
+                                },
+                            )
+                            OutlinedButton(
+                                onClick = onLogout,
+                                modifier = Modifier.fillMaxWidth().height(48.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Sign Out")
+                            }
+                        }
                     } else {
                         val dashboard = state.dashboard!!
                         when (currentTab) {
                             VendorTab.QUEUE -> VendorQueueTab(
                                 dashboard = dashboard,
                                 isMutating = state.isMutating,
+                                soundboxEnabled = soundboxEnabled,
+                                soundboxLanguage = soundboxLanguage,
+                                onToggleAcceptingOrders = vendorViewModel::toggleAcceptingOrders,
+                                onSelectSoundboxLanguage = { soundboxLanguage = it },
+                                onTestSoundbox = {
+                                    soundbox.announceOrderPayment(
+                                        amountPaise = 4500,
+                                        tokenCode = "A24",
+                                        language = soundboxLanguage,
+                                    )
+                                },
                                 onAdvanceStatus = vendorViewModel::advanceOrderStatus,
                             )
                             VendorTab.BATCH -> VendorBatchAndStockTab(
@@ -255,12 +371,49 @@ fun VendorWorkspaceShell(
                                 isMutating = state.isMutating,
                                 onUpdateStock = vendorViewModel::updateStock,
                                 onAnnounceBatch = vendorViewModel::announceFreshBatch,
-                                onAddMenuItem = vendorViewModel::addMenuItem,
+                                onDailyToggleMenu = vendorViewModel::dailyToggleMenu,
+                                onAddMenuItem = { name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs ->
+                                    vendorViewModel.addMenuItem(name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true)
+                                },
+                                onUpdateMenuItem = { id, name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs ->
+                                    vendorViewModel.updateMenuItem(id, name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true)
+                                },
+                                onDeleteMenuItem = vendorViewModel::deleteMenuItem,
                             )
-                            VendorTab.SETTLEMENTS -> VendorSettlementTab(dashboard = dashboard)
-                            VendorTab.HUB -> VendorGrowthHubTab(
+                            VendorTab.SETTLEMENTS -> VendorSettlementTab(
                                 dashboard = dashboard,
+                                onOpenKyc = { currentTab = VendorTab.HUB },
+                            )
+                            VendorTab.HUB -> VendorGrowthHubTab(
+                                session = session,
+                                sessionUiState = sessionUiState,
+                                zones = zones,
+                                state = state,
+                                dashboard = dashboard,
+                                configuredBaseUrl = vendorViewModel.configuredBaseUrl,
+                                soundboxEnabled = soundboxEnabled,
+                                soundboxLanguage = soundboxLanguage,
+                                onToggleSoundbox = { soundboxEnabled = it },
+                                onSelectSoundboxLanguage = { soundboxLanguage = it },
+                                onTestSoundbox = {
+                                    soundbox.announceOrderPayment(
+                                        amountPaise = 4500,
+                                        tokenCode = "A24",
+                                        language = soundboxLanguage,
+                                    )
+                                },
+                                onUploadFoodBanner = vendorViewModel::uploadFoodBanner,
+                                onSendContactOtp = onSendContactOtp,
+                                onVerifyAndLinkContact = onVerifyAndLinkContact,
+                                onValidatePincode = vendorViewModel::validatePincode,
+                                onClearPincodeValidation = vendorViewModel::clearPincodeValidation,
+                                onUpdateProfile = vendorViewModel::updateTapriProfile,
+                                onVerifyPan = vendorViewModel::verifyPan,
+                                onSendAadhaarOtp = vendorViewModel::sendAadhaarOtp,
+                                onVerifyAadhaarOtp = vendorViewModel::verifyAadhaarOtp,
+                                onSaveKycPayout = vendorViewModel::saveKycPayout,
                                 onLogout = onLogout,
+                                onDeleteAccount = onDeleteAccount,
                             )
                         }
                     }
@@ -274,28 +427,138 @@ fun VendorWorkspaceShell(
 private fun VendorQueueTab(
     dashboard: VendorDashboardData,
     isMutating: Boolean,
+    soundboxEnabled: Boolean,
+    soundboxLanguage: SoundboxLanguage,
+    onToggleAcceptingOrders: (Boolean) -> Unit,
+    onSelectSoundboxLanguage: (SoundboxLanguage) -> Unit,
+    onTestSoundbox: () -> Unit,
     onAdvanceStatus: (orderId: String, nextStatus: String, tokenCode: String?) -> Unit,
 ) {
     var verifyServeOrder by remember { mutableStateOf<OrderToken?>(null) }
     var enteredToken by remember { mutableStateOf("") }
+    val isOpen = dashboard.vendor.isOpen
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // 1-Tap Accepting Orders / Tea Break Switch
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth().testTag("vendor_accepting_orders_card"),
+                shape = MaterialTheme.shapes.large,
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isOpen) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.errorContainer,
+                ),
+                border = BorderStroke(
+                    width = 1.2.dp,
+                    color = if (isOpen) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f) else MaterialTheme.colorScheme.error.copy(alpha = 0.55f),
+                ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f).padding(end = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = if (isOpen) Icons.Rounded.PowerSettingsNew else Icons.Rounded.PauseCircle,
+                            contentDescription = null,
+                            tint = if (isOpen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                        )
+                        Column {
+                            Text(
+                                text = if (isOpen) "Accepting Orders (OPEN)" else "On Break (PAUSED)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isOpen) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Text(
+                                text = if (isOpen) "Switch off anytime for a tea break or lunch" else "Customers see 'On Break' — switch on to resume",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isOpen) MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = isOpen,
+                        onCheckedChange = onToggleAcceptingOrders,
+                        enabled = !isMutating,
+                        modifier = Modifier.testTag("vendor_queue_open_switch"),
+                    )
+                }
+            }
+        }
+
+        // Quick Hindi / Indian English Voice Soundbox Strip
+        item {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = if (soundboxEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                        contentDescription = null,
+                        tint = if (soundboxEnabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    SoundboxLanguage.entries.forEach { lang ->
+                        FilterChip(
+                            selected = soundboxLanguage == lang,
+                            onClick = { onSelectSoundboxLanguage(lang) },
+                            label = {
+                                Text(
+                                    text = if (lang == SoundboxLanguage.HINDI) "हिन्दी" else "Eng (IN)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onTestSoundbox,
+                        enabled = soundboxEnabled,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(36.dp).testTag("vendor_queue_test_soundbox"),
+                    ) {
+                        Icon(Icons.Rounded.Campaign, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Test", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+
         if (dashboard.queue.isEmpty()) {
             item {
                 EmptyStateCard(
                     title = "Counter Queue Clear",
-                    subtitle = "New prepaid customer tokens appear here instantly via WebSocket — zero fake UPI screenshots!",
+                    subtitle = "New prepaid customer orders appear here instantly with Voice Soundbox announcement (₹ amount + Order Number)!",
                 )
             }
         } else {
             items(dashboard.queue, key = { it.id }) { order ->
                 val (nextStatus, ctaLabel, ctaColor) = when (order.status) {
-                    "NEW" -> Triple("FRYING", "Start Frying / Pouring", MaterialTheme.colorScheme.secondary)
-                    "FRYING" -> Triple("READY", "Mark READY at Counter", MaterialTheme.colorScheme.primary)
-                    else -> Triple("SERVED", "Verify #${order.tokenCode} & Serve", MaterialTheme.colorScheme.tertiary)
+                    "NEW" -> Triple("FRYING", "Start Preparing", MaterialTheme.colorScheme.secondary)
+                    "FRYING", "PREPARING" -> Triple("READY", "Mark Ready", MaterialTheme.colorScheme.primary)
+                    else -> Triple("SERVED", "Serve Order #${order.tokenCode}", MaterialTheme.colorScheme.tertiary)
                 }
 
                 Card(
@@ -310,11 +573,13 @@ private fun VendorQueueTab(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column {
-                                Text("#${order.tokenCode}", style = TokenDisplayStyle, color = ctaColor)
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text("Order #${order.tokenCode}", style = TokenDisplayStyle, color = ctaColor, maxLines = 1, softWrap = false)
                                 Text(
-                                    "${order.customerName.ifBlank { "Walk-In Customer" }} • PREPAID ${formatRupees(order.grossPaise)}",
+                                    "${order.customerName.ifBlank { "Walk-In Customer" }} • PAID ${formatRupees(order.paidPaise)}",
                                     style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             Surface(color = ctaColor.copy(alpha = 0.14f), shape = CircleShape) {
@@ -323,12 +588,13 @@ private fun VendorQueueTab(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = ctaColor,
                                     fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
                             }
                         }
 
-                        // Oversized 56dp rush-hour counter button
                         Button(
                             onClick = {
                                 if (nextStatus == "SERVED") {
@@ -344,7 +610,13 @@ private fun VendorQueueTab(
                         ) {
                             Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text(ctaLabel, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = ctaLabel,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -355,14 +627,14 @@ private fun VendorQueueTab(
     verifyServeOrder?.let { target ->
         AlertDialog(
             onDismissRequest = { verifyServeOrder = null },
-            title = { Text("Verify Customer Token") },
+            title = { Text("Confirm Customer Order #") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Confirm the 4-character pickup token shown on the customer's phone before handing over.")
+                    Text("Confirm the Order Number / Pickup Token called out by the customer before handing over.")
                     OutlinedTextField(
                         value = enteredToken,
                         onValueChange = { enteredToken = it.uppercase().take(6) },
-                        label = { Text("Token Code (e.g. ${target.tokenCode})") },
+                        label = { Text("Order # (e.g. ${target.tokenCode})") },
                         singleLine = true,
                     )
                 }
@@ -373,10 +645,10 @@ private fun VendorQueueTab(
                         onAdvanceStatus(target.id, "SERVED", enteredToken)
                         verifyServeOrder = null
                     },
-                ) { Text("Confirm Served") }
+                ) { Text("Confirm Served", maxLines = 1, softWrap = false) }
             },
             dismissButton = {
-                TextButton(onClick = { verifyServeOrder = null }) { Text("Cancel") }
+                TextButton(onClick = { verifyServeOrder = null }) { Text("Cancel", maxLines = 1, softWrap = false) }
             },
         )
     }
@@ -388,16 +660,74 @@ private fun VendorBatchAndStockTab(
     isMutating: Boolean,
     onUpdateStock: (itemId: String, delta: Int?, setQty: Int?) -> Unit,
     onAnnounceBatch: (itemName: String, qty: Int) -> Unit,
-    onAddMenuItem: (name: String, category: String, description: String, priceRupees: Int, stockQty: Int, isCombo: Boolean, comboSavingsRupees: Int) -> Unit,
+    onDailyToggleMenu: (mode: String, itemId: String?, isAvailableToday: Boolean?, resetStockToDefault: Boolean) -> Unit,
+    onAddMenuItem: (name: String, category: String, description: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean, comboSavingsRupees: Int) -> Unit,
+    onUpdateMenuItem: (itemId: String, name: String, category: String, description: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean, comboSavingsRupees: Int) -> Unit,
+    onDeleteMenuItem: (itemId: String) -> Unit,
 ) {
-    var batchItemName by rememberSaveable { mutableStateOf("Hot Paneer & Aloo Samosa") }
+    var batchItemName by rememberSaveable { mutableStateOf("Fresh Hot Batch Ready!") }
     var showAddDialog by remember { mutableStateOf(false) }
+    var editingItem by remember { mutableStateOf<MenuItem?>(null) }
+    var deletingItem by remember { mutableStateOf<MenuItem?>(null) }
+
+    val openTodayCount = dashboard.menuItems.count { it.isAvailableToday }
+    val totalSavedCount = dashboard.menuItems.size
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // 1-Tap "Announce Fresh Samosa Batch!" Blast
+        // Daily Master Menu Quick Selector Card
+        if (totalSavedCount > 0) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth().testTag("vendor_daily_master_menu_card"),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Daily Master Menu", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "$openTodayCount of $totalSavedCount saved items open today",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = { onDailyToggleMenu("OPEN_ALL", null, true, true) },
+                                enabled = !isMutating,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("vendor_open_all_today_button"),
+                            ) {
+                                Icon(Icons.Rounded.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open All Today", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                            }
+                            OutlinedButton(
+                                onClick = { onDailyToggleMenu("CLOSE_ALL", null, false, false) },
+                                enabled = !isMutating && openTodayCount > 0,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("vendor_close_all_today_button"),
+                            ) {
+                                Text("Close All", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -407,27 +737,28 @@ private fun VendorBatchAndStockTab(
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Rounded.Whatshot, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("1-Tap Fresh Batch Blast (Dead-Hour Revenue)", style = MaterialTheme.typography.titleMedium)
+                        Text("1-Tap Fresh Batch Blast", style = MaterialTheme.typography.titleMedium)
                     }
                     Text(
-                        "Alert nearby office-goers & students when samosas come out of the kadhai so zero snacks go cold.",
+                        "Alert nearby Delhi NCR customers when a fresh hot batch is ready at your counter.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     OutlinedTextField(
                         value = batchItemName,
                         onValueChange = { batchItemName = it },
-                        label = { Text("Batch Item Name") },
+                        label = { Text("Fresh Batch Item Name") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Button(
                         onClick = { onAnnounceBatch(batchItemName, 25) },
                         enabled = !isMutating && batchItemName.isNotBlank(),
-                        modifier = Modifier.fillMaxWidth().height(54.dp).testTag("vendor_fresh_batch_button"),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                        modifier = Modifier.fillMaxWidth().height(52.dp).testTag("vendor_fresh_batch_button"),
                     ) {
                         Icon(Icons.Rounded.LocalFireDepartment, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Announce 25 Hot Pieces Now!")
+                        Text("Announce 25 Hot Pieces", maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -439,15 +770,16 @@ private fun VendorBatchAndStockTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Live Counter Menu & Stock", style = MaterialTheme.typography.titleMedium)
+                Text("Saved Items & Daily Stock", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                 Button(
                     onClick = { showAddDialog = true },
                     enabled = !isMutating,
-                    modifier = Modifier.testTag("vendor_add_menu_item_button"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier.height(48.dp).testTag("vendor_add_menu_item_button"),
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Add Item")
+                    Text("Add Item", maxLines = 1, softWrap = false)
                 }
             }
         }
@@ -455,8 +787,8 @@ private fun VendorBatchAndStockTab(
         if (dashboard.menuItems.isEmpty()) {
             item {
                 EmptyStateCard(
-                    title = "No Chai or Samosa Items Yet",
-                    subtitle = "Tap \"Add Item\" above to publish your first Kulhad Chai, Hot Samosa, or Tapri Combo live to nearby customers.",
+                    title = "No Saved Menu Items Yet",
+                    subtitle = "Save your items once with price & default daily qty — then every morning just tap \"Open All Today\" or toggle individual items!",
                     actionLabel = "Add First Item",
                     onAction = { showAddDialog = true },
                 )
@@ -464,45 +796,110 @@ private fun VendorBatchAndStockTab(
         }
 
         items(dashboard.menuItems, key = { it.id }) { item ->
+            val isTodayOpen = item.isAvailableToday
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isTodayOpen) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                ),
+                border = if (!isTodayOpen) BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant) else null,
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(item.name, style = MaterialTheme.typography.titleMedium)
-                            Text(formatRupees(item.pricePaise), style = CurrencyMonoStyle, color = MaterialTheme.colorScheme.primary)
-                        }
-                        Surface(
-                            color = if (item.stockQty > 0) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.errorContainer,
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(item.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
-                                text = "Stock: ${item.stockQty}",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                "${formatRupees(item.pricePaise)} • Default ${item.defaultDailyQty}/day",
+                                style = CurrencyMonoStyle,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = if (isTodayOpen) "Open" else "Off",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isTodayOpen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Switch(
+                                    checked = isTodayOpen,
+                                    onCheckedChange = { checked ->
+                                        onDailyToggleMenu("TOGGLE_ITEM", item.id, checked, false)
+                                    },
+                                    enabled = !isMutating,
+                                    modifier = Modifier.testTag("vendor_item_today_switch_${item.id}"),
+                                )
+                            }
+                            IconButton(
+                                onClick = { editingItem = item },
+                                modifier = Modifier.testTag("vendor_edit_item_${item.id}"),
+                            ) {
+                                Icon(Icons.Rounded.Edit, contentDescription = "Edit menu item")
+                            }
+                            IconButton(
+                                onClick = { deletingItem = item },
+                                modifier = Modifier.testTag("vendor_delete_item_${item.id}"),
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete menu item", tint = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { onUpdateStock(item.id, 10, null) },
-                            enabled = !isMutating,
-                            modifier = Modifier.weight(1f).height(48.dp),
-                        ) { Text("+10") }
-                        OutlinedButton(
-                            onClick = { onUpdateStock(item.id, -5, null) },
-                            enabled = !isMutating && item.stockQty > 0,
-                            modifier = Modifier.weight(1f).height(48.dp),
-                        ) { Text("-5") }
-                        OutlinedButton(
-                            onClick = { onUpdateStock(item.id, null, 0) },
-                            enabled = !isMutating && item.stockQty > 0,
-                            modifier = Modifier.weight(1f).height(48.dp),
-                        ) { Text("Sold Out") }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            color = if (isTodayOpen && item.stockQty > 0) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(
+                                text = if (isTodayOpen) "Today Stock: ${item.stockQty}" else "Paused Today",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                        Text(
+                            text = item.category,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+
+                    if (isTodayOpen) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onUpdateStock(item.id, 10, null) },
+                                enabled = !isMutating,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(48.dp),
+                            ) { Text("+10", maxLines = 1, softWrap = false) }
+                            OutlinedButton(
+                                onClick = { onUpdateStock(item.id, -5, null) },
+                                enabled = !isMutating && item.stockQty > 0,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(48.dp),
+                            ) { Text("-5", maxLines = 1, softWrap = false) }
+                            OutlinedButton(
+                                onClick = { onUpdateStock(item.id, null, 0) },
+                                enabled = !isMutating && item.stockQty > 0,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(48.dp),
+                            ) { Text("Sold Out", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false) }
+                        }
                     }
                 }
             }
@@ -510,214 +907,52 @@ private fun VendorBatchAndStockTab(
     }
 
     if (showAddDialog) {
-        AddMenuItemDialog(
+        MenuItemEditorDialog(
             onDismiss = { showAddDialog = false },
-            onSave = { name, category, desc, priceRs, qty, isCombo ->
-                onAddMenuItem(name, category, desc, priceRs, qty, isCombo, if (isCombo) 5 else 0)
+            onSave = { name, category, desc, priceRs, qty, defaultQty, isCombo ->
+                onAddMenuItem(name, category, desc, priceRs, qty, defaultQty, isCombo, if (isCombo) 5 else 0)
                 showAddDialog = false
+            },
+        )
+    }
+
+    editingItem?.let { item ->
+        MenuItemEditorDialog(
+            initialItem = item,
+            onDismiss = { editingItem = null },
+            onSave = { name, category, desc, priceRs, qty, defaultQty, isCombo ->
+                onUpdateMenuItem(item.id, name, category, desc, priceRs, qty, defaultQty, isCombo, if (isCombo) 5 else 0)
+                editingItem = null
+            },
+        )
+    }
+
+    deletingItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { deletingItem = null },
+            title = { Text("Remove Menu Item?") },
+            text = { Text("Remove \"${item.name}\" permanently from your saved master menu?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteMenuItem(item.id)
+                        deletingItem = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) { Text("Remove", maxLines = 1, softWrap = false) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingItem = null }) { Text("Cancel", maxLines = 1, softWrap = false) }
             },
         )
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun VendorOnboardingForm(
-    zones: List<MicroZone>,
-    isMutating: Boolean,
-    onCreateTapri: (name: String, specialty: String, address: String, zoneId: String, payoutVpa: String) -> Unit,
-    onLogout: () -> Unit,
+private fun VendorSettlementTab(
+    dashboard: VendorDashboardData,
+    onOpenKyc: () -> Unit,
 ) {
-    var tapriName by rememberSaveable { mutableStateOf("") }
-    var specialty by rememberSaveable { mutableStateOf("Kadak Adrak Kulhad Chai & Crispy Samosa") }
-    var address by rememberSaveable { mutableStateOf("") }
-    var payoutVpa by rememberSaveable { mutableStateOf("") }
-    var selectedZoneId by rememberSaveable { mutableStateOf(zones.firstOrNull()?.id ?: "zone_blr_hsr") }
-
-    val availableZones = zones.ifEmpty {
-        listOf(
-            MicroZone("zone_blr_hsr", "HSR Tech Corridor", "Bengaluru", 12.9121, 77.6446, 2000, true, "Tech Park Tapris"),
-            MicroZone("zone_pune_hinjewadi", "Hinjewadi Phase 1", "Pune", 18.5913, 73.7389, 2500, true, "IT Park Chai Hub"),
-            MicroZone("zone_del_northcampus", "DU North Campus", "New Delhi", 28.6880, 77.2100, 1800, true, "Campus Samosa Strip"),
-        )
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        ) {
-            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Launch Your Tapri Counter", style = MaterialTheme.typography.headlineSmall)
-                Text(
-                    "Set up your real tapri profile on Cloudflare D1 so nearby customers can discover you, prepay tokens, and settle directly to your UPI VPA.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                OutlinedTextField(
-                    value = tapriName,
-                    onValueChange = { tapriName = it },
-                    label = { Text("Tapri / Stall Name") },
-                    placeholder = { Text("e.g. Sharma Ji Kulhad Chai") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("vendor_onboard_name"),
-                )
-
-                OutlinedTextField(
-                    value = specialty,
-                    onValueChange = { specialty = it },
-                    label = { Text("Signature Specialty") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                OutlinedTextField(
-                    value = address,
-                    onValueChange = { address = it },
-                    label = { Text("Exact Counter Location / Landmark") },
-                    placeholder = { Text("e.g. Gate 2, 27th Main Road, HSR Layout") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("vendor_onboard_address"),
-                )
-
-                OutlinedTextField(
-                    value = payoutVpa,
-                    onValueChange = { payoutVpa = it },
-                    label = { Text("EOD Settlement UPI ID (VPA)") },
-                    placeholder = { Text("e.g. sharmachai@okaxis") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("vendor_onboard_vpa"),
-                )
-
-                Text("Select Your Micro-Zone", style = MaterialTheme.typography.labelLarge)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    availableZones.forEach { zone ->
-                        FilterChip(
-                            selected = selectedZoneId == zone.id,
-                            onClick = { selectedZoneId = zone.id },
-                            label = { Text(zone.name) },
-                        )
-                    }
-                }
-
-                Button(
-                    onClick = { onCreateTapri(tapriName, specialty, address, selectedZoneId, payoutVpa) },
-                    enabled = !isMutating && tapriName.trim().length >= 3 && address.trim().length >= 4 && payoutVpa.contains("@"),
-                    modifier = Modifier.fillMaxWidth().height(52.dp).testTag("vendor_onboard_submit"),
-                ) {
-                    if (isMutating) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-                    } else {
-                        Text("Open My Tapri Counter Live")
-                    }
-                }
-            }
-        }
-
-        OutlinedButton(
-            onClick = onLogout,
-            modifier = Modifier.fillMaxWidth().height(48.dp),
-        ) {
-            Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
-            Spacer(Modifier.width(8.dp))
-            Text("Sign Out")
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun AddMenuItemDialog(
-    onDismiss: () -> Unit,
-    onSave: (name: String, category: String, desc: String, priceRupees: Int, stockQty: Int, isCombo: Boolean) -> Unit,
-) {
-    var name by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var priceText by remember { mutableStateOf("25") }
-    var stockText by remember { mutableStateOf("30") }
-    var category by remember { mutableStateOf("Kulhad Chai") }
-    var isCombo by remember { mutableStateOf(false) }
-
-    val categories = listOf("Kulhad Chai", "Hot Samosa", "Combos", "Snacks")
-    val priceRupees = priceText.toIntOrNull() ?: 0
-    val stockQty = stockText.toIntOrNull() ?: 0
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Add Live Menu Item") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Item Name") },
-                    placeholder = { Text("e.g. Adrak Kulhad Chai + 2 Samosa") },
-                    singleLine = true,
-                )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    categories.forEach { cat ->
-                        FilterChip(
-                            selected = category == cat,
-                            onClick = {
-                                category = cat
-                                if (cat == "Combos") isCombo = true
-                            },
-                            label = { Text(cat) },
-                        )
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = priceText,
-                        onValueChange = { priceText = it.filter { ch -> ch.isDigit() }.take(4) },
-                        label = { Text("Price (₹)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = stockText,
-                        onValueChange = { stockText = it.filter { ch -> ch.isDigit() }.take(4) },
-                        label = { Text("Initial Stock") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                OutlinedTextField(
-                    value = description,
-                    onValueChange = { description = it },
-                    label = { Text("Short Description (optional)") },
-                    singleLine = true,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = isCombo, onCheckedChange = { isCombo = it })
-                    Text("Mark as High-Margin Combo Deal", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSave(name, category, description, priceRupees, stockQty, isCombo) },
-                enabled = name.trim().length >= 2 && priceRupees in 5..1000,
-            ) { Text("Publish Item") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
-    )
-}
-
-@Composable
-private fun VendorSettlementTab(dashboard: VendorDashboardData) {
     val ordersToday = dashboard.vendor.dailyOrderCount
     val activeSlabLabel = when {
         ordersToday >= 75 -> "2% VIP Volume Slab (Unlocked!)"
@@ -726,12 +961,48 @@ private fun VendorSettlementTab(dashboard: VendorDashboardData) {
     }
     val slabProgress = (ordersToday / 75f).coerceIn(0f, 1f)
     val s = dashboard.todaySettlement
+    val kycVerified = dashboard.kyc.isVerified
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Progressive Daily Commission Slab Card
+        // Pending e-KYC Payout Hold Banner (earnings are shown transparently while held!)
+        if (!kycVerified) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth().testTag("kyc_payout_hold_banner"),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                            Text(
+                                "Earnings Held Pending Automated e-KYC",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                        Text(
+                            text = "Held Balance: ${formatRupees(dashboard.pendingHoldPaise)} • All your live sales are tracked below. EOD bank payouts at 11:30 PM IST stay safely on hold until PAN + Aadhaar OTP e-KYC is verified.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Button(
+                            onClick = onOpenKyc,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settlement_open_kyc_button"),
+                        ) {
+                            Text("Complete Instant e-KYC", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -739,21 +1010,20 @@ private fun VendorSettlementTab(dashboard: VendorDashboardData) {
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
             ) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Progressive Daily Commission Slab", style = MaterialTheme.typography.titleMedium)
+                    Text("Anti-Bypass Commission & Route Split", style = MaterialTheme.typography.titleMedium)
                     Text(activeSlabLabel, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary)
                     LinearProgressIndicator(
                         progress = { slabProgress },
                         modifier = Modifier.fillMaxWidth().height(10.dp),
                     )
                     Text(
-                        "More app orders = lower commission (8% → 5% → 2% + 0% Golden Kulhad days). Higher net earnings than personal UPI!",
+                        "8% on first new customer discovery order • Only 2% on every repeat customer order • 0% on Golden Kulhad days! Settled directly via Razorpay Route.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
             }
         }
 
-        // Today's Transparent EOD Settlement Ledger
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -761,14 +1031,25 @@ private fun VendorSettlementTab(dashboard: VendorDashboardData) {
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             ) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Today's EOD Settlement (Auto-Payout 11:30 PM IST)", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = if (kycVerified) {
+                            "Today's Settlement (Razorpay Route Direct Split)"
+                        } else {
+                            "Today's Live Earnings (Held Until e-KYC Verified)"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                    )
                     HorizontalDivider()
-                    SettlementRow("Gross Collected via ChahSamosa", formatRupees(s.grossPaise))
-                    SettlementRow("Platform Commission (Slab Applied)", "-${formatRupees(s.commissionPaise)}")
+                    SettlementRow("Gross Collected via Razorpay UPI", formatRupees(s.grossPaise))
+                    SettlementRow("Platform Commission (2% Repeat / 8% New)", "-${formatRupees(s.commissionPaise)}")
                     SettlementRow("GST on Commission (18%)", "-${formatRupees(s.gstPaise)}")
-                    SettlementRow("Walk-In Wallet Referral Bonuses (+₹20/user)", "+${formatRupees(s.bonusPaise)}")
+                    SettlementRow("Tapri Growth & Referral Bonuses", "+${formatRupees(s.bonusPaise)}")
                     HorizontalDivider()
-                    SettlementRow("Net EOD Payable to Tapri", formatRupees(s.netPayablePaise), highlight = true)
+                    SettlementRow(
+                        label = if (kycVerified) "Net Payable to Tapri Bank / VPA" else "Net Earnings (On Hold)",
+                        value = formatRupees(s.netPayablePaise),
+                        highlight = true,
+                    )
                 }
             }
         }
@@ -777,8 +1058,12 @@ private fun VendorSettlementTab(dashboard: VendorDashboardData) {
         if (dashboard.payoutBatches.isEmpty()) {
             item {
                 EmptyStateCard(
-                    title = "First EOD Payout Pending Tonight",
-                    subtitle = "All served orders settle automatically at 11:30 PM IST with RazorpayX / Route UTR confirmation.",
+                    title = if (kycVerified) "First EOD Payout Scheduled Tonight" else "Payouts Release After e-KYC",
+                    subtitle = if (kycVerified) {
+                        "All served orders settle automatically at 11:30 PM IST with bank UTR confirmation."
+                    } else {
+                        "Complete automated PAN + Aadhaar e-KYC in the Hub tab to unlock automatic 11:30 PM IST payouts."
+                    },
                 )
             }
         } else {
@@ -788,9 +1073,23 @@ private fun VendorSettlementTab(dashboard: VendorDashboardData) {
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("${batch.settlementDate} • ${batch.orderCount} orders", style = MaterialTheme.typography.titleSmall)
-                            Text(formatRupees(batch.netPayoutPaise), style = CurrencyMonoStyle, color = MaterialTheme.colorScheme.tertiary)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "${batch.settlementDate} • ${batch.orderCount} orders",
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f).padding(end = 12.dp),
+                            )
+                            Text(
+                                text = formatRupees(batch.netPayoutPaise),
+                                style = CurrencyMonoStyle,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                         Text(
                             "VPA: ${batch.payoutVpa} • UTR: ${batch.utrNumber ?: "Processing"} (${batch.status})",
@@ -806,41 +1105,189 @@ private fun VendorSettlementTab(dashboard: VendorDashboardData) {
 
 @Composable
 private fun VendorGrowthHubTab(
+    session: UserSessionProfile,
+    sessionUiState: AppSessionUiState,
+    zones: List<MicroZone>,
+    state: VendorUiState,
     dashboard: VendorDashboardData,
+    configuredBaseUrl: String,
+    soundboxEnabled: Boolean,
+    soundboxLanguage: SoundboxLanguage,
+    onToggleSoundbox: (Boolean) -> Unit,
+    onSelectSoundboxLanguage: (SoundboxLanguage) -> Unit,
+    onTestSoundbox: () -> Unit,
+    onUploadFoodBanner: (mimeType: String, imageBase64: String) -> Unit,
+    onSendContactOtp: (channel: String, target: String) -> Unit,
+    onVerifyAndLinkContact: (channel: String, target: String, otpCode: String) -> Unit,
+    onValidatePincode: (pincode: String, zoneId: String) -> Unit,
+    onClearPincodeValidation: () -> Unit,
+    onUpdateProfile: (String, String, String, String, String, Double, Double, String, Boolean, () -> Unit) -> Unit,
+    onVerifyPan: (pan: String, legalName: String) -> Unit,
+    onSendAadhaarOtp: (aadhaar: String) -> Unit,
+    onVerifyAadhaarOtp: (otp: String) -> Unit,
+    onSaveKycPayout: (vpa: String, ifsc: String?, accountNumber: String?, fssai: String?, razorpayAccountId: String?) -> Unit,
     onLogout: () -> Unit,
+    onDeleteAccount: () -> Unit,
 ) {
-    val cupProgress = (dashboard.vendor.dailyOrderCount.toFloat() / dashboard.vendor.monthlyCupTarget.coerceAtLeast(1)).coerceIn(0f, 1f)
+    val context = LocalContext.current
+    var showEditProfileDialog by remember { mutableStateOf(false) }
+    val vendor = dashboard.vendor
+    val activeOrderCount = dashboard.queue.count { it.status in listOf("NEW", "FRYING", "PREPARING", "READY") }
+    val cupProgress = (vendor.dailyOrderCount.toFloat() / vendor.monthlyCupTarget.coerceAtLeast(1)).coerceIn(0f, 1f)
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // ₹20 Walk-In ChahWallet Referral QR
+        // 1. Account Identity + Dual Verification (Mobile SMS OTP & Editable Email OTP)
+        item {
+            AccountVerificationCard(
+                session = session,
+                isBusy = sessionUiState.profileVerifyBusy,
+                statusMessage = sessionUiState.profileVerifyStatus,
+                errorMessage = sessionUiState.profileVerifyError,
+                onSendContactOtp = onSendContactOtp,
+                onVerifyAndLinkContact = onVerifyAndLinkContact,
+            )
+        }
+
+        // 2. Tapri Profile, Pincode & Compulsory Google Maps Pin Card + Edit Button
         item {
             Card(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().testTag("vendor_profile_summary_card"),
                 shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             ) {
-                Row(
-                    modifier = Modifier.padding(18.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Earn ₹20 Per New Wallet Walk-In", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Have walk-in customers scan your Tapri QR & load ₹300+ ChahWallet. ₹20 credits straight to tonight's EOD settlement!",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(vendor.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text(vendor.specialty, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Surface(
+                            color = if (vendor.isOpen) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.errorContainer,
+                            shape = CircleShape,
+                        ) {
+                            Text(
+                                text = if (vendor.isOpen) "OPEN" else "CLOSED",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (vendor.isOpen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
                     }
-                    Spacer(Modifier.width(12.dp))
-                    TokenQrMatrix(payload = "CHAH_REF:${dashboard.vendor.id}", size = 96.dp)
+
+                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.LocationOn, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Column {
+                            Text(vendor.address, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "Pincode ${vendor.pincode.ifBlank { "Not set" }} • ${vendor.localityName.ifBlank { vendor.zoneId }} • GPS (${"%.4f".format(vendor.lat)}, ${"%.4f".format(vendor.lng)})",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { showEditProfileDialog = true },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("vendor_edit_profile_button"),
+                        ) {
+                            Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Edit Tapri & Pin", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            onClick = { openTapriInGoogleMaps(context, vendor.lat, vendor.lng, vendor.name) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(48.dp).testTag("vendor_hub_open_maps_button"),
+                        ) {
+                            Icon(Icons.Rounded.Map, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Maps", maxLines = 1, softWrap = false)
+                        }
+                    }
                 }
             }
         }
 
-        // Free Branded Cups Milestone
+        // 2B. Tapri Food Banner Upload Card (Zero-Permission Photo Picker)
+        item {
+            VendorFoodBannerCard(
+                bannerUrl = vendor.bannerUrl(configuredBaseUrl),
+                vendorName = vendor.name,
+                isUploading = state.bannerUploading,
+                onUploadBanner = onUploadFoodBanner,
+            )
+        }
+
+        // 3. Free Voice Soundbox (₹0/month Built-In Spoken UPI Token Alerts — Hindi / Indian English)
+        item {
+            VendorVoiceSoundboxCard(
+                enabled = soundboxEnabled,
+                language = soundboxLanguage,
+                onToggleEnabled = onToggleSoundbox,
+                onSelectLanguage = onSelectSoundboxLanguage,
+                onTestSoundbox = onTestSoundbox,
+            )
+        }
+
+        // 4. Automated PAN + Aadhaar e-KYC Card + Razorpay Route Linked Account
+        item {
+            VendorAutomatedKycCard(
+                kyc = dashboard.kyc,
+                initialRazorpayAccountId = vendor.razorpayAccountId,
+                isBusy = state.kycBusy,
+                aadhaarOtpSent = state.kycAadhaarOtpSent,
+                message = state.kycMessage,
+                error = state.kycError,
+                onVerifyPan = onVerifyPan,
+                onSendAadhaarOtp = onSendAadhaarOtp,
+                onVerifyAadhaarOtp = onVerifyAadhaarOtp,
+                onSavePayout = onSaveKycPayout,
+            )
+        }
+
+        // 5. Scannable ISO Tapri Counter QR (Customers Scan This at Your Counter! Tap to Zoom!)
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth().testTag("vendor_counter_qr_card"),
+                shape = MaterialTheme.shapes.large,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("Your Tapri Counter QR (Tap to Enlarge)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Walk-in customers scan this ISO QR with ChahSamosa to pay via UPI with ChahPass ₹5 off & get instant spoken Voice Soundbox confirmation at just 2% repeat fee!",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    TokenQrMatrix(
+                        payload = "CHAH_TAPRI:${vendor.id}",
+                        size = 168.dp,
+                        zoomTitle = vendor.name,
+                        zoomSubtitle = "Scan with ChahSamosa App to Order & Pay",
+                    )
+                    Text(
+                        text = "ID: CHAH_TAPRI:${vendor.id}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                    )
+                }
+            }
+        }
+
+        // 6. Free Branded Cups Milestone
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -849,18 +1296,21 @@ private fun VendorGrowthHubTab(
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Free Branded Kulhads / Paper Cups", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Credits Earned: ${dashboard.vendor.freeCupCredits} free cups • Tier: ${dashboard.vendor.tapriProTier}",
+                        "Credits Earned: ${vendor.freeCupCredits} free cups • Tier: ${vendor.tapriProTier}",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     LinearProgressIndicator(progress = { cupProgress }, modifier = Modifier.fillMaxWidth().height(10.dp))
-                    Text(
-                        "Saves ₹1,500–₹3,000/month in disposable cup costs — turning ChahSamosa into net profit over cash/UPI.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
+        }
+
+        // 7. Play Store & Razorpay Mandatory Legal Policies + Account Deletion
+        item {
+            LegalComplianceCard(
+                isDeletingAccount = sessionUiState.isAuthBusy,
+                onDeleteAccount = onDeleteAccount,
+            )
         }
 
         item {
@@ -870,20 +1320,51 @@ private fun VendorGrowthHubTab(
             ) {
                 Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("Sign Out Vendor Counter")
+                Text("Sign Out", maxLines = 1, softWrap = false)
             }
         }
+    }
+
+    if (showEditProfileDialog) {
+        VendorEditProfileDialog(
+            vendor = vendor,
+            zones = zones,
+            activeOrderCount = activeOrderCount,
+            isMutating = state.isMutating,
+            isDualVerified = session.isDualVerified,
+            pincodeBusy = state.pincodeBusy,
+            pincodeValidation = state.pincodeValidation,
+            pincodeError = state.pincodeError,
+            onValidatePincode = onValidatePincode,
+            onClearPincodeValidation = onClearPincodeValidation,
+            onDismiss = { showEditProfileDialog = false },
+            onSave = { name, specialty, address, zoneId, pincode, lat, lng, vpa, isOpen ->
+                onUpdateProfile(name, specialty, address, zoneId, pincode, lat, lng, vpa, isOpen) {
+                    showEditProfileDialog = false
+                }
+            },
+        )
     }
 }
 
 @Composable
 private fun SettlementRow(label: String, value: String, highlight: Boolean = false) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, style = if (highlight) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(
-            value,
+            text = label,
+            style = if (highlight) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f).padding(end = 12.dp),
+        )
+        Text(
+            text = value,
             style = if (highlight) CurrencyMonoStyle else MaterialTheme.typography.labelMedium,
             color = if (highlight) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
