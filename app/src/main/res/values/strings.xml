@@ -10,6 +10,7 @@
     <string name="nav_vendor_settlement">EOD</string>
     <string name="nav_vendor_hub">Hub</string>
     <string name="nav_ops_pipelines">Pipelines</string>
+    <string name="nav_ops_eod">EOD</string>
     <string name="nav_ops_rules">Rules</string>
     <string name="nav_ops_traces">Traces</string>
     <string name="cd_hero_chai">Steaming kulhad masala chai and crispy samosas with mint chutney</string>

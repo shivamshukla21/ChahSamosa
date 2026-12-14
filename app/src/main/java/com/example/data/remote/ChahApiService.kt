@@ -112,6 +112,11 @@ interface ChahApiService {
     @GET("api/v1/vendor/dashboard")
     suspend fun getVendorDashboard(): Response<VendorDashboardResponseDto>
 
+    @GET("api/v1/vendor/history")
+    suspend fun getVendorHistory(
+        @Query("date") date: String? = null,
+    ): Response<VendorHistoryResponseDto>
+
     @POST("api/v1/vendor/profile")
     suspend fun createVendorProfile(@Body body: CreateVendorProfileRequestDto): Response<CreateVendorProfileResponseDto>
 
@@ -177,6 +182,21 @@ interface ChahApiService {
         @Body body: PipelinePatchRequestDto,
     ): Response<ResponseBody>
 
+    @PATCH("api/v1/ops/triggers/{triggerCode}/status")
+    suspend fun updateOpsTriggerStatus(
+        @Path("triggerCode") triggerCode: String,
+        @Body body: TriggerStatusPatchRequestDto,
+    ): Response<ResponseBody>
+
+    @POST("api/v1/ops/triggers/{triggerCode}/run")
+    suspend fun runOpsTriggerManually(
+        @Path("triggerCode") triggerCode: String,
+        @Body body: OpsManualTriggerRunRequestDto,
+    ): Response<OpsManualTriggerRunResponseDto>
+
+    @POST("api/v1/ops/traces/{execId}/replay")
+    suspend fun replayOpsTrace(@Path("execId") execId: String): Response<OpsManualTriggerRunResponseDto>
+
     @GET("api/v1/ops/rules")
     suspend fun getOpsRules(): Response<OpsRulesResponseDto>
 
@@ -184,10 +204,27 @@ interface ChahApiService {
     suspend fun updateOpsRules(@Body body: OpsRulesPatchRequestDto): Response<ResponseBody>
 
     @GET("api/v1/ops/traces")
-    suspend fun getOpsTraces(): Response<OpsTracesResponseDto>
+    suspend fun getOpsTraces(
+        @Query("severity") severity: String = "PROBLEMS",
+    ): Response<OpsTracesResponseDto>
 
     @GET("api/v1/ops/bypass-alerts")
     suspend fun getOpsBypassAlerts(): Response<OpsBypassResponseDto>
+
+    @GET("api/v1/ops/eod")
+    suspend fun getOpsEodDashboard(): Response<OpsEodDashboardResponseDto>
+
+    @POST("api/v1/ops/eod/run")
+    suspend fun runOpsEod(@Body body: OpsEodRunRequestDto): Response<OpsEodRunResponseDto>
+
+    @POST("api/v1/ops/eod/manual-settle")
+    suspend fun manualSettleOpsEod(@Body body: OpsManualSettleRequestDto): Response<OpsManualSettleResponseDto>
+
+    @PATCH("api/v1/ops/vendors/{vendorId}/route-account")
+    suspend fun updateOpsVendorRouteAccount(
+        @Path("vendorId") vendorId: String,
+        @Body body: OpsVendorRoutePatchRequestDto,
+    ): Response<ResponseBody>
 
     // Cloudflare Workers AI Support Chatbot
     @POST("api/v1/support/chat")

@@ -5,6 +5,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.repository.ChahSamosaRepository
 import com.example.domain.model.ApiResult
+import com.example.domain.model.OpsEodDashboardData
+import com.example.domain.model.OpsTracesSummary24h
 import com.example.domain.model.PipelineStep
 import com.example.domain.model.PipelineTrigger
 import com.example.domain.model.PlatformRuleItem
@@ -25,12 +27,19 @@ data class OpsUiState(
     val selectedTriggerCode: String = "TRG_WALKIN_ORDER_PAY",
     val allSteps: List<PipelineStep> = emptyList(),
     val rules: List<PlatformRuleItem> = emptyList(),
+    val traceFilter: String = "PROBLEMS",
+    val tracesSummary24h: OpsTracesSummary24h = OpsTracesSummary24h(),
     val traces: List<TriggerExecutionTrace> = emptyList(),
     val bypassAlerts: List<VendorBypassAlert> = emptyList(),
+    val eodDashboard: OpsEodDashboardData = OpsEodDashboardData(),
     val isSaving: Boolean = false,
+    val isEodBusy: Boolean = false,
     val bannerMessage: String? = null,
     val error: ApiResult.Error? = null,
 ) {
+    val activeTrigger: PipelineTrigger?
+        get() = triggers.firstOrNull { it.triggerCode == selectedTriggerCode }
+
     val activeTriggerSteps: List<PipelineStep>
         get() = allSteps.filter { it.triggerCode == selectedTriggerCode }.sortedBy { it.stepOrder }
 }
@@ -55,18 +64,21 @@ class OpsViewModel(
         }
         if (refreshJob?.isActive == true && !forceRefresh) return
         refreshJob?.cancel()
+        val activeFilter = _uiState.value.traceFilter
         refreshJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
             coroutineScope {
                 val pipeDeferred = async { repository.fetchOpsPipelines() }
                 val rulesDeferred = async { repository.fetchOpsRules() }
-                val tracesDeferred = async { repository.fetchOpsTraces() }
+                val tracesDeferred = async { repository.fetchOpsTraces(severity = activeFilter) }
                 val bypassDeferred = async { repository.fetchOpsBypassAlerts() }
+                val eodDeferred = async { repository.fetchOpsEodDashboard() }
 
                 val pipeRes = pipeDeferred.await()
                 val rulesRes = rulesDeferred.await()
                 val traceRes = tracesDeferred.await()
                 val bypassRes = bypassDeferred.await()
+                val eodRes = eodDeferred.await()
 
                 if (pipeRes is ApiResult.Success) {
                     if (userId != null) fetchedUserId = userId
@@ -74,21 +86,25 @@ class OpsViewModel(
                 }
 
                 _uiState.update { state ->
+                    val nextTriggers = if (pipeRes is ApiResult.Success) pipeRes.data.first else state.triggers
+                    val resolvedSelected = if (pipeRes is ApiResult.Success) {
+                        val exists = nextTriggers.any { it.triggerCode == state.selectedTriggerCode }
+                        if (exists) state.selectedTriggerCode
+                        else nextTriggers.firstOrNull()?.triggerCode ?: "TRG_WALKIN_ORDER_PAY"
+                    } else {
+                        state.selectedTriggerCode
+                    }
                     state.copy(
                         isLoading = false,
-                        triggers = if (pipeRes is ApiResult.Success) pipeRes.data.first else state.triggers,
+                        triggers = nextTriggers,
                         allSteps = if (pipeRes is ApiResult.Success) pipeRes.data.second else state.allSteps,
-                        selectedTriggerCode = if (pipeRes is ApiResult.Success) {
-                            state.selectedTriggerCode.ifBlank {
-                                pipeRes.data.first.firstOrNull()?.triggerCode ?: "TRG_WALKIN_ORDER_PAY"
-                            }
-                        } else {
-                            state.selectedTriggerCode
-                        },
+                        selectedTriggerCode = resolvedSelected,
                         error = if (pipeRes is ApiResult.Error) pipeRes else null,
                         rules = if (rulesRes is ApiResult.Success) rulesRes.data else state.rules,
-                        traces = if (traceRes is ApiResult.Success) traceRes.data else state.traces,
+                        tracesSummary24h = if (traceRes is ApiResult.Success) traceRes.data.summary24h else state.tracesSummary24h,
+                        traces = if (traceRes is ApiResult.Success) traceRes.data.traces else state.traces,
                         bypassAlerts = if (bypassRes is ApiResult.Success) bypassRes.data else state.bypassAlerts,
+                        eodDashboard = if (eodRes is ApiResult.Success) eodRes.data else state.eodDashboard,
                     )
                 }
             }
@@ -104,6 +120,24 @@ class OpsViewModel(
 
     fun selectTrigger(triggerCode: String) {
         _uiState.update { it.copy(selectedTriggerCode = triggerCode) }
+    }
+
+    fun setTraceFilter(filter: String) {
+        _uiState.update { it.copy(traceFilter = filter) }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            when (val res = repository.fetchOpsTraces(severity = filter)) {
+                is ApiResult.Success -> _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        traceFilter = res.data.filter,
+                        tracesSummary24h = res.data.summary24h,
+                        traces = res.data.traces,
+                    )
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isLoading = false, error = res) }
+            }
+        }
     }
 
     fun toggleStepEnabled(stepId: String) {
@@ -149,6 +183,117 @@ class OpsViewModel(
                     refreshAll(forceRefresh = true)
                 }
                 is ApiResult.Error -> _uiState.update { it.copy(isSaving = false, error = res) }
+            }
+        }
+    }
+
+    fun toggleTriggerActive(triggerCode: String, isActive: Boolean) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSaving = true, error = null) }
+            when (val res = repository.toggleOpsTriggerActive(triggerCode, isActive)) {
+                is ApiResult.Success -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            isSaving = false,
+                            triggers = state.triggers.map {
+                                if (it.triggerCode == triggerCode) it.copy(isActive = isActive) else it
+                            },
+                            bannerMessage = if (isActive) "$triggerCode RESUMED globally." else "$triggerCode PAUSED — incoming traffic blocked safely.",
+                        )
+                    }
+                    refreshAll(forceRefresh = true)
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isSaving = false, error = res) }
+            }
+        }
+    }
+
+    fun runTriggerManually(triggerCode: String, rawJsonPayload: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSaving = true, error = null) }
+            when (val res = repository.runOpsTriggerManually(triggerCode, rawJsonPayload)) {
+                is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isSaving = false,
+                            bannerMessage = "Manual run: ${res.data}",
+                        )
+                    }
+                    refreshAll(forceRefresh = true)
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isSaving = false, error = res) }
+            }
+        }
+    }
+
+    fun replayTrace(execId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSaving = true, error = null) }
+            when (val res = repository.replayOpsTrace(execId)) {
+                is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isSaving = false,
+                            bannerMessage = res.data,
+                        )
+                    }
+                    refreshAll(forceRefresh = true)
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isSaving = false, error = res) }
+            }
+        }
+    }
+
+    fun runEodNow(vendorId: String? = null) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isEodBusy = true, error = null) }
+            when (val res = repository.runOpsEodNow(vendorId)) {
+                is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isEodBusy = false,
+                            bannerMessage = res.data,
+                        )
+                    }
+                    refreshAll(forceRefresh = true)
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isEodBusy = false, error = res) }
+            }
+        }
+    }
+
+    fun manualSettleVendor(vendorId: String, utrNumber: String, paymentMode: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isEodBusy = true, error = null) }
+            when (val res = repository.manualSettleOpsEod(vendorId, utrNumber, paymentMode)) {
+                is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isEodBusy = false,
+                            bannerMessage = res.data,
+                        )
+                    }
+                    refreshAll(forceRefresh = true)
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isEodBusy = false, error = res) }
+            }
+        }
+    }
+
+    fun updateVendorRouteAndKyc(vendorId: String, razorpayAccountId: String?, kycStatus: String?) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isEodBusy = true, error = null) }
+            when (val res = repository.updateOpsVendorRouteAccount(vendorId, razorpayAccountId, kycStatus)) {
+                is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isEodBusy = false,
+                            bannerMessage = "Updated vendor KYC / Razorpay Route account.",
+                        )
+                    }
+                    refreshAll(forceRefresh = true)
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isEodBusy = false, error = res) }
             }
         }
     }

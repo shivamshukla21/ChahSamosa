@@ -1,20 +1,44 @@
 import { getIstDateKey, getIstMonthKey } from './crypto';
-import { executeRazorpayRouteTransfer } from './razorpay';
+import { executeTriggerPipeline, loadDynamicRules, processPendingTriggerRetries } from './pipeline';
 import type { Env } from './types';
 
 export async function handleScheduledCron(event: ScheduledController, env: Env): Promise<void> {
   const now = Date.now();
 
-  // 1. Every 5 minutes: release expired stock locks + recompute anti-bypass conversion alerts
+  // 1. Every 5 minutes: release expired locks, process WAITING/TO_BE_PROCESSED trigger retries, recompute anti-bypass alerts
   if (event.cron === '*/5 * * * *') {
     await releaseExpiredStockLocks(env, now);
+    await releaseExpiredEntityLocks(env, now);
+    await processPendingTriggerRetries(env, now);
     await evaluateVendorBypassRisk(env, now);
     return;
   }
 
-  // 2. Nightly 11:30 PM IST (18:00 UTC): Real Razorpay Route transfers for KYC-verified linked vendors
+  // 2. Nightly 11:30 PM IST (18:00 UTC): Run TRG_EOD_SETTLEMENT + auto-prune old traces to keep D1 storage lean
   if (event.cron === '0 18 * * *') {
-    await runNightlyVendorSettlement(env, now);
+    const rules = await loadDynamicRules(env);
+    const todayIst = getIstDateKey(now);
+    try {
+      await executeTriggerPipeline({
+        env,
+        executionCtx: { waitUntil: () => undefined },
+        execId: `exec_eod_${crypto.randomUUID().slice(0, 12)}`,
+        triggerCode: 'TRG_EOD_SETTLEMENT',
+        idempotencyKey: `cron_eod_${todayIst}`,
+        userId: 'system_cron',
+        userEmail: 'cron@chahsamosa.in',
+        userName: 'Nightly 11:30 PM IST Cron',
+        roles: ['OPS_ADMIN'],
+        payload: { triggerMode: 'CRON', triggeredBy: 'CRON_1130PM_IST', settlementDate: todayIst },
+        rules,
+        state: {},
+        allowDeferredRetry: true,
+        isManualReplay: true,
+      });
+    } catch {
+      // Failure trace & severity already persisted in trigger_execution_logs for Ops alert
+    }
+    await pruneOldLogs(env, now);
     return;
   }
 
@@ -43,6 +67,32 @@ async function releaseExpiredStockLocks(env: Env, now: number): Promise<void> {
   }
 }
 
+async function releaseExpiredEntityLocks(env: Env, now: number): Promise<void> {
+  await env.DB.prepare(`DELETE FROM trigger_entity_locks WHERE expires_at <= ?`)
+    .bind(now)
+    .run()
+    .catch(() => null);
+}
+
+async function pruneOldLogs(env: Env, now: number): Promise<void> {
+  const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
+  const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+  const ninetyDaysAgo = now - 90 * 24 * 60 * 60 * 1000;
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `DELETE FROM trigger_execution_logs
+       WHERE severity = 'INFO' AND execution_state = 'PROCESSED' AND created_at < ?`,
+    ).bind(sevenDaysAgo),
+    env.DB.prepare(
+      `DELETE FROM trigger_execution_logs
+       WHERE execution_state IN ('PROCESSED', 'FAILED', 'ROLLED_BACK') AND created_at < ?`,
+    ).bind(thirtyDaysAgo),
+    env.DB.prepare(`DELETE FROM ops_audit_logs WHERE created_at < ?`).bind(ninetyDaysAgo),
+    env.DB.prepare(`DELETE FROM eod_run_logs WHERE created_at < ?`).bind(ninetyDaysAgo),
+  ]).catch(() => null);
+}
+
 async function evaluateVendorBypassRisk(env: Env, now: number): Promise<void> {
   const since = now - 24 * 60 * 60 * 1000;
   const stats = await env.DB.prepare(
@@ -64,118 +114,6 @@ async function evaluateVendorBypassRisk(env: Env, now: number): Promise<void> {
     await env.DB.prepare(`UPDATE vendors SET bypass_risk_score = ?, bypass_flag_status = ? WHERE id = ?`)
       .bind(riskScore, status, row.vendor_id)
       .run();
-  }
-}
-
-async function runNightlyVendorSettlement(env: Env, now: number): Promise<void> {
-  const settlementDate = getIstDateKey(now);
-  const pendingVendors = await env.DB.prepare(
-    `SELECT l.vendor_id,
-            v.payout_vpa,
-            v.razorpay_account_id,
-            v.name AS vendor_name,
-            u.email AS owner_email,
-            COUNT(CASE WHEN l.entry_type = 'ORDER_PAYABLE' THEN 1 END) AS order_count,
-            SUM(l.gross_paise) AS total_gross_paise,
-            SUM(l.commission_paise) AS total_commission_paise,
-            SUM(l.gst_paise) AS total_gst_paise,
-            SUM(CASE WHEN l.entry_type = 'REFERRAL_BONUS' THEN l.net_delta_paise ELSE 0 END) AS total_bonus_paise,
-            SUM(l.net_delta_paise) AS net_payout_paise
-     FROM vendor_settlement_ledger l
-     JOIN vendors v ON v.id = l.vendor_id
-     JOIN users u ON u.id = v.owner_user_id
-     WHERE l.settlement_status = 'PENDING'
-       AND l.settlement_date <= ?
-       AND v.kyc_status = 'VERIFIED'
-     GROUP BY l.vendor_id
-     HAVING net_payout_paise > 0`,
-  )
-    .bind(settlementDate)
-    .all<{
-      vendor_id: string;
-      payout_vpa: string;
-      razorpay_account_id: string | null;
-      vendor_name: string;
-      owner_email: string | null;
-      order_count: number;
-      total_gross_paise: number;
-      total_commission_paise: number;
-      total_gst_paise: number;
-      total_bonus_paise: number;
-      net_payout_paise: number;
-    }>();
-
-  for (const row of pendingVendors.results ?? []) {
-    const linkedAccountId = (row.razorpay_account_id ?? '').trim();
-    if (!linkedAccountId.startsWith('acc_')) {
-      // Honest accounting: never fabricate fake UTRs; keep ledger PENDING until Razorpay Route linked account is configured
-      continue;
-    }
-
-    const transfer = await executeRazorpayRouteTransfer(env, linkedAccountId, row.net_payout_paise, {
-      vendor_id: row.vendor_id,
-      settlement_date: settlementDate,
-    });
-    if (!transfer) {
-      continue;
-    }
-
-    const batchId = `batch_${crypto.randomUUID().slice(0, 12)}`;
-    const idempotencyKey = `payout_${row.vendor_id}_${settlementDate}`;
-
-    await env.DB.batch([
-      env.DB.prepare(
-        `INSERT OR IGNORE INTO vendor_payout_batches
-         (batch_id, idempotency_key, vendor_id, settlement_date, order_count, total_gross_paise,
-          total_commission_paise, total_gst_paise, total_bonus_paise, net_payout_paise, payout_vpa,
-          utr_number, route_transfer_id, status, created_at, settled_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SETTLED', ?, ?)`,
-      ).bind(
-        batchId,
-        idempotencyKey,
-        row.vendor_id,
-        settlementDate,
-        row.order_count,
-        row.total_gross_paise,
-        row.total_commission_paise,
-        row.total_gst_paise,
-        row.total_bonus_paise,
-        row.net_payout_paise,
-        row.payout_vpa,
-        transfer.transferId,
-        transfer.transferId,
-        now,
-        now,
-      ),
-      env.DB.prepare(
-        `UPDATE vendor_settlement_ledger
-         SET settlement_status = 'SETTLED', payout_batch_id = ?
-         WHERE vendor_id = ? AND settlement_status = 'PENDING' AND settlement_date <= ?`,
-      ).bind(batchId, row.vendor_id, settlementDate),
-    ]);
-
-    if (env.RESEND_API_KEY && row.owner_email) {
-      await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${env.RESEND_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          from: env.RESEND_FROM_EMAIL || 'ChahSamosa <onboarding@resend.dev>',
-          to: [row.owner_email],
-          subject: `ChahSamosa Route Settlement (${settlementDate}) — ₹${(row.net_payout_paise / 100).toFixed(2)} Transferred`,
-          html: `<h2>${row.vendor_name} — Daily Razorpay Route Settlement</h2>
-                 <p>Date: ${settlementDate} | Orders: ${row.order_count}</p>
-                 <p>Gross Sales: ₹${(row.total_gross_paise / 100).toFixed(2)}<br/>
-                    Platform Commission: -₹${(row.total_commission_paise / 100).toFixed(2)}<br/>
-                    GST on Commission: -₹${(row.total_gst_paise / 100).toFixed(2)}<br/>
-                    Promo / Referral Credits: +₹${(row.total_bonus_paise / 100).toFixed(2)}<br/>
-                    <strong>Net Transferred via Razorpay Route (${linkedAccountId}): ₹${(row.net_payout_paise / 100).toFixed(2)}</strong><br/>
-                    Transfer ID: ${transfer.transferId}</p>`,
-        }),
-      }).catch(() => undefined);
-    }
   }
 }
 

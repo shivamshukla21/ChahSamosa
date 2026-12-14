@@ -98,6 +98,10 @@ fun CustomerWorkspaceShell(
         customerViewModel.bindCustomerContext(session.userId, selectedZoneId)
     }
 
+    LaunchedEffect(bootstrap) {
+        customerViewModel.syncPricingRules(bootstrap)
+    }
+
     // Native Razorpay UPI Checkout launcher for both Orders & ₹99 ChahPass Membership
     LaunchedEffect(state.pendingRazorpayLaunch) {
         val launch = state.pendingRazorpayLaunch ?: return@LaunchedEffect
@@ -271,6 +275,8 @@ fun CustomerWorkspaceShell(
                         onLoadSessions = onLoadSessions,
                         onRevokeSession = onRevokeSession,
                         onSendChat = customerViewModel::sendSupportMessage,
+                        onDeleteChatMessage = customerViewModel::deleteChatMessage,
+                        onClearAllChat = customerViewModel::clearAllSupportChat,
                         onSendContactOtp = onSendContactOtp,
                         onVerifyAndLinkContact = onVerifyAndLinkContact,
                         onSwitchWorkspace = onSwitchWorkspace,

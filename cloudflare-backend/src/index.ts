@@ -26,11 +26,28 @@ import {
   requireRole,
 } from './middleware';
 import { isValidNcrCoordinate, validateNcrPincode } from './ncrPincodes';
-import { executeTriggerPipeline, loadDynamicRules } from './pipeline';
-import { createRazorpayOrderWithRoute, createRazorpayRefund } from './razorpay';
+import { executeTriggerPipeline, loadDynamicRules, replayTriggerExecution } from './pipeline';
+import { createRazorpayOrderWithRoute } from './razorpay';
 import { AppHttpError, type AppRole, type AuthClaims, type Env } from './types';
 
 export { VendorTokenBoardDO };
+
+async function recordOpsAuditLog(
+  env: Env,
+  auth: AuthClaims,
+  actionType: string,
+  targetId: string,
+  severity: 'INFO' | 'WARNING' | 'CRITICAL',
+  summary: string,
+): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO ops_audit_logs (id, admin_user_id, admin_name, action_type, target_id, severity, summary, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(`aud_${crypto.randomUUID().slice(0, 12)}`, auth.sub, auth.name || 'Ops Admin', actionType, targetId, severity, summary.slice(0, 260), Date.now())
+    .run()
+    .catch(() => null);
+}
 
 const app = new Hono<{
   Bindings: Env;
@@ -1123,146 +1140,65 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
   });
 });
 
-// 0-RBI-PPI-Risk ChahPass Monthly Membership Activation (₹99/month via verified Razorpay UPI)
+// 0-RBI-PPI-Risk ChahPass Monthly Membership Activation (₹99/month via TRG_CHAHPASS_ACTIVATE)
 app.post('/api/v1/chahpass/activate', authGuardMiddleware, requireIdempotencyKey, async (c) => {
   const auth = c.get('auth')!;
   await requireDualVerifiedUser(c.env, auth.sub);
   const body = (await c.req.json()) as Record<string, unknown>;
-  const rzpOrderId = String(body.razorpayOrderId ?? '').trim();
-  const rzpPaymentId = String(body.razorpayPaymentId ?? '').trim();
-  const rzpSignature = String(body.razorpaySignature ?? '').trim();
+  const rules = await loadDynamicRules(c.env);
+  const execResult = await executeTriggerPipeline({
+    env: c.env,
+    executionCtx: c.executionCtx,
+    execId: `exec_${crypto.randomUUID().slice(0, 12)}`,
+    triggerCode: 'TRG_CHAHPASS_ACTIVATE',
+    idempotencyKey: c.get('idempotencyKey') || `chahpass_${crypto.randomUUID().slice(0, 10)}`,
+    userId: auth.sub,
+    userEmail: auth.email,
+    userName: auth.name,
+    roles: auth.roles,
+    payload: {
+      razorpayOrderId: String(body.razorpayOrderId ?? '').trim(),
+      razorpayPaymentId: String(body.razorpayPaymentId ?? '').trim(),
+      razorpaySignature: String(body.razorpaySignature ?? '').trim(),
+      targetUserId: auth.sub,
+    },
+    rules,
+    state: {},
+  });
 
-  if (!rzpOrderId || !rzpPaymentId || !rzpSignature) {
-    throw new AppHttpError(400, 'MISSING_RAZORPAY_PROOF', 'Payment Required', 'Complete ₹99 Razorpay UPI checkout to activate ChahPass.');
-  }
-  const secret = c.env.RAZORPAY_KEY_SECRET;
-  if (!secret) {
-    throw new AppHttpError(503, 'RAZORPAY_UNCONFIGURED', 'Payment Gateway Unconfigured', 'Set RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.');
-  }
-  const expected = await hmacSha256Hex(secret, `${rzpOrderId}|${rzpPaymentId}`);
-  if (!constantTimeEqual(expected, rzpSignature)) {
-    throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Verification Failed', 'Razorpay HMAC-SHA256 payment signature mismatch.');
-  }
-
-  const replay = await c.env.DB.prepare(`SELECT id FROM wallet_ledger_entries WHERE idempotency_key = ? LIMIT 1`)
-    .bind(`chahpass_rzp_${rzpPaymentId}`)
-    .first<{ id: string }>();
-  if (replay) {
-    throw new AppHttpError(409, 'DUPLICATE_PAYMENT_PROOF', 'Already Activated', 'This payment has already activated ChahPass.');
-  }
-
-  const now = Date.now();
-  const existingWallet = await c.env.DB.prepare(`SELECT chahpass_expires_at FROM wallets WHERE user_id = ? LIMIT 1`)
-    .bind(auth.sub)
-    .first<{ chahpass_expires_at: number }>();
-  const baseExpiry = Math.max(now, Number(existingWallet?.chahpass_expires_at ?? 0));
-  const newExpiresAt = baseExpiry + 30 * 24 * 60 * 60 * 1000;
-
-  await c.env.DB.batch([
-    c.env.DB.prepare(
-      `INSERT INTO wallets (user_id, balance_paise, chahcoins_balance, streak_count, chahpass_expires_at, updated_at)
-       VALUES (?, 0, 25, 0, ?, ?)
-       ON CONFLICT(user_id) DO UPDATE SET
-         chahcoins_balance = wallets.chahcoins_balance + 25,
-         chahpass_expires_at = ?,
-         updated_at = ?`,
-    ).bind(auth.sub, newExpiresAt, now, newExpiresAt, now),
-    c.env.DB.prepare(
-      `INSERT INTO wallet_ledger_entries
-       (id, user_id, idempotency_key, entry_type, delta_paise, delta_chahcoins, reference_id, description, created_at)
-       VALUES (?, ?, ?, 'CHAHPASS', 0, 25, ?, 'ChahPass 30-Day Membership Activated (+25 Bonus ChahCoins)', ?)`,
-    ).bind(`wle_${crypto.randomUUID().slice(0, 12)}`, auth.sub, `chahpass_rzp_${rzpPaymentId}`, rzpPaymentId, now),
-  ]);
-
-  return c.json({ activated: true, chahPassExpiresAt: newExpiresAt, bonusChahCoins: 25 });
+  return c.json({
+    activated: true,
+    execId: execResult.execId,
+    chahPassExpiresAt: Number(execResult.result.chahPassExpiresAt ?? 0),
+    bonusChahCoins: Number(execResult.result.bonusChahCoins ?? 25),
+  });
 });
 
-// Order Cancellation & Automatic Razorpay Refund + Stock/ChahCoins Restoration
+// Order Cancellation & Automatic Razorpay Refund via TRG_ORDER_CANCEL_REFUND
 app.post('/api/v1/orders/:orderId/cancel', authGuardMiddleware, async (c) => {
   const auth = c.get('auth')!;
   const orderId = c.req.param('orderId');
-  const order = await c.env.DB.prepare(
-    `SELECT o.*, v.owner_user_id
-     FROM orders o
-     JOIN vendors v ON v.id = o.vendor_id
-     WHERE o.id = ? LIMIT 1`,
-  )
-    .bind(orderId)
-    .first<Record<string, unknown>>();
+  const rules = await loadDynamicRules(c.env);
+  const execResult = await executeTriggerPipeline({
+    env: c.env,
+    executionCtx: c.executionCtx,
+    execId: `exec_${crypto.randomUUID().slice(0, 12)}`,
+    triggerCode: 'TRG_ORDER_CANCEL_REFUND',
+    idempotencyKey: `cancel_${orderId}_${auth.sub.slice(-6)}`,
+    userId: auth.sub,
+    userEmail: auth.email,
+    userName: auth.name,
+    roles: auth.roles,
+    payload: { orderId },
+    rules,
+    state: {},
+  });
 
-  if (!order) {
-    throw new AppHttpError(404, 'ORDER_NOT_FOUND', 'Order Not Found', 'Order does not exist.');
-  }
-  const isCustomer = String(order.customer_id) === auth.sub;
-  const isVendorOwner = String(order.owner_user_id) === auth.sub || auth.roles.includes('OPS_ADMIN');
-  if (!isCustomer && !isVendorOwner) {
-    throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot cancel this order.');
-  }
-  const currentStatus = String(order.status);
-  if (isCustomer && currentStatus !== 'NEW') {
-    throw new AppHttpError(409, 'CANNOT_CANCEL_IN_PROGRESS', 'Order Already Preparing', 'Orders can only be cancelled by the customer before preparation starts.');
-  }
-  if (currentStatus === 'SERVED' || currentStatus === 'CANCELLED') {
-    throw new AppHttpError(409, 'ORDER_FINALIZED', 'Order Finalized', `Order is already ${currentStatus}.`);
-  }
-
-  const paidPaise = Math.max(0, Number(order.gross_paise ?? 0) - Number(order.instant_discount_paise ?? 0));
-  const razorpayPaymentId = String(order.razorpay_payment_id ?? '').trim();
-  let refundId: string | null = null;
-  let refundedPaise = paidPaise;
-  if (razorpayPaymentId && paidPaise > 0) {
-    const refund = await createRazorpayRefund(
-      c.env,
-      razorpayPaymentId,
-      paidPaise,
-      isVendorOwner ? 'Cancelled by Tapri Vendor' : 'Cancelled by Customer before prep',
-    );
-    refundId = refund.refundId;
-    refundedPaise = refund.refundedPaise;
-  }
-
-  const now = Date.now();
-  const orderItems = await c.env.DB.prepare(`SELECT menu_item_id, qty FROM order_items WHERE order_id = ?`)
-    .bind(orderId)
-    .all<{ menu_item_id: string; qty: number }>();
-
-  const stmts: D1PreparedStatement[] = [
-    c.env.DB.prepare(`UPDATE orders SET status = 'CANCELLED', payment_status = 'REFUNDED', refund_id = ?, updated_at = ? WHERE id = ?`)
-      .bind(refundId, now, orderId),
-    c.env.DB.prepare(`UPDATE vendor_settlement_ledger SET settlement_status = 'VOIDED' WHERE order_id = ? AND settlement_status = 'PENDING'`)
-      .bind(orderId),
-  ];
-
-  const redeemedCoins = Number(order.chahcoins_redeemed ?? 0);
-  if (redeemedCoins > 0) {
-    stmts.push(
-      c.env.DB.prepare(`UPDATE wallets SET chahcoins_balance = chahcoins_balance + ?, updated_at = ? WHERE user_id = ?`)
-        .bind(redeemedCoins, now, String(order.customer_id)),
-    );
-  }
-  for (const item of orderItems.results ?? []) {
-    stmts.push(
-      c.env.DB.prepare(`UPDATE menu_items SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?`)
-        .bind(item.qty, now, item.menu_item_id),
-    );
-  }
-
-  await c.env.DB.batch(stmts);
-  c.executionCtx.waitUntil(
-    Promise.all([
-      c.env.CACHE_KV.delete(`menu:${String(order.vendor_id)}`),
-      broadcastToVendorBoard(c.env, String(order.vendor_id), {
-        type: 'ORDER_STATUS_CHANGED',
-        orderId,
-        tokenCode: String(order.token_code ?? ''),
-        status: 'CANCELLED',
-        updatedAt: now,
-      }),
-    ]),
-  );
-
+  const refundId = (execResult.result.refundId as string | null) ?? null;
+  const refundedPaise = Number(execResult.result.refundedPaise ?? 0);
   return c.json({
     cancelled: true,
+    execId: execResult.execId,
     orderId,
     refundId,
     refundedPaise,
@@ -1344,11 +1280,15 @@ app.post('/api/v1/orders/:orderId/rate', authGuardMiddleware, async (c) => {
   const newAvgHygiene = Math.max(0, Math.min(100, Math.round(Number(agg?.avg_hygiene ?? hygieneScore))));
   const newRatingCount = Number(agg?.rating_count ?? 1);
 
-  await c.env.DB.prepare(
-    `UPDATE vendors SET rating = ?, hygiene_score = ?, rating_count = ? WHERE id = ?`,
-  )
-    .bind(newAvgRating, newAvgHygiene, newRatingCount, order.vendor_id)
-    .run();
+  const monthKey = getIstMonthKey(now);
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE vendors SET rating = ?, hygiene_score = ?, rating_count = ? WHERE id = ?`,
+    ).bind(newAvgRating, newAvgHygiene, newRatingCount, order.vendor_id),
+    c.env.DB.prepare(
+      `UPDATE monthly_vendor_scores SET hygiene_score = ? WHERE month_key = ? AND vendor_id = ?`,
+    ).bind(newAvgHygiene, monthKey, order.vendor_id),
+  ]);
 
   c.executionCtx.waitUntil(
     Promise.all([
@@ -1573,6 +1513,128 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
       pan_verified: 0,
       aadhaar_verified: 0,
       payout_vpa: String(vendor.payout_vpa ?? ''),
+    },
+  });
+});
+
+// Vendor Daily Transaction History (with full item details) + 30-Day Daily EOD Income + Lifetime Earnings
+app.get('/api/v1/vendor/history', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const vendor = await c.env.DB.prepare(`SELECT id, name FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+    .bind(auth.sub)
+    .first<{ id: string; name: string }>();
+  if (!vendor) {
+    throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'No vendor tapri is linked to your account yet.');
+  }
+  const todayIst = getIstDateKey();
+  const rawDate = (c.req.query('date') ?? '').trim();
+  const selectedDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayIst;
+  const thirtyDaysAgoKey = getIstDateKey(Date.now() - 29 * 24 * 60 * 60 * 1000);
+
+  const [dayOrdersRes, monthlyIncomeRes, lifetimeRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT o.id, o.token_code, o.status, o.payment_status, o.order_mode, o.gross_paise,
+              o.instant_discount_paise, o.commission_paise, o.gst_on_commission_paise,
+              o.vendor_net_payable_paise, o.settlement_date, o.created_at,
+              u.full_name AS customer_name
+       FROM orders o
+       JOIN users u ON u.id = o.customer_id
+       WHERE o.vendor_id = ? AND o.settlement_date = ?
+       ORDER BY o.created_at DESC
+       LIMIT 100`,
+    )
+      .bind(vendor.id, selectedDate)
+      .all<Record<string, unknown>>(),
+    c.env.DB.prepare(
+      `SELECT settlement_date,
+              COUNT(CASE WHEN entry_type = 'ORDER_PAYABLE' AND settlement_status != 'VOIDED' THEN 1 END) AS order_count,
+              COALESCE(SUM(CASE WHEN settlement_status != 'VOIDED' THEN gross_paise ELSE 0 END), 0) AS gross_paise,
+              COALESCE(SUM(CASE WHEN settlement_status != 'VOIDED' THEN commission_paise + gst_paise ELSE 0 END), 0) AS fees_paise,
+              COALESCE(SUM(CASE WHEN settlement_status != 'VOIDED' THEN net_delta_paise ELSE 0 END), 0) AS net_paise,
+              COALESCE(SUM(CASE WHEN settlement_status = 'SETTLED' THEN net_delta_paise ELSE 0 END), 0) AS settled_paise,
+              COALESCE(SUM(CASE WHEN settlement_status = 'PENDING' THEN net_delta_paise ELSE 0 END), 0) AS pending_paise
+       FROM vendor_settlement_ledger
+       WHERE vendor_id = ? AND settlement_date >= ?
+       GROUP BY settlement_date
+       ORDER BY settlement_date DESC
+       LIMIT 31`,
+    )
+      .bind(vendor.id, thirtyDaysAgoKey)
+      .all<Record<string, unknown>>(),
+    c.env.DB.prepare(
+      `SELECT COUNT(CASE WHEN entry_type = 'ORDER_PAYABLE' AND settlement_status != 'VOIDED' THEN 1 END) AS total_orders,
+              COALESCE(SUM(CASE WHEN settlement_status != 'VOIDED' THEN gross_paise ELSE 0 END), 0) AS total_gross_paise,
+              COALESCE(SUM(CASE WHEN settlement_status != 'VOIDED' THEN net_delta_paise ELSE 0 END), 0) AS total_net_paise,
+              COALESCE(SUM(CASE WHEN settlement_status = 'SETTLED' THEN net_delta_paise ELSE 0 END), 0) AS total_settled_paise,
+              COALESCE(SUM(CASE WHEN settlement_status = 'PENDING' THEN net_delta_paise ELSE 0 END), 0) AS total_pending_paise
+       FROM vendor_settlement_ledger
+       WHERE vendor_id = ?`,
+    )
+      .bind(vendor.id)
+      .first<Record<string, unknown>>(),
+  ]);
+
+  const dayOrders = dayOrdersRes.results ?? [];
+  const itemsByOrder = new Map<string, Array<{ itemName: string; qty: number; unitPricePaise: number; lineTotalPaise: number }>>();
+  if (dayOrders.length > 0) {
+    const orderIds = dayOrders.map((o) => String(o.id));
+    const placeholders = orderIds.map(() => '?').join(',');
+    const itemsRes = await c.env.DB.prepare(
+      `SELECT order_id, item_name, qty, unit_price_paise, line_total_paise
+       FROM order_items WHERE order_id IN (${placeholders})`,
+    )
+      .bind(...orderIds)
+      .all<{ order_id: string; item_name: string; qty: number; unit_price_paise: number; line_total_paise: number }>();
+
+    for (const item of itemsRes.results ?? []) {
+      const list = itemsByOrder.get(item.order_id) ?? [];
+      list.push({
+        itemName: item.item_name,
+        qty: item.qty,
+        unitPricePaise: item.unit_price_paise,
+        lineTotalPaise: item.line_total_paise,
+      });
+      itemsByOrder.set(item.order_id, list);
+    }
+  }
+
+  let dayGrossPaise = 0;
+  let dayNetPaise = 0;
+  let servedCount = 0;
+  let cancelledCount = 0;
+  const enrichedOrders = dayOrders.map((o) => {
+    const status = String(o.status ?? 'NEW');
+    if (status === 'CANCELLED') {
+      cancelledCount++;
+    } else {
+      dayGrossPaise += Number(o.gross_paise ?? 0);
+      dayNetPaise += Number(o.vendor_net_payable_paise ?? 0);
+      if (status === 'SERVED') servedCount++;
+    }
+    return {
+      ...o,
+      items: itemsByOrder.get(String(o.id)) ?? [],
+    };
+  });
+
+  return c.json({
+    selectedDate,
+    todayIst,
+    daySummary: {
+      orderCount: dayOrders.length,
+      servedCount,
+      cancelledCount,
+      grossPaise: dayGrossPaise,
+      netPaise: dayNetPaise,
+    },
+    orders: enrichedOrders,
+    monthlyDailyIncome: monthlyIncomeRes.results ?? [],
+    lifetimeIncome: {
+      totalOrders: Number(lifetimeRes?.total_orders ?? 0),
+      totalGrossPaise: Number(lifetimeRes?.total_gross_paise ?? 0),
+      totalNetPaise: Number(lifetimeRes?.total_net_paise ?? 0),
+      totalSettledPaise: Number(lifetimeRes?.total_settled_paise ?? 0),
+      totalPendingPaise: Number(lifetimeRes?.total_pending_paise ?? 0),
     },
   });
 });
@@ -2092,6 +2154,30 @@ app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireR
     throw new AppHttpError(400, 'INVALID_STATUS', 'Bad Request', 'Status must be FRYING, READY, SERVED, or CANCELLED.');
   }
 
+  if (nextStatus === 'SERVED') {
+    const rules = await loadDynamicRules(c.env);
+    const execResult = await executeTriggerPipeline({
+      env: c.env,
+      executionCtx: c.executionCtx,
+      execId: `exec_${crypto.randomUUID().slice(0, 12)}`,
+      triggerCode: 'TRG_ORDER_SERVED',
+      idempotencyKey: `serve_${orderId}`,
+      userId: auth.sub,
+      userEmail: auth.email,
+      userName: auth.name,
+      roles: auth.roles,
+      payload: { orderId, tokenCode: body.tokenCode ?? '' },
+      rules,
+      state: {},
+    });
+    return c.json({
+      orderId,
+      status: 'SERVED',
+      tokenCode: String(execResult.result.tokenCode ?? ''),
+      execId: execResult.execId,
+    });
+  }
+
   const order = await c.env.DB.prepare(
     `SELECT o.id, o.vendor_id, o.token_code, v.owner_user_id
      FROM orders o JOIN vendors v ON v.id = o.vendor_id
@@ -2102,9 +2188,6 @@ app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireR
 
   if (!order || (order.owner_user_id !== auth.sub && !auth.roles.includes('OPS_ADMIN'))) {
     throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot modify this order.');
-  }
-  if (nextStatus === 'SERVED' && body.tokenCode && body.tokenCode.toUpperCase() !== order.token_code.toUpperCase()) {
-    throw new AppHttpError(400, 'TOKEN_MISMATCH', 'Token Mismatch', 'Entered pickup token does not match this order.');
   }
 
   const now = Date.now();
@@ -2405,6 +2488,7 @@ app.get('/api/v1/ops/pipelines', authGuardMiddleware, requireRole('OPS_ADMIN'), 
 });
 
 app.patch('/api/v1/ops/pipelines/:triggerCode', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
   const triggerCode = c.req.param('triggerCode');
   const body = (await c.req.json()) as {
     steps?: Array<{ id: string; stepOrder: number; isEnabled: boolean; configJson?: string }>;
@@ -2421,7 +2505,85 @@ app.patch('/api/v1/ops/pipelines/:triggerCode', authGuardMiddleware, requireRole
   );
   await c.env.DB.batch(statements);
   await c.env.CACHE_KV.delete(`pipeline:${triggerCode}`);
+  await recordOpsAuditLog(c.env, auth, 'PIPELINE_UPDATE', triggerCode, 'INFO', `Updated ${body.steps.length} step(s) & purged KV`);
   return c.json({ updated: true, triggerCode });
+});
+
+// Pause or Resume any individual trigger live (zero redeploy)
+app.patch('/api/v1/ops/triggers/:triggerCode/status', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const triggerCode = c.req.param('triggerCode');
+  const body = (await c.req.json()) as { isActive?: boolean };
+  if (typeof body.isActive !== 'boolean') {
+    throw new AppHttpError(400, 'INVALID_TRIGGER_STATUS', 'Bad Request', 'Provide isActive boolean.');
+  }
+  const res = await c.env.DB.prepare(`UPDATE triggers_master SET is_active = ? WHERE trigger_code = ?`)
+    .bind(body.isActive ? 1 : 0, triggerCode)
+    .run();
+  if (!res.meta.changes) {
+    throw new AppHttpError(404, 'TRIGGER_NOT_FOUND', 'Unknown Trigger', `Trigger ${triggerCode} not found.`);
+  }
+  await c.env.CACHE_KV.delete(`pipeline:${triggerCode}`);
+  await recordOpsAuditLog(
+    c.env,
+    auth,
+    body.isActive ? 'TRIGGER_RESUMED' : 'TRIGGER_PAUSED',
+    triggerCode,
+    body.isActive ? 'INFO' : 'WARNING',
+    `${triggerCode} ${body.isActive ? 'RESUMED' : 'PAUSED'} by ${auth.name}`,
+  );
+  return c.json({ updated: true, triggerCode, isActive: body.isActive });
+});
+
+// Manual Ops trigger write / execution with custom JSON payload
+app.post('/api/v1/ops/triggers/:triggerCode/run', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const triggerCode = c.req.param('triggerCode');
+  const body = (await c.req.json().catch(() => ({}))) as { payload?: Record<string, unknown>; allowDeferredRetry?: boolean };
+  const payload = body.payload && typeof body.payload === 'object' ? body.payload : {};
+  const rules = await loadDynamicRules(c.env);
+  const execId = `exec_ops_${crypto.randomUUID().slice(0, 12)}`;
+  const execResult = await executeTriggerPipeline({
+    env: c.env,
+    executionCtx: c.executionCtx,
+    execId,
+    triggerCode,
+    idempotencyKey: `ops_manual_${triggerCode}_${Date.now()}`,
+    userId: auth.sub,
+    userEmail: auth.email,
+    userName: auth.name,
+    roles: auth.roles,
+    payload,
+    rules,
+    state: {},
+    allowDeferredRetry: body.allowDeferredRetry !== false,
+    isManualReplay: true,
+  });
+  await recordOpsAuditLog(
+    c.env,
+    auth,
+    'TRIGGER_MANUAL_RUN',
+    triggerCode,
+    execResult.severity,
+    `Manual run ${execId} finished in state ${execResult.executionState} (${execResult.totalMs}ms)`,
+  );
+  return c.json(execResult);
+});
+
+// Manual Ops Replay of a WAITING / TO_BE_PROCESSED / FAILED / ROLLED_BACK trace
+app.post('/api/v1/ops/traces/:execId/replay', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const execId = c.req.param('execId');
+  const result = await replayTriggerExecution(c.env, c.executionCtx, execId, auth.roles);
+  await recordOpsAuditLog(
+    c.env,
+    auth,
+    'TRACE_REPLAY',
+    execId,
+    result.severity,
+    `Replayed ${execId} -> ${result.executionState} (${result.totalMs}ms)`,
+  );
+  return c.json(result);
 });
 
 app.get('/api/v1/ops/rules', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
@@ -2430,6 +2592,7 @@ app.get('/api/v1/ops/rules', authGuardMiddleware, requireRole('OPS_ADMIN'), asyn
 });
 
 app.patch('/api/v1/ops/rules', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
   const body = (await c.req.json()) as { updates?: Array<{ ruleKey: string; ruleValueJson: string }> };
   if (!Array.isArray(body.updates) || body.updates.length === 0) {
     throw new AppHttpError(400, 'INVALID_RULES_UPDATE', 'Bad Request', 'updates array is required.');
@@ -2445,12 +2608,67 @@ app.patch('/api/v1/ops/rules', authGuardMiddleware, requireRole('OPS_ADMIN'), as
     ),
   );
   await Promise.all([c.env.CACHE_KV.delete('rules:all'), c.env.CACHE_KV.delete('bootstrap:v1')]);
+  await recordOpsAuditLog(
+    c.env,
+    auth,
+    'RULE_UPDATE',
+    body.updates.map((u) => u.ruleKey).join(','),
+    'INFO',
+    `Updated ${body.updates.length} rule(s): ${body.updates.map((u) => `${u.ruleKey}=${u.ruleValueJson}`).join(', ')}`,
+  );
   return c.json({ updated: true });
 });
 
+// Optimized Severity-Filtered Traces (default: PROBLEMS = CRITICAL + WARNING + non-PROCESSED)
 app.get('/api/v1/ops/traces', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
-  const rows = await c.env.DB.prepare(`SELECT * FROM trigger_execution_logs ORDER BY created_at DESC LIMIT 40`).all();
-  return c.json({ traces: rows.results ?? [] });
+  const severityFilter = (c.req.query('severity') ?? 'PROBLEMS').toUpperCase();
+  let whereSql = '';
+  const bindings: unknown[] = [];
+
+  if (severityFilter === 'PROBLEMS') {
+    whereSql = `WHERE severity IN ('CRITICAL', 'WARNING') OR execution_state IN ('WAITING', 'TO_BE_PROCESSED', 'UNDER_PROCESSING', 'FAILED', 'ROLLED_BACK')`;
+  } else if (['CRITICAL', 'WARNING', 'INFO'].includes(severityFilter)) {
+    whereSql = `WHERE severity = ?`;
+    bindings.push(severityFilter);
+  } else if (['WAITING', 'TO_BE_PROCESSED', 'UNDER_PROCESSING', 'PROCESSED', 'ROLLED_BACK', 'FAILED'].includes(severityFilter)) {
+    whereSql = `WHERE execution_state = ?`;
+    bindings.push(severityFilter);
+  }
+
+  const [rows, countsRow] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT exec_id, idempotency_key, trigger_code, user_id, status, execution_state, severity,
+              entity_lock_key, retry_count, max_retries, next_retry_at, step_traces_json,
+              total_ms, error_message, created_at, updated_at,
+              CASE WHEN payload_json IS NOT NULL THEN 1 ELSE 0 END AS can_replay
+       FROM trigger_execution_logs
+       ${whereSql}
+       ORDER BY created_at DESC LIMIT 40`,
+    )
+      .bind(...bindings)
+      .all(),
+    c.env.DB.prepare(
+      `SELECT SUM(CASE WHEN severity = 'CRITICAL' THEN 1 ELSE 0 END) AS critical_count,
+              SUM(CASE WHEN severity = 'WARNING' THEN 1 ELSE 0 END) AS warning_count,
+              SUM(CASE WHEN severity = 'INFO' THEN 1 ELSE 0 END) AS info_count,
+              SUM(CASE WHEN execution_state IN ('WAITING', 'TO_BE_PROCESSED') THEN 1 ELSE 0 END) AS queued_count
+       FROM trigger_execution_logs
+       WHERE created_at >= ?`,
+    )
+      .bind(Date.now() - 24 * 60 * 60 * 1000)
+      .first<Record<string, unknown>>(),
+  ]);
+
+  return c.json({
+    filter: severityFilter,
+    summary24h: {
+      criticalCount: Number(countsRow?.critical_count ?? 0),
+      warningCount: Number(countsRow?.warning_count ?? 0),
+      infoCount: Number(countsRow?.info_count ?? 0),
+      queuedCount: Number(countsRow?.queued_count ?? 0),
+    },
+    traces: rows.results ?? [],
+  });
 });
 
 app.get('/api/v1/ops/bypass-alerts', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
@@ -2459,6 +2677,248 @@ app.get('/api/v1/ops/bypass-alerts', authGuardMiddleware, requireRole('OPS_ADMIN
      FROM vendors ORDER BY bypass_risk_score DESC LIMIT 25`,
   ).all();
   return c.json({ vendors: rows.results ?? [] });
+});
+
+// Ops EOD Settlement Dashboard: Cron/Manual run history + Payout Batches + Pending Vendor Queue + Vendor KYC/Route directory
+app.get('/api/v1/ops/eod', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const todayIst = getIstDateKey();
+  const [runsRes, batchesRes, pendingRes, vendorsRes, auditRes] = await Promise.all([
+    c.env.DB.prepare(`SELECT * FROM eod_run_logs ORDER BY created_at DESC LIMIT 15`).all(),
+    c.env.DB.prepare(
+      `SELECT b.*, v.name AS vendor_name
+       FROM vendor_payout_batches b
+       LEFT JOIN vendors v ON v.id = b.vendor_id
+       ORDER BY b.created_at DESC LIMIT 30`,
+    ).all(),
+    c.env.DB.prepare(
+      `SELECT l.vendor_id,
+              v.name AS vendor_name,
+              v.kyc_status,
+              v.payout_vpa,
+              v.razorpay_account_id,
+              COUNT(CASE WHEN l.entry_type = 'ORDER_PAYABLE' THEN 1 END) AS order_count,
+              SUM(l.net_delta_paise) AS pending_net_paise,
+              MIN(l.settlement_date) AS oldest_date,
+              MAX(l.settlement_date) AS latest_date
+       FROM vendor_settlement_ledger l
+       JOIN vendors v ON v.id = l.vendor_id
+       WHERE l.settlement_status = 'PENDING'
+       GROUP BY l.vendor_id
+       HAVING pending_net_paise > 0
+       ORDER BY pending_net_paise DESC`,
+    ).all<Record<string, unknown>>(),
+    c.env.DB.prepare(
+      `SELECT id, name, pincode, kyc_status, payout_vpa, razorpay_account_id, is_open, daily_order_count
+       FROM vendors ORDER BY created_at DESC LIMIT 50`,
+    ).all(),
+    c.env.DB.prepare(`SELECT * FROM ops_audit_logs ORDER BY created_at DESC LIMIT 35`).all(),
+  ]);
+
+  const pendingVendors = (pendingRes.results ?? []).map((row) => {
+    const kyc = String(row.kyc_status ?? 'NOT_SUBMITTED').toUpperCase();
+    const acc = String(row.razorpay_account_id ?? '').trim();
+    let blocker = 'READY_FOR_AUTO_ROUTE';
+    if (kyc !== 'VERIFIED') blocker = `KYC_${kyc}`;
+    else if (!acc.startsWith('acc_')) blocker = 'MISSING_RAZORPAY_ROUTE_ACC';
+    return { ...row, blocker };
+  });
+
+  return c.json({
+    todayIst,
+    runs: runsRes.results ?? [],
+    batches: batchesRes.results ?? [],
+    pendingVendors,
+    vendors: vendorsRes.results ?? [],
+    auditLogs: auditRes.results ?? [],
+  });
+});
+
+// Ops Manual EOD Run (Executes TRG_EOD_SETTLEMENT with double-payout lock)
+app.post('/api/v1/ops/eod/run', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json().catch(() => ({}))) as { vendorId?: string };
+  const rules = await loadDynamicRules(c.env);
+  const execResult = await executeTriggerPipeline({
+    env: c.env,
+    executionCtx: c.executionCtx,
+    execId: `exec_eod_${crypto.randomUUID().slice(0, 12)}`,
+    triggerCode: 'TRG_EOD_SETTLEMENT',
+    idempotencyKey: `ops_eod_${getIstDateKey()}_${Date.now()}`,
+    userId: auth.sub,
+    userEmail: auth.email,
+    userName: auth.name,
+    roles: auth.roles,
+    payload: {
+      triggerMode: 'MANUAL',
+      triggeredBy: auth.name || auth.email || 'OPS_ADMIN',
+      vendorId: body.vendorId ? String(body.vendorId).trim() : undefined,
+    },
+    rules,
+    state: {},
+    allowDeferredRetry: false,
+    isManualReplay: true,
+  });
+
+  const summary = execResult.result.eodSummary as Record<string, unknown> | undefined;
+  await recordOpsAuditLog(
+    c.env,
+    auth,
+    'EOD_MANUAL_RUN',
+    body.vendorId || 'ALL_VENDORS',
+    execResult.severity,
+    `Manual EOD (${String(summary?.status ?? execResult.executionState)}): settled=${Number(summary?.settledCount ?? 0)}, skippedKyc=${Number(summary?.skippedKycCount ?? 0)}, skippedRoute=${Number(summary?.skippedNoRouteCount ?? 0)}`,
+  );
+  return c.json({ execId: execResult.execId, summary });
+});
+
+// Ops Honest Pilot Fallback: Mark Pending Vendor Ledger Settled with a Real Bank/UPI UTR
+app.post('/api/v1/ops/eod/manual-settle', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json()) as { vendorId?: string; utrNumber?: string; paymentMode?: string };
+  const vendorId = String(body.vendorId ?? '').trim();
+  const utrNumber = String(body.utrNumber ?? '').trim().toUpperCase();
+  const paymentMode = String(body.paymentMode ?? 'UPI').trim().toUpperCase().slice(0, 12);
+
+  if (!vendorId) {
+    throw new AppHttpError(400, 'VENDOR_ID_REQUIRED', 'Vendor Required', 'Provide vendorId to settle.');
+  }
+  if (utrNumber.length < 8) {
+    throw new AppHttpError(400, 'INVALID_UTR', 'Valid Bank/UPI UTR Required', 'Enter the real bank/UPI UTR reference (minimum 8 characters).');
+  }
+
+  const todayIst = getIstDateKey();
+  const row = await c.env.DB.prepare(
+    `SELECT l.vendor_id, v.name AS vendor_name, v.payout_vpa,
+            COUNT(CASE WHEN l.entry_type = 'ORDER_PAYABLE' THEN 1 END) AS order_count,
+            SUM(l.gross_paise) AS total_gross_paise,
+            SUM(l.commission_paise) AS total_commission_paise,
+            SUM(l.gst_paise) AS total_gst_paise,
+            SUM(CASE WHEN l.entry_type = 'REFERRAL_BONUS' THEN l.net_delta_paise ELSE 0 END) AS total_bonus_paise,
+            SUM(l.net_delta_paise) AS net_payout_paise
+     FROM vendor_settlement_ledger l
+     JOIN vendors v ON v.id = l.vendor_id
+     WHERE l.vendor_id = ? AND l.settlement_status = 'PENDING' AND l.settlement_date <= ?
+     GROUP BY l.vendor_id
+     HAVING net_payout_paise > 0`,
+  )
+    .bind(vendorId, todayIst)
+    .first<{
+      vendor_id: string;
+      vendor_name: string;
+      payout_vpa: string;
+      order_count: number;
+      total_gross_paise: number;
+      total_commission_paise: number;
+      total_gst_paise: number;
+      total_bonus_paise: number;
+      net_payout_paise: number;
+    }>();
+
+  if (!row) {
+    throw new AppHttpError(404, 'NO_PENDING_BALANCE', 'Nothing To Settle', 'This vendor has no pending unsettled balance.');
+  }
+
+  const now = Date.now();
+  const batchId = `batch_man_${crypto.randomUUID().slice(0, 10)}`;
+  const idempotencyKey = `manual_${vendorId}_${utrNumber}`;
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO vendor_payout_batches
+       (batch_id, idempotency_key, vendor_id, settlement_date, order_count, total_gross_paise,
+        total_commission_paise, total_gst_paise, total_bonus_paise, net_payout_paise, payout_vpa,
+        utr_number, route_transfer_id, status, created_at, settled_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SETTLED', ?, ?)`,
+    ).bind(
+      batchId,
+      idempotencyKey,
+      vendorId,
+      todayIst,
+      row.order_count,
+      row.total_gross_paise,
+      row.total_commission_paise,
+      row.total_gst_paise,
+      row.total_bonus_paise,
+      row.net_payout_paise,
+      row.payout_vpa,
+      utrNumber,
+      `MANUAL_${paymentMode}`,
+      now,
+      now,
+    ),
+    c.env.DB.prepare(
+      `UPDATE vendor_settlement_ledger
+       SET settlement_status = 'SETTLED', payout_batch_id = ?
+       WHERE vendor_id = ? AND settlement_status = 'PENDING' AND settlement_date <= ?`,
+    ).bind(batchId, vendorId, todayIst),
+  ]);
+
+  await recordOpsAuditLog(
+    c.env,
+    auth,
+    'EOD_MANUAL_UTR_SETTLE',
+    vendorId,
+    'WARNING',
+    `Manually settled ₹${(row.net_payout_paise / 100).toFixed(2)} for ${row.vendor_name} via ${paymentMode} UTR ${utrNumber}`,
+  );
+
+  return c.json({
+    settled: true,
+    batchId,
+    vendorId,
+    vendorName: row.vendor_name,
+    netPayoutPaise: row.net_payout_paise,
+    utrNumber,
+  });
+});
+
+// Ops Vendor Razorpay Route Account Link / KYC Status Management
+app.patch('/api/v1/ops/vendors/:vendorId/route-account', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const vendorId = c.req.param('vendorId');
+  const body = (await c.req.json()) as { razorpayAccountId?: string; kycStatus?: string };
+  const accId = typeof body.razorpayAccountId === 'string' ? body.razorpayAccountId.trim() : undefined;
+  const kycStatus = typeof body.kycStatus === 'string' ? body.kycStatus.trim().toUpperCase() : undefined;
+
+  if (accId && !accId.startsWith('acc_')) {
+    throw new AppHttpError(400, 'INVALID_ROUTE_ACC', 'Invalid Route Account ID', 'Razorpay Route Linked Account ID must start with acc_.');
+  }
+  if (kycStatus && !['NOT_SUBMITTED', 'PENDING_REVIEW', 'VERIFIED', 'REJECTED'].includes(kycStatus)) {
+    throw new AppHttpError(400, 'INVALID_KYC_STATUS', 'Invalid KYC Status', 'Invalid kycStatus value.');
+  }
+
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `UPDATE vendors
+     SET razorpay_account_id = COALESCE(?, razorpay_account_id),
+         kyc_status = COALESCE(?, kyc_status),
+         updated_at = ?
+     WHERE id = ?`,
+  )
+    .bind(accId ?? null, kycStatus ?? null, now, vendorId)
+    .run();
+
+  if (kycStatus) {
+    await c.env.DB.prepare(`UPDATE vendor_kyc SET kyc_status = ?, updated_at = ? WHERE vendor_id = ?`)
+      .bind(kycStatus, now, vendorId)
+      .run()
+      .catch(() => null);
+  }
+
+  await recordOpsAuditLog(
+    c.env,
+    auth,
+    'VENDOR_ROUTE_KYC_UPDATE',
+    vendorId,
+    'INFO',
+    `Updated vendor ${vendorId}: routeAcc=${accId ?? 'unchanged'}, kyc=${kycStatus ?? 'unchanged'}`,
+  );
+  return c.json({ updated: true, vendorId, razorpayAccountId: accId, kycStatus });
+});
+
+app.get('/api/v1/ops/audit-logs', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const rows = await c.env.DB.prepare(`SELECT * FROM ops_audit_logs ORDER BY created_at DESC LIMIT 50`).all();
+  return c.json({ auditLogs: rows.results ?? [] });
 });
 
 // ---------------------------------------------------------------------------
@@ -2473,9 +2933,9 @@ app.post('/api/v1/support/chat', authGuardMiddleware, rateLimitMiddleware(15, 'a
   }
 
   const [wallet, latestOrder] = await Promise.all([
-    c.env.DB.prepare(`SELECT balance_paise, chahcoins_balance, streak_count FROM wallets WHERE user_id = ?`)
+    c.env.DB.prepare(`SELECT chahcoins_balance, streak_count, chahpass_expires_at FROM wallets WHERE user_id = ?`)
       .bind(auth.sub)
-      .first<{ balance_paise: number; chahcoins_balance: number; streak_count: number }>(),
+      .first<{ chahcoins_balance: number; streak_count: number; chahpass_expires_at: number }>(),
     c.env.DB.prepare(
       `SELECT o.id, o.token_code, o.status, o.gross_paise, o.payment_method, v.name AS vendor_name
        FROM orders o JOIN vendors v ON v.id = o.vendor_id
@@ -2485,14 +2945,15 @@ app.post('/api/v1/support/chat', authGuardMiddleware, rateLimitMiddleware(15, 'a
       .first<Record<string, unknown>>(),
   ]);
 
+  const hasActivePass = Number(wallet?.chahpass_expires_at ?? 0) > Date.now();
   const systemPrompt = [
     'You are ChahSamosa Support Assistant for an Indian hyperlocal Chai & Samosa counter-pickup app.',
     'Be concise (max 4 sentences), warm, and practical in English or light Hinglish if user writes Hinglish.',
-    `User: ${auth.name} | ChahWallet: ₹${((wallet?.balance_paise ?? 0) / 100).toFixed(2)} | ChahCoins: ${wallet?.chahcoins_balance ?? 0} | Streak: ${wallet?.streak_count ?? 0}.`,
+    `User: ${auth.name} | ChahPass: ${hasActivePass ? 'ACTIVE (5% instant off on orders ≥ ₹25, max ₹15/order)' : 'Inactive (₹99/month via UPI)'} | ChahCoins: ${wallet?.chahcoins_balance ?? 0} (1 coin = ₹0.50) | Streak: ${wallet?.streak_count ?? 0}.`,
     latestOrder
       ? `Latest order: Token #${latestOrder.token_code} at ${latestOrder.vendor_name}, status=${latestOrder.status}, gross=₹${(Number(latestOrder.gross_paise) / 100).toFixed(2)}.`
       : 'Latest order: none yet.',
-    'Policy: Spilled chai or wrong item reported within 15 minutes gets an instant ChahWallet refund credit; ChahWallet gives 3% instant cashback + ₹0 gateway fee.',
+    'Policy: Customers can cancel orders while in NEW status (before frying starts) for an automatic Razorpay UPI refund. ChahPass costs ₹99/month via Direct UPI (0% RBI PPI risk) and gives 5% instant off on orders ≥ ₹25 (cap ₹15) plus +10 bonus ChahCoins. Both ChahPass and non-ChahPass users earn 1% ChahCoins (1 coin = ₹0.50) and can redeem up to 20% of their remaining ChahCoins balance per order.',
   ].join('\n');
 
   const model = (c.env.DEFAULT_AI_MODEL || '@cf/meta/llama-3.1-8b-instruct-fast') as keyof AiModels;

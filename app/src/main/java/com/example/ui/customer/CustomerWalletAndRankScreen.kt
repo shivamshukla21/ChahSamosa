@@ -140,9 +140,9 @@ fun CustomerWalletAndRankScreen(
                     )
                     Text(
                         text = if (passActive && expiryLabel != null) {
-                            "Active until $expiryLabel • Auto ₹5 OFF on every order ≥ ₹25 + redeem ChahCoins (1 coin = ₹1) at checkout."
+                            "Active until $expiryLabel • Auto 5% OFF on every order ≥ ₹25 (cap ₹15) + redeem up to 20% of left ChahCoins (${formatRupees(state.chahCoinValuePaise)}/coin)."
                         } else {
-                            "Get flat ₹5 OFF on every order ≥ ₹25 across all Delhi NCR tapris + 25 instant bonus ChahCoins!"
+                            "Get 5% instant OFF on every order ≥ ₹25 (cap ₹15) across all Delhi NCR tapris + ${state.chahPassBonusCoins} instant bonus ChahCoins!"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFFDF7F0),
@@ -163,7 +163,11 @@ fun CustomerWalletAndRankScreen(
                                     Spacer(Modifier.width(3.dp))
                                     Text("Redeem Value", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFDF7F0))
                                 }
-                                Text("₹${state.wallet.chahCoinsBalance} (max 20%/order)", style = MaterialTheme.typography.titleSmall, color = Color.White)
+                                Text(
+                                    "${formatRupees(state.wallet.chahCoinsBalance * state.chahCoinValuePaise)} (20% bal/order)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = Color.White,
+                                )
                             }
                         }
                         Surface(
@@ -222,11 +226,18 @@ fun CustomerWalletAndRankScreen(
 
         // ChahSamrat Customer Leaderboard
         item {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.EmojiEvents, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.EmojiEvents, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                    Text(
+                        "ChahSamrat of the Zone ${if (state.leaderboardMonth.isNotBlank()) "(${state.leaderboardMonth})" else ""}",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                }
                 Text(
-                    "ChahSamrat of the Zone ${if (state.leaderboardMonth.isNotBlank()) "(${state.leaderboardMonth})" else ""}",
-                    style = MaterialTheme.typography.titleMedium,
+                    "Scoring: 5 pts per ₹10 spent (min 2 pts) + 2 streak pts on every paid order",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -235,7 +246,7 @@ fun CustomerWalletAndRankScreen(
             item {
                 EmptyStateCard(
                     title = "Be the First ChahSamrat This Month",
-                    subtitle = "Orders ≥ ₹30 via Razorpay UPI earn ChahCoins and streak points toward monthly rewards.",
+                    subtitle = "Every paid UPI order earns 5 pts per ₹10 spent + 2 streak pts toward monthly rewards.",
                 )
             }
         } else {
@@ -276,9 +287,16 @@ fun CustomerWalletAndRankScreen(
 
         // Golden Kulhad Tapri Leaderboard
         item {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.Storefront, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
-                Text("Golden Kulhad Tapris (Top Vendors)", style = MaterialTheme.typography.titleMedium)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.Storefront, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
+                    Text("Golden Kulhad Tapris (Top Vendors)", style = MaterialTheme.typography.titleMedium)
+                }
+                Text(
+                    "Scoring: 10 base + Hygiene bonus + Food Rating bonus per verified order",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 

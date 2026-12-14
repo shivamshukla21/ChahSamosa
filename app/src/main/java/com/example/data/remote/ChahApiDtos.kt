@@ -731,6 +731,12 @@ data class ExecutionLogRowDto(
     @Json(name = "exec_id") val execId: String,
     @Json(name = "trigger_code") val triggerCode: String,
     val status: String,
+    @Json(name = "execution_state") val executionState: String? = null,
+    val severity: String? = null,
+    @Json(name = "entity_lock_key") val entityLockKey: String? = null,
+    @Json(name = "retry_count") val retryCount: Int = 0,
+    @Json(name = "max_retries") val maxRetries: Int = 3,
+    @Json(name = "can_replay") val canReplay: Int = 0,
     @Json(name = "step_traces_json") val stepTracesJson: String = "[]",
     @Json(name = "total_ms") val totalMs: Int = 0,
     @Json(name = "error_message") val errorMessage: String? = null,
@@ -738,8 +744,224 @@ data class ExecutionLogRowDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class OpsTracesSummary24hDto(
+    val criticalCount: Int = 0,
+    val warningCount: Int = 0,
+    val infoCount: Int = 0,
+    val queuedCount: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
 data class OpsTracesResponseDto(
+    val filter: String = "PROBLEMS",
+    val summary24h: OpsTracesSummary24hDto? = null,
     val traces: List<ExecutionLogRowDto> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class TriggerStatusPatchRequestDto(
+    val isActive: Boolean,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsManualTriggerRunRequestDto(
+    val payload: Map<String, Any?> = emptyMap(),
+    val allowDeferredRetry: Boolean = true,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsManualTriggerRunResponseDto(
+    val execId: String = "",
+    val status: String = "",
+    val executionState: String = "",
+    val severity: String = "INFO",
+    val totalMs: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsEodRunLogDto(
+    @Json(name = "run_id") val runId: String,
+    @Json(name = "settlement_date") val settlementDate: String = "",
+    @Json(name = "trigger_mode") val triggerMode: String = "CRON",
+    @Json(name = "triggered_by") val triggeredBy: String = "",
+    val status: String = "SUCCESS",
+    @Json(name = "settled_count") val settledCount: Int = 0,
+    @Json(name = "skipped_kyc_count") val skippedKycCount: Int = 0,
+    @Json(name = "skipped_no_route_count") val skippedNoRouteCount: Int = 0,
+    @Json(name = "failed_api_count") val failedApiCount: Int = 0,
+    @Json(name = "total_settled_paise") val totalSettledPaise: Int = 0,
+    @Json(name = "created_at") val createdAt: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsEodBatchDto(
+    @Json(name = "batch_id") val batchId: String,
+    @Json(name = "vendor_id") val vendorId: String = "",
+    @Json(name = "vendor_name") val vendorName: String? = null,
+    @Json(name = "settlement_date") val settlementDate: String = "",
+    @Json(name = "order_count") val orderCount: Int = 0,
+    @Json(name = "net_payout_paise") val netPayoutPaise: Int = 0,
+    @Json(name = "payout_vpa") val payoutVpa: String = "",
+    @Json(name = "utr_number") val utrNumber: String? = null,
+    @Json(name = "route_transfer_id") val routeTransferId: String? = null,
+    val status: String = "SETTLED",
+    @Json(name = "created_at") val createdAt: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsPendingEodVendorDto(
+    @Json(name = "vendor_id") val vendorId: String,
+    @Json(name = "vendor_name") val vendorName: String = "",
+    @Json(name = "kyc_status") val kycStatus: String = "NOT_SUBMITTED",
+    @Json(name = "payout_vpa") val payoutVpa: String = "",
+    @Json(name = "razorpay_account_id") val razorpayAccountId: String? = null,
+    @Json(name = "order_count") val orderCount: Int = 0,
+    @Json(name = "pending_net_paise") val pendingNetPaise: Int = 0,
+    @Json(name = "oldest_date") val oldestDate: String = "",
+    @Json(name = "latest_date") val latestDate: String = "",
+    val blocker: String = "",
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsVendorDirectoryDto(
+    val id: String,
+    val name: String = "",
+    val pincode: String = "",
+    @Json(name = "kyc_status") val kycStatus: String = "NOT_SUBMITTED",
+    @Json(name = "payout_vpa") val payoutVpa: String = "",
+    @Json(name = "razorpay_account_id") val razorpayAccountId: String? = null,
+    @Json(name = "is_open") val isOpen: Int = 1,
+    @Json(name = "daily_order_count") val dailyOrderCount: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsAuditLogDto(
+    val id: String,
+    @Json(name = "admin_name") val adminName: String = "Ops Admin",
+    @Json(name = "action_type") val actionType: String = "",
+    @Json(name = "target_id") val targetId: String = "",
+    val severity: String = "INFO",
+    val summary: String = "",
+    @Json(name = "created_at") val createdAt: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsEodDashboardResponseDto(
+    val todayIst: String = "",
+    val runs: List<OpsEodRunLogDto> = emptyList(),
+    val batches: List<OpsEodBatchDto> = emptyList(),
+    val pendingVendors: List<OpsPendingEodVendorDto> = emptyList(),
+    val vendors: List<OpsVendorDirectoryDto> = emptyList(),
+    val auditLogs: List<OpsAuditLogDto> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsEodRunRequestDto(
+    val vendorId: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsEodRunSummaryDto(
+    val runId: String = "",
+    val status: String = "",
+    val settledCount: Int = 0,
+    val skippedKycCount: Int = 0,
+    val skippedNoRouteCount: Int = 0,
+    val failedApiCount: Int = 0,
+    val totalSettledPaise: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsEodRunResponseDto(
+    val execId: String = "",
+    val summary: OpsEodRunSummaryDto? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsManualSettleRequestDto(
+    val vendorId: String,
+    val utrNumber: String,
+    val paymentMode: String = "UPI",
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsManualSettleResponseDto(
+    val settled: Boolean = false,
+    val batchId: String = "",
+    val vendorName: String = "",
+    val netPayoutPaise: Int = 0,
+    val utrNumber: String = "",
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsVendorRoutePatchRequestDto(
+    val razorpayAccountId: String? = null,
+    val kycStatus: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorHistoryItemLineDto(
+    val itemName: String = "",
+    val qty: Int = 1,
+    val unitPricePaise: Int = 0,
+    val lineTotalPaise: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorHistoryOrderDto(
+    val id: String,
+    @Json(name = "token_code") val tokenCode: String = "",
+    val status: String = "NEW",
+    @Json(name = "payment_status") val paymentStatus: String = "PAID",
+    @Json(name = "order_mode") val orderMode: String = "PREORDER",
+    @Json(name = "customer_name") val customerName: String = "",
+    @Json(name = "gross_paise") val grossPaise: Int = 0,
+    @Json(name = "instant_discount_paise") val instantDiscountPaise: Int = 0,
+    @Json(name = "commission_paise") val commissionPaise: Int = 0,
+    @Json(name = "gst_on_commission_paise") val gstPaise: Int = 0,
+    @Json(name = "vendor_net_payable_paise") val vendorNetPayablePaise: Int = 0,
+    @Json(name = "settlement_date") val settlementDate: String = "",
+    @Json(name = "created_at") val createdAt: Long = 0L,
+    val items: List<VendorHistoryItemLineDto> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorDaySummaryDto(
+    val orderCount: Int = 0,
+    val servedCount: Int = 0,
+    val cancelledCount: Int = 0,
+    val grossPaise: Int = 0,
+    val netPaise: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorDailyIncomeRowDto(
+    @Json(name = "settlement_date") val settlementDate: String = "",
+    @Json(name = "order_count") val orderCount: Int = 0,
+    @Json(name = "gross_paise") val grossPaise: Int = 0,
+    @Json(name = "fees_paise") val feesPaise: Int = 0,
+    @Json(name = "net_paise") val netPaise: Int = 0,
+    @Json(name = "settled_paise") val settledPaise: Int = 0,
+    @Json(name = "pending_paise") val pendingPaise: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorLifetimeIncomeDto(
+    val totalOrders: Int = 0,
+    val totalGrossPaise: Int = 0,
+    val totalNetPaise: Int = 0,
+    val totalSettledPaise: Int = 0,
+    val totalPendingPaise: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class VendorHistoryResponseDto(
+    val selectedDate: String = "",
+    val todayIst: String = "",
+    val daySummary: VendorDaySummaryDto? = null,
+    val orders: List<VendorHistoryOrderDto> = emptyList(),
+    val monthlyDailyIncome: List<VendorDailyIncomeRowDto> = emptyList(),
+    val lifetimeIncome: VendorLifetimeIncomeDto? = null,
 )
 
 @JsonClass(generateAdapter = true)

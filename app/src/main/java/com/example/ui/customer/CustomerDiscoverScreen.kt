@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.Whatshot
@@ -349,6 +350,49 @@ fun CustomerDiscoverScreen(
             }
         }
 
+        // 1-Tap Repeat Last Served Order CTA
+        val lastServedOrder = state.orders.firstOrNull { it.status == "SERVED" }
+        if (lastServedOrder != null) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Repeat Last Order",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "${lastServedOrder.vendorName} • ${formatRupees(lastServedOrder.paidPaise)}",
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = { onOpenVendor(lastServedOrder.vendorId, "PREORDER") },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(48.dp).testTag("discover_repeat_last_order_button"),
+                        ) {
+                            Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Order Again", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+        }
+
         // Dynamic Category Filter Chips
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -621,8 +665,9 @@ fun CustomerTapriMenuScreen(
 
     val discountPreviewPaise = state.totalDiscountPreviewPaise
     val payablePaise = state.netPayablePaise
-    val chahCoinsPreview = if (state.cartSubtotalPaise >= (bootstrap?.minOrderPaiseForPoints ?: 3000)) {
-        maxOf(1, ((state.cartSubtotalPaise * (bootstrap?.chahCoinsBps ?: 250)) / 10_000) / 100)
+    val coinValuePaise = (bootstrap?.chahCoinValuePaise ?: state.chahCoinValuePaise).coerceAtLeast(10)
+    val chahCoinsPreview = if (state.cartSubtotalPaise >= (bootstrap?.minOrderPaiseForPoints ?: 2500)) {
+        ((state.cartSubtotalPaise * (bootstrap?.chahCoinsBps ?: 100)) / 10_000) / coinValuePaise
     } else 0
 
     Column(
@@ -886,10 +931,21 @@ fun CustomerTapriMenuScreen(
                         }
                         if (state.wallet.isChahPassActive && state.chahPassDiscountPaise > 0) {
                             Text(
-                                text = "ChahPass −₹5",
+                                text = "ChahPass 5% −${formatRupees(state.chahPassDiscountPaise)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        } else if (state.nonPassInstantDiscountPaise > 0) {
+                            Text(
+                                text = "Instant −${formatRupees(state.nonPassInstantDiscountPaise)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -902,14 +958,19 @@ fun CustomerTapriMenuScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Redeem ChahCoins (${state.wallet.chahCoinsBalance} available)",
+                                    text = "Redeem ChahCoins (${state.wallet.chahCoinsBalance} left • ${formatRupees(state.wallet.chahCoinsBalance * coinValuePaise)})",
                                     style = MaterialTheme.typography.labelLarge,
                                 )
                                 Text(
-                                    text = if (state.redeemChahCoins && state.chahCoinsRedeemableCount > 0) {
-                                        "Using ${state.chahCoinsRedeemableCount} coins (−₹${state.chahCoinsRedeemableCount} off • max 20%)"
-                                    } else {
-                                        "1 ChahCoin = ₹1 off (up to 20% of order)"
+                                    text = when {
+                                        state.redeemChahCoins && state.chahCoinsRedeemableCount > 0 ->
+                                            "Using ${state.chahCoinsRedeemableCount} coins (−${formatRupees(state.chahCoinsDiscountPaise)} • ${state.chahCoinsRedeemBalancePct}% of left balance)"
+                                        state.redeemChahCoins && state.cartSubtotalPaise < 2500 ->
+                                            "Add ₹${(2500 - state.cartSubtotalPaise + 99) / 100} more (min ₹25) to redeem ChahCoins"
+                                        state.redeemChahCoins && state.wallet.chahCoinsBalance < 5 ->
+                                            "Collect ≥ 5 coins to redeem 20% of balance (1 coin = ${formatRupees(coinValuePaise)})"
+                                        else ->
+                                            "1 ChahCoin = ${formatRupees(coinValuePaise)} • Redeem up to ${state.chahCoinsRedeemBalancePct}% of left balance"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,

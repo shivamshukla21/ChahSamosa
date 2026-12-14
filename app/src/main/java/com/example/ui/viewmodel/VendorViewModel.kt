@@ -7,6 +7,7 @@ import com.example.data.repository.ChahSamosaRepository
 import com.example.domain.model.ApiResult
 import com.example.domain.model.PincodeValidationInfo
 import com.example.domain.model.VendorDashboardData
+import com.example.domain.model.VendorHistoryData
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +36,9 @@ data class VendorUiState(
     val kycAadhaarOtpSent: Boolean = false,
     val kycMessage: String? = null,
     val kycError: String? = null,
+    val historyLoading: Boolean = false,
+    val historyData: VendorHistoryData? = null,
+    val historyError: String? = null,
 )
 
 class VendorViewModel(
@@ -49,6 +53,9 @@ class VendorViewModel(
     private var dashboardJob: Job? = null
     private var dashboardFetchedUserId: String = ""
     private var dashboardFetchedAtMs: Long = 0L
+    private var historyJob: Job? = null
+    private var historyFetchedDate: String = ""
+    private var historyFetchedAtMs: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -100,10 +107,38 @@ class VendorViewModel(
         }
     }
 
+    fun loadHistory(date: String? = null, forceRefresh: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val key = date.orEmpty()
+        if (
+            !forceRefresh &&
+            key == historyFetchedDate &&
+            _uiState.value.historyData != null &&
+            (now - historyFetchedAtMs) < DASHBOARD_TTL_MS
+        ) {
+            return
+        }
+        historyJob?.cancel()
+        historyJob = viewModelScope.launch {
+            _uiState.update { it.copy(historyLoading = true, historyError = null) }
+            when (val res = repository.fetchVendorHistory(date = date)) {
+                is ApiResult.Success -> {
+                    historyFetchedDate = res.data.selectedDate
+                    historyFetchedAtMs = System.currentTimeMillis()
+                    _uiState.update { it.copy(historyLoading = false, historyData = res.data, historyError = null) }
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(historyLoading = false, historyError = res.detail) }
+            }
+        }
+    }
+
     fun clearSessionState() {
         dashboardJob?.cancel()
+        historyJob?.cancel()
         dashboardFetchedUserId = ""
         dashboardFetchedAtMs = 0L
+        historyFetchedDate = ""
+        historyFetchedAtMs = 0L
         _uiState.value = VendorUiState()
     }
 

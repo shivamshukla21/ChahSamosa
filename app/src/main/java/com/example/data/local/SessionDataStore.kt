@@ -32,6 +32,7 @@ class SessionDataStore(private val context: Context) {
         val SELECTED_ZONE_ID = stringPreferencesKey("selected_zone_id")
         val BOOTSTRAP_ETAG = stringPreferencesKey("bootstrap_etag")
         val BOOTSTRAP_JSON = stringPreferencesKey("bootstrap_json")
+        val SUPPORT_CHAT_JSON = stringPreferencesKey("support_chat_json")
     }
 
     val sessionFlow: Flow<UserSessionProfile?> = context.chahDataStore.data.map { prefs ->
@@ -150,6 +151,20 @@ class SessionDataStore(private val context: Context) {
         }
     }
 
+    suspend fun getSupportChatJson(): String? = context.chahDataStore.data.first()[Keys.SUPPORT_CHAT_JSON]
+
+    suspend fun saveSupportChatJson(json: String) {
+        context.chahDataStore.edit { prefs ->
+            prefs[Keys.SUPPORT_CHAT_JSON] = json
+        }
+    }
+
+    suspend fun clearSupportChatJson() {
+        context.chahDataStore.edit { prefs ->
+            prefs.remove(Keys.SUPPORT_CHAT_JSON)
+        }
+    }
+
     suspend fun clearSession() {
         context.chahDataStore.edit { prefs ->
             prefs.remove(Keys.ACCESS_TOKEN)
@@ -163,6 +178,7 @@ class SessionDataStore(private val context: Context) {
             prefs.remove(Keys.PHONE_VERIFIED)
             prefs.remove(Keys.USER_ROLES)
             prefs.remove(Keys.ACTIVE_WORKSPACE)
+            prefs.remove(Keys.SUPPORT_CHAT_JSON)
         }
     }
 }

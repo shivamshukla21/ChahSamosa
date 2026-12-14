@@ -44,12 +44,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -86,7 +88,17 @@ fun CustomerTokensScreen(
     val context = LocalContext.current
 
     val activeTokens = state.orders.filter { it.status in listOf("NEW", "FRYING", "PREPARING", "READY") }
+    val readyTokens = activeTokens.filter { it.status == "READY" }
     val pastOrders = state.orders.filter { it.status !in listOf("NEW", "FRYING", "PREPARING", "READY") }
+
+    // Lightweight 10s live status sync only while an active order is on counter
+    LaunchedEffect(activeTokens.isNotEmpty()) {
+        if (activeTokens.isEmpty()) return@LaunchedEffect
+        while (true) {
+            delay(10_000L)
+            onRefresh()
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -120,8 +132,64 @@ fun CustomerTokensScreen(
             item { ProblemErrorCard(error = state.ordersError, onRetry = onRefresh) }
         }
 
+        if (readyTokens.isNotEmpty()) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth().testTag("order_ready_pickup_banner"),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                    border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.tertiary),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "Order ready for pickup",
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(28.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Order Ready for Pickup!",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                            Text(
+                                text = readyTokens.joinToString(" • ") { "#${it.tokenCode} at ${it.vendorName}" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (activeTokens.isNotEmpty()) {
-            item { Text("Live Counter Pickup", style = MaterialTheme.typography.titleMedium) }
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Live Counter Pickup", style = MaterialTheme.typography.titleMedium)
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(
+                            text = "Auto-sync 10s",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
             items(activeTokens, key = { it.id }) { order ->
                 DigitalPickupTokenCard(
                     order = order,

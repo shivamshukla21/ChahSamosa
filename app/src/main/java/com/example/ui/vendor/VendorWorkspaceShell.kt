@@ -151,6 +151,12 @@ fun VendorWorkspaceShell(
         vendorViewModel.refreshDashboard(forceRefresh = false, userId = session.userId)
     }
 
+    LaunchedEffect(currentTab, state.dashboard?.vendor?.id) {
+        if (state.dashboard != null && (currentTab == VendorTab.SETTLEMENTS || currentTab == VendorTab.HUB)) {
+            vendorViewModel.loadHistory(forceRefresh = false)
+        }
+    }
+
     LaunchedEffect(state.soundboxAnnouncement?.id) {
         val alert = state.soundboxAnnouncement ?: return@LaunchedEffect
         if (soundboxEnabled) {
@@ -364,6 +370,8 @@ fun VendorWorkspaceShell(
                                         language = soundboxLanguage,
                                     )
                                 },
+                                onQuickRestock = { itemId, delta -> vendorViewModel.updateStock(itemId, delta = delta) },
+                                onMarkSoldOut = { itemId -> vendorViewModel.updateStock(itemId, setQty = 0) },
                                 onAdvanceStatus = vendorViewModel::advanceOrderStatus,
                             )
                             VendorTab.BATCH -> VendorBatchAndStockTab(
@@ -382,7 +390,10 @@ fun VendorWorkspaceShell(
                             )
                             VendorTab.SETTLEMENTS -> VendorSettlementTab(
                                 dashboard = dashboard,
+                                state = state,
                                 onOpenKyc = { currentTab = VendorTab.HUB },
+                                onSelectHistoryDate = { date -> vendorViewModel.loadHistory(date = date, forceRefresh = true) },
+                                onRefreshHistory = { vendorViewModel.loadHistory(date = state.historyData?.selectedDate, forceRefresh = true) },
                             )
                             VendorTab.HUB -> VendorGrowthHubTab(
                                 session = session,
@@ -401,6 +412,11 @@ fun VendorWorkspaceShell(
                                         tokenCode = "A24",
                                         language = soundboxLanguage,
                                     )
+                                },
+                                onRefreshIncome = { vendorViewModel.loadHistory(forceRefresh = true) },
+                                onOpenDateHistory = { date ->
+                                    vendorViewModel.loadHistory(date = date, forceRefresh = true)
+                                    currentTab = VendorTab.SETTLEMENTS
                                 },
                                 onUploadFoodBanner = vendorViewModel::uploadFoodBanner,
                                 onSendContactOtp = onSendContactOtp,
@@ -432,11 +448,16 @@ private fun VendorQueueTab(
     onToggleAcceptingOrders: (Boolean) -> Unit,
     onSelectSoundboxLanguage: (SoundboxLanguage) -> Unit,
     onTestSoundbox: () -> Unit,
+    onQuickRestock: (itemId: String, delta: Int) -> Unit,
+    onMarkSoldOut: (itemId: String) -> Unit,
     onAdvanceStatus: (orderId: String, nextStatus: String, tokenCode: String?) -> Unit,
 ) {
     var verifyServeOrder by remember { mutableStateOf<OrderToken?>(null) }
     var enteredToken by remember { mutableStateOf("") }
     val isOpen = dashboard.vendor.isOpen
+    val lowStockItems = remember(dashboard.menuItems) {
+        dashboard.menuItems.filter { it.isAvailableToday && it.stockQty <= 3 }
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -543,6 +564,18 @@ private fun VendorQueueTab(
                         Text("Test", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                     }
                 }
+            }
+        }
+
+        // Rush-Hour Low-Stock Quick Controls (stock <= 3)
+        if (lowStockItems.isNotEmpty()) {
+            item {
+                VendorLowStockQuickStrip(
+                    lowStockItems = lowStockItems,
+                    isMutating = isMutating,
+                    onQuickRestock = onQuickRestock,
+                    onMarkSoldOut = onMarkSoldOut,
+                )
             }
         }
 
@@ -951,7 +984,10 @@ private fun VendorBatchAndStockTab(
 @Composable
 private fun VendorSettlementTab(
     dashboard: VendorDashboardData,
+    state: VendorUiState,
     onOpenKyc: () -> Unit,
+    onSelectHistoryDate: (String) -> Unit,
+    onRefreshHistory: () -> Unit,
 ) {
     val ordersToday = dashboard.vendor.dailyOrderCount
     val activeSlabLabel = when {
@@ -1100,6 +1136,16 @@ private fun VendorSettlementTab(
                 }
             }
         }
+
+        item {
+            VendorDailyTransactionsSection(
+                historyData = state.historyData,
+                isLoading = state.historyLoading,
+                errorMessage = state.historyError,
+                onSelectDate = onSelectHistoryDate,
+                onRefresh = onRefreshHistory,
+            )
+        }
     }
 }
 
@@ -1116,6 +1162,8 @@ private fun VendorGrowthHubTab(
     onToggleSoundbox: (Boolean) -> Unit,
     onSelectSoundboxLanguage: (SoundboxLanguage) -> Unit,
     onTestSoundbox: () -> Unit,
+    onRefreshIncome: () -> Unit,
+    onOpenDateHistory: (String) -> Unit,
     onUploadFoodBanner: (mimeType: String, imageBase64: String) -> Unit,
     onSendContactOtp: (channel: String, target: String) -> Unit,
     onVerifyAndLinkContact: (channel: String, target: String, otpCode: String) -> Unit,
@@ -1216,6 +1264,16 @@ private fun VendorGrowthHubTab(
                     }
                 }
             }
+        }
+
+        // 2A. Profile Income Section (Lifetime Total + Last 30 Days Daily EOD Income)
+        item {
+            VendorProfileIncomeSection(
+                historyData = state.historyData,
+                isLoading = state.historyLoading,
+                onRefresh = onRefreshIncome,
+                onOpenDateHistory = onOpenDateHistory,
+            )
         }
 
         // 2B. Tapri Food Banner Upload Card (Zero-Permission Photo Picker)

@@ -71,6 +71,16 @@ export interface PipelineStepRow {
   supports_rollback: number;
 }
 
+export type TriggerSeverity = 'CRITICAL' | 'WARNING' | 'INFO';
+
+export type TriggerExecutionState =
+  | 'TO_BE_PROCESSED'
+  | 'UNDER_PROCESSING'
+  | 'WAITING'
+  | 'PROCESSED'
+  | 'ROLLED_BACK'
+  | 'FAILED';
+
 export interface StepTrace {
   serviceCode: string;
   handlerKey: string;
@@ -94,4 +104,34 @@ export interface PipelineContext {
   payload: Record<string, unknown>;
   rules: Record<string, string>;
   state: Record<string, unknown>;
+  retryCount?: number;
+  maxRetries?: number;
+  allowDeferredRetry?: boolean;
+  isManualReplay?: boolean;
+}
+
+export interface EodVendorOutcome {
+  vendorId: string;
+  vendorName: string;
+  netPayoutPaise: number;
+  orderCount: number;
+  outcome: 'SETTLED' | 'SKIPPED_KYC' | 'SKIPPED_NO_ROUTE' | 'FAILED_API';
+  reason: string;
+  transferId?: string | null;
+  batchId?: string | null;
+}
+
+export interface EodRunSummary {
+  runId: string;
+  settlementDate: string;
+  triggerMode: 'CRON' | 'MANUAL';
+  triggeredBy: string;
+  status: 'SUCCESS' | 'PARTIAL' | 'NO_ELIGIBLE' | 'FAILED' | 'LOCKED';
+  settledCount: number;
+  skippedKycCount: number;
+  skippedNoRouteCount: number;
+  failedApiCount: number;
+  totalSettledPaise: number;
+  outcomes: EodVendorOutcome[];
+  createdAt: number;
 }

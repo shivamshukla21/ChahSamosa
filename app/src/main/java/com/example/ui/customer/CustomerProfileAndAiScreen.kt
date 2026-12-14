@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -37,10 +38,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,6 +68,8 @@ fun CustomerProfileAndAiScreen(
     onLoadSessions: (Boolean) -> Unit,
     onRevokeSession: (String) -> Unit,
     onSendChat: (String) -> Unit,
+    onDeleteChatMessage: (String) -> Unit,
+    onClearAllChat: () -> Unit,
     onSendContactOtp: (channel: String, target: String) -> Unit,
     onVerifyAndLinkContact: (channel: String, target: String, otpCode: String) -> Unit,
     onSwitchWorkspace: (AppRole) -> Unit,
@@ -72,10 +77,11 @@ fun CustomerProfileAndAiScreen(
     onDeleteAccount: () -> Unit,
 ) {
     var chatInput by rememberSaveable { mutableStateOf("") }
+    var showClearChatDialog by remember { mutableStateOf(false) }
     val quickPrompts = listOf(
         "Where is my active token?",
         "How do I cancel an order and get a Razorpay UPI refund?",
-        "How does ChahPass ₹5 off & ChahCoins work?",
+        "How does ChahPass 5% off & ChahCoins work?",
         "Recommend a high-hygiene tapri nearby",
     )
 
@@ -152,15 +158,37 @@ fun CustomerProfileAndAiScreen(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Column {
-                            Text("AI Help & Support (Cloudflare Workers AI)", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "Context-aware on your live order, spills, wallet & tapris",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Column {
+                                Text("AI Help & Support (Cloudflare Workers AI)", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "Context-aware on your live order, ChahPass, refunds & tapris",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        if (customerState.chatMessages.isNotEmpty()) {
+                            IconButton(
+                                onClick = { showClearChatDialog = true },
+                                modifier = Modifier.testTag("support_chat_clear_all"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Clear all support chat messages",
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                            }
                         }
                     }
 
@@ -183,14 +211,31 @@ fun CustomerProfileAndAiScreen(
                             shape = RoundedCornerShape(14.dp),
                             color = if (msg.isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
                         ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = if (msg.isUser) "You" else "ChahSamosa Assistant",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 8.dp, bottom = 10.dp, end = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(top = 4.dp)) {
+                                    Text(
+                                        text = if (msg.isUser) "You" else "ChahSamosa Assistant",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+                                }
+                                IconButton(
+                                    onClick = { onDeleteChatMessage(msg.id) },
+                                    modifier = Modifier.testTag("delete_chat_msg_${msg.id}"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Delete chat message",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -203,7 +248,7 @@ fun CustomerProfileAndAiScreen(
                         OutlinedTextField(
                             value = chatInput,
                             onValueChange = { chatInput = it },
-                            placeholder = { Text("Ask about order, refund, wallet...") },
+                            placeholder = { Text("Ask about order, refund, ChahPass...") },
                             singleLine = true,
                             modifier = Modifier.weight(1f).testTag("support_chat_input"),
                         )
@@ -309,5 +354,29 @@ fun CustomerProfileAndAiScreen(
                 onDeleteAccount = onDeleteAccount,
             )
         }
+    }
+
+    if (showClearChatDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearChatDialog = false },
+            title = { Text("Clear Support Chat?") },
+            text = { Text("Delete all saved messages in your ChahSamosa AI Support chat history on this device?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearChatDialog = false
+                        onClearAllChat()
+                    },
+                    modifier = Modifier.testTag("support_chat_clear_confirm"),
+                ) {
+                    Text("Clear All", maxLines = 1, softWrap = false)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearChatDialog = false }) {
+                    Text("Cancel", maxLines = 1, softWrap = false)
+                }
+            },
+        )
     }
 }

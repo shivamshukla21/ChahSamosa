@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.remote.RazorpayPaymentProof
 import com.example.data.repository.ChahSamosaRepository
 import com.example.domain.model.ApiResult
+import com.example.domain.model.BootstrapConfig
 import com.example.domain.model.CartLine
 import com.example.domain.model.FreshBatchAlert
 import com.example.domain.model.LeaderboardEntry
@@ -78,6 +79,14 @@ data class CustomerUiState(
     val leaderboardMonth: String = "",
     val topCustomers: List<LeaderboardEntry> = emptyList(),
     val topVendors: List<VendorLeaderboardEntry> = emptyList(),
+    // Dynamic pricing rules synced from /bootstrap (0-hardcoding)
+    val chahPassDiscountBps: Int = 500,
+    val chahPassMaxDiscountPaise: Int = 1500,
+    val chahPassBonusCoins: Int = 10,
+    val nonPassInstantDiscountBps: Int = 0,
+    val chahCoinValuePaise: Int = 50,
+    val chahCoinsRedeemBalancePct: Int = 20,
+    val chahCoinsRedeemMaxOrderPct: Int = 15,
     // Cloudflare Workers AI Support Chat
     val chatMessages: List<SupportChatMessage> = emptyList(),
     val chatSending: Boolean = false,
@@ -87,18 +96,34 @@ data class CustomerUiState(
     val cartItemCount: Int get() = cart.values.sumOf { it.quantity }
 
     val chahPassDiscountPaise: Int
-        get() = if (wallet.isChahPassActive && cartSubtotalPaise >= 2500) 500 else 0
+        get() = if (wallet.isChahPassActive && cartSubtotalPaise >= 2500) {
+            minOf(chahPassMaxDiscountPaise, ((cartSubtotalPaise * chahPassDiscountBps) + 5_000) / 10_000)
+        } else 0
+
+    val nonPassInstantDiscountPaise: Int
+        get() = if (!wallet.isChahPassActive && cartSubtotalPaise >= 2500 && nonPassInstantDiscountBps > 0) {
+            ((cartSubtotalPaise * nonPassInstantDiscountBps) + 5_000) / 10_000
+        } else 0
+
+    val instantPromoDiscountPaise: Int
+        get() = chahPassDiscountPaise + nonPassInstantDiscountPaise
 
     val chahCoinsRedeemableCount: Int
         get() {
-            if (!redeemChahCoins || wallet.chahCoinsBalance <= 0 || cartSubtotalPaise <= 0) return 0
-            val maxByPct = (cartSubtotalPaise * 20 / 100) / 100
-            val afterPassRupees = ((cartSubtotalPaise - chahPassDiscountPaise - 100).coerceAtLeast(0)) / 100
-            return minOf(wallet.chahCoinsBalance, maxByPct, afterPassRupees).coerceAtLeast(0)
+            if (!redeemChahCoins || wallet.chahCoinsBalance <= 0 || cartSubtotalPaise < 2500) return 0
+            val afterInstant = (cartSubtotalPaise - instantPromoDiscountPaise).coerceAtLeast(100)
+            val coinVal = chahCoinValuePaise.coerceAtLeast(10)
+            val maxByLeftBalance = (wallet.chahCoinsBalance * chahCoinsRedeemBalancePct) / 100
+            val maxByOrderCap = ((afterInstant * chahCoinsRedeemMaxOrderPct) / 100) / coinVal
+            val maxLeavingMinPay = ((afterInstant - 100).coerceAtLeast(0)) / coinVal
+            return minOf(wallet.chahCoinsBalance, maxByLeftBalance, maxByOrderCap, maxLeavingMinPay).coerceAtLeast(0)
         }
 
+    val chahCoinsDiscountPaise: Int
+        get() = chahCoinsRedeemableCount * chahCoinValuePaise.coerceAtLeast(10)
+
     val totalDiscountPreviewPaise: Int
-        get() = chahPassDiscountPaise + (chahCoinsRedeemableCount * 100)
+        get() = (instantPromoDiscountPaise + chahCoinsDiscountPaise).coerceAtMost((cartSubtotalPaise - 100).coerceAtLeast(0))
 
     val netPayablePaise: Int
         get() = (cartSubtotalPaise - totalDiscountPreviewPaise).coerceAtLeast(if (cartSubtotalPaise > 0) 100 else 0)
@@ -208,6 +233,14 @@ class CustomerViewModel(
             }
             refreshOrders(forceRefresh = userChanged)
             refreshWallet(forceRefresh = userChanged)
+            viewModelScope.launch {
+                val savedChat = repository.loadSavedSupportChat()
+                if (savedChat.isNotEmpty()) {
+                    _uiState.update { state ->
+                        if (state.chatMessages.isEmpty()) state.copy(chatMessages = savedChat) else state
+                    }
+                }
+            }
         }
     }
 
@@ -234,6 +267,21 @@ class CustomerViewModel(
         leaderboardFetchedAtMs = 0L
         menuCache.clear()
         _uiState.value = CustomerUiState()
+    }
+
+    fun syncPricingRules(bootstrap: BootstrapConfig?) {
+        if (bootstrap == null) return
+        _uiState.update {
+            it.copy(
+                chahPassDiscountBps = bootstrap.chahPassDiscountBps,
+                chahPassMaxDiscountPaise = bootstrap.chahPassMaxDiscountPaise,
+                chahPassBonusCoins = bootstrap.chahPassBonusCoins,
+                nonPassInstantDiscountBps = bootstrap.nonPassInstantDiscountBps,
+                chahCoinValuePaise = bootstrap.chahCoinValuePaise,
+                chahCoinsRedeemBalancePct = bootstrap.chahCoinsRedeemBalancePct,
+                chahCoinsRedeemMaxOrderPct = bootstrap.chahCoinsRedeemMaxOrderPct,
+            )
+        }
     }
 
     fun selectCategory(category: String) {
@@ -444,7 +492,7 @@ class CustomerViewModel(
                             keyId = orderRes.data.keyId,
                             razorpayOrderId = orderRes.data.razorpayOrderId,
                             amountPaise = orderRes.data.amountPaise,
-                            description = "ChahPass 30-Day Membership (₹5 Off Every Order + 25 ChahCoins)",
+                            description = "ChahPass 30-Day Membership (5% Instant Off + ${_uiState.value.chahPassBonusCoins} ChahCoins)",
                         ),
                     )
                 }
@@ -686,20 +734,46 @@ class CustomerViewModel(
         val activeOrderId = _uiState.value.orders.firstOrNull()?.id
 
         viewModelScope.launch {
+            var afterUser: List<SupportChatMessage> = emptyList()
             _uiState.update {
+                afterUser = it.chatMessages + userMsg
                 it.copy(
-                    chatMessages = it.chatMessages + userMsg,
+                    chatMessages = afterUser,
                     chatSending = true,
                     chatError = null,
                 )
             }
+            repository.saveSupportChat(afterUser)
             when (val res = repository.sendAiSupportMessage(trimmed, activeOrderId)) {
                 is ApiResult.Success -> {
                     val replyMsg = SupportChatMessage(UUID.randomUUID().toString(), false, res.data, System.currentTimeMillis())
-                    _uiState.update { it.copy(chatMessages = it.chatMessages + replyMsg, chatSending = false) }
+                    var afterReply: List<SupportChatMessage> = emptyList()
+                    _uiState.update {
+                        afterReply = it.chatMessages + replyMsg
+                        it.copy(chatMessages = afterReply, chatSending = false)
+                    }
+                    repository.saveSupportChat(afterReply)
                 }
                 is ApiResult.Error -> _uiState.update { it.copy(chatSending = false, chatError = res) }
             }
+        }
+    }
+
+    fun deleteChatMessage(messageId: String) {
+        viewModelScope.launch {
+            var updated: List<SupportChatMessage> = emptyList()
+            _uiState.update { state ->
+                updated = state.chatMessages.filterNot { it.id == messageId }
+                state.copy(chatMessages = updated)
+            }
+            repository.saveSupportChat(updated)
+        }
+    }
+
+    fun clearAllSupportChat() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(chatMessages = emptyList(), chatError = null) }
+            repository.clearSupportChat()
         }
     }
 

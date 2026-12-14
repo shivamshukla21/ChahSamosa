@@ -1,6 +1,16 @@
 import { constantTimeEqual, getIstDateKey, getIstMonthKey, haversineMeters, hmacSha256Hex } from './crypto';
-import { ensureRazorpayPaymentCaptured } from './razorpay';
-import { AppHttpError, type Env, type PipelineContext, type PipelineStepRow, type StepTrace } from './types';
+import { runVendorEodSettlement } from './eod';
+import { createRazorpayRefund, ensureRazorpayPaymentCaptured } from './razorpay';
+import {
+  AppHttpError,
+  type AppRole,
+  type Env,
+  type PipelineContext,
+  type PipelineStepRow,
+  type StepTrace,
+  type TriggerExecutionState,
+  type TriggerSeverity,
+} from './types';
 
 interface ServiceHandler {
   execute(ctx: PipelineContext, config: Record<string, unknown>): Promise<void>;
@@ -15,6 +25,11 @@ interface CommissionSlab {
 interface OrderCartItemInput {
   menuItemId: string;
   qty: number;
+}
+
+interface CachedPipelineDef {
+  isActive: boolean;
+  steps: PipelineStepRow[];
 }
 
 export async function loadDynamicRules(env: Env): Promise<Record<string, string>> {
@@ -34,27 +49,39 @@ export async function loadDynamicRules(env: Env): Promise<Record<string, string>
   return map;
 }
 
-export async function loadOrderedPipelineSteps(env: Env, triggerCode: string): Promise<PipelineStepRow[]> {
+export async function loadTriggerDefinition(env: Env, triggerCode: string): Promise<CachedPipelineDef | null> {
   const kvKey = `pipeline:${triggerCode}`;
   const cached = await env.CACHE_KV.get(kvKey, 'json');
-  if (Array.isArray(cached)) {
-    return cached as PipelineStepRow[];
+  if (cached && typeof cached === 'object' && 'steps' in (cached as Record<string, unknown>)) {
+    return cached as CachedPipelineDef;
   }
+  const triggerRow = await env.DB.prepare(`SELECT is_active FROM triggers_master WHERE trigger_code = ? LIMIT 1`)
+    .bind(triggerCode)
+    .first<{ is_active: number }>();
+  if (!triggerRow) return null;
+
   const rows = await env.DB.prepare(
     `SELECT p.id, p.trigger_code, p.service_code, s.handler_key, p.step_order, p.is_enabled,
             p.config_json, s.timeout_ms, s.max_retries, s.is_critical, s.supports_rollback
      FROM trigger_service_pipeline p
-     JOIN triggers_master t ON t.trigger_code = p.trigger_code
      JOIN services_registry s ON s.service_code = p.service_code
-     WHERE p.trigger_code = ? AND t.is_active = 1 AND p.is_enabled = 1
+     WHERE p.trigger_code = ? AND p.is_enabled = 1
      ORDER BY p.step_order ASC`,
   )
     .bind(triggerCode)
     .all<PipelineStepRow>();
 
-  const steps = rows.results ?? [];
-  await env.CACHE_KV.put(kvKey, JSON.stringify(steps), { expirationTtl: 300 });
-  return steps;
+  const def: CachedPipelineDef = {
+    isActive: Number(triggerRow.is_active) === 1,
+    steps: rows.results ?? [],
+  };
+  await env.CACHE_KV.put(kvKey, JSON.stringify(def), { expirationTtl: 300 });
+  return def;
+}
+
+export async function loadOrderedPipelineSteps(env: Env, triggerCode: string): Promise<PipelineStepRow[]> {
+  const def = await loadTriggerDefinition(env, triggerCode);
+  return def && def.isActive ? def.steps : [];
 }
 
 async function broadcastToVendorBoard(env: Env, vendorId: string, event: Record<string, unknown>): Promise<void> {
@@ -255,29 +282,48 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const maxVisits = Number(ctx.rules.max_discounted_visits_per_vendor_day ?? '2');
       const discountEligible = (visitsRow?.cnt ?? 0) < maxVisits && String(vendor.bypass_flag_status) !== 'FLAGGED_BYPASS';
 
-      // ChahPass Active Benefit (₹5 instant off on orders ≥ ₹25, funded from membership pool)
+      // 1. Instant Discount:
+      //    - Active ChahPass member: 5% instant discount on orders >= ₹25 (capped at ₹15/order)
+      //    - Non-ChahPass customer: 0% by default (Ops editable 0–100 bps = 0%–1% only)
       const isChahPassActive = Number(walletRow?.chahpass_expires_at ?? 0) > now;
+      const chahPassBps = Number(ctx.rules.chahpass_discount_bps ?? '500');
+      const chahPassMaxPaise = Number(ctx.rules.chahpass_max_discount_paise ?? '1500');
+      const nonPassBps = Math.max(0, Math.min(100, Number(ctx.rules.non_pass_instant_discount_bps ?? '0')));
+
       const chahPassBenefitPaise =
         discountEligible && isChahPassActive && grossPaise >= 2500
-          ? Number(ctx.rules.chahpass_per_order_discount_paise ?? '500')
+          ? Math.min(chahPassMaxPaise, Math.round((grossPaise * chahPassBps) / 10_000))
           : 0;
+      const nonPassInstantPaise =
+        discountEligible && !isChahPassActive && grossPaise >= 2500 && nonPassBps > 0
+          ? Math.round((grossPaise * nonPassBps) / 10_000)
+          : 0;
+      const instantPromoPaise = chahPassBenefitPaise + nonPassInstantPaise;
+      const afterInstantPaise = Math.max(100, grossPaise - instantPromoPaise);
 
-      // ChahCoins Loyalty Redemption (1 ChahCoin = ₹1 = 100 paise, up to 20% of order)
+      // 2. ChahCoins Loyalty Redemption (Same logic for ChahPass & Non-ChahPass):
+      //    - 1 ChahCoin = ₹0.50 (50 paise, configurable via chahcoin_value_paise)
+      //    - Max 20% of customer's LEFT ChahCoins balance per order (NOT 20% of order total!)
+      //    - Safety cap: max 15% of post-instant-discount payable
+      const coinValuePaise = Math.max(10, Number(ctx.rules.chahcoin_value_paise ?? '50'));
+      const walletCoins = Number(walletRow?.chahcoins_balance ?? 0);
       let chahCoinsRedeemed = 0;
-      if (redeemChahCoins && (walletRow?.chahcoins_balance ?? 0) > 0 && grossPaise >= 2000) {
-        const maxRedeemPct = Number(ctx.rules.chahcoins_redeem_max_pct ?? '20');
-        const maxCoinsByPct = Math.floor(((grossPaise * maxRedeemPct) / 100) / 100);
-        const maxCoinsLeavingMinPay = Math.max(0, Math.floor((grossPaise - chahPassBenefitPaise - 100) / 100));
-        chahCoinsRedeemed = Math.max(0, Math.min(walletRow?.chahcoins_balance ?? 0, maxCoinsByPct, maxCoinsLeavingMinPay));
+      if (redeemChahCoins && walletCoins > 0 && grossPaise >= 2500) {
+        const maxBalancePct = Math.max(1, Math.min(50, Number(ctx.rules.chahcoins_redeem_balance_pct ?? '20')));
+        const maxOrderPct = Math.max(5, Math.min(30, Number(ctx.rules.chahcoins_redeem_max_order_pct ?? '15')));
+        const maxCoinsByLeftBalance = Math.floor((walletCoins * maxBalancePct) / 100);
+        const maxCoinsByOrderCap = Math.floor(((afterInstantPaise * maxOrderPct) / 100) / coinValuePaise);
+        const maxCoinsLeavingMinPay = Math.max(0, Math.floor((afterInstantPaise - 100) / coinValuePaise));
+        chahCoinsRedeemed = Math.max(0, Math.min(walletCoins, maxCoinsByLeftBalance, maxCoinsByOrderCap, maxCoinsLeavingMinPay));
       }
-      const chahCoinsDiscountPaise = chahCoinsRedeemed * 100;
-      const instantDiscountPaise = Math.min(grossPaise - 100, chahPassBenefitPaise + chahCoinsDiscountPaise);
+      const chahCoinsDiscountPaise = chahCoinsRedeemed * coinValuePaise;
+      const instantDiscountPaise = Math.min(grossPaise - 100, instantPromoPaise + chahCoinsDiscountPaise);
 
-      // Minimum ₹25 for earning fresh ChahCoins & Leaderboard points
+      // 3. Sustainable ChahCoins Earning (1% effective rate: ₹50 -> 1 coin worth ₹0.50, ₹100 -> 2 coins)
       const minPointsPaise = Number(ctx.rules.min_order_paise_for_points ?? '2500');
-      const chahCoinsBps = Number(ctx.rules.chahcoins_reward_bps ?? '250');
+      const chahCoinsBps = Number(ctx.rules.chahcoins_reward_bps ?? '100');
       const chahCoinsEarned =
-        grossPaise >= minPointsPaise ? Math.max(1, Math.round(((grossPaise * chahCoinsBps) / 10_000) / 100)) : 0;
+        grossPaise >= minPointsPaise ? Math.floor(((grossPaise * chahCoinsBps) / 10_000) / coinValuePaise) : 0;
 
       // Anti-Bypass Vendor-Friendly Commission:
       // - New customer discovery order at this Tapri: 8%
@@ -301,7 +347,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       // UPI Intent orders under ₹2,000 carry 0% MDR
       const gatewayFeePaise = paymentMethod === 'RAZORPAY' && payableByCustomerPaise >= 200_000 ? Math.round((payableByCustomerPaise * 200) / 10_000) : 0;
       const vendorNetPayablePaise = Math.max(0, grossPaise - commissionPaise - gstOnCommissionPaise);
-      const platformNetProfitPaise = commissionPaise - chahPassBenefitPaise - rewardPoolPaise - gatewayFeePaise;
+      const platformNetProfitPaise = commissionPaise - instantPromoPaise - chahCoinsDiscountPaise - rewardPoolPaise - gatewayFeePaise;
 
       ctx.state.pricing = {
         grossPaise,
@@ -489,14 +535,19 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
     },
   },
 
-  // Step 6: Leaderboard & Free Cup Progress
+  // Step 6: Fair Leaderboard & Free Cup Progress
+  // - ChahSamrat (Customer): 5 pts per ₹10 spent (min 2 pts on any paid order) + 2 streak pts -> never 0 on valid orders!
+  // - Golden Kulhad (Vendor): 10 base + round(hygiene/20) + round(foodRating) per verified order (~15-20 pts/order)
   LeaderboardAndCupCredit: {
     async execute(ctx, config) {
       const vendor = ctx.state.vendor as Record<string, unknown>;
       const pricing = ctx.state.pricing as Record<string, number>;
       const monthKey = getIstMonthKey();
       const pointsPer10Inr = Number(config.pointsPer10Inr ?? 5);
-      const pointsEarned = pricing.chahCoinsEarned > 0 ? Math.max(5, Math.floor(pricing.grossPaise / 1000) * pointsPer10Inr) : 0;
+      const customerPointsEarned = Math.max(2, Math.floor(pricing.grossPaise / 1000) * pointsPer10Inr) + 2;
+      const vendorHygiene = Math.max(0, Math.min(100, Number(vendor.hygiene_score ?? 90)));
+      const vendorRating = Math.max(1, Math.min(5, Number(vendor.rating ?? 4.5)));
+      const vendorScoreDelta = 10 + Math.round(vendorHygiene / 20) + Math.round(vendorRating);
       const now = Date.now();
 
       await ctx.env.DB.batch([
@@ -511,14 +562,15 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
              verified_orders = verified_orders + 1,
              streak_days = streak_days + 1,
              points = points + excluded.points`,
-        ).bind(monthKey, String(vendor.zone_id), ctx.userId, ctx.userName, pointsEarned),
+        ).bind(monthKey, String(vendor.zone_id), ctx.userId, ctx.userName, customerPointsEarned),
         ctx.env.DB.prepare(
           `INSERT INTO monthly_vendor_scores (month_key, zone_id, vendor_id, vendor_name, verified_orders, hygiene_score, freshness_sla_pct, score)
-           VALUES (?, ?, ?, ?, 1, ?, 98, 120)
+           VALUES (?, ?, ?, ?, 1, ?, 98, ?)
            ON CONFLICT (month_key, zone_id, vendor_id) DO UPDATE SET
              verified_orders = verified_orders + 1,
-             score = score + 100`,
-        ).bind(monthKey, String(vendor.zone_id), String(vendor.id), String(vendor.name), Number(vendor.hygiene_score ?? 92)),
+             hygiene_score = excluded.hygiene_score,
+             score = score + excluded.score`,
+        ).bind(monthKey, String(vendor.zone_id), String(vendor.id), String(vendor.name), vendorHygiene, vendorScoreDelta),
         ctx.env.DB.prepare(
           `INSERT INTO vendor_engagement_events (id, vendor_id, user_id, event_type, distance_meters, created_at)
            VALUES (?, ?, ?, 'PAID_ORDER', ?, ?)`,
@@ -686,132 +738,705 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       ctx.state.alertMessage = message;
     },
   },
+
+  // --- TRG_ORDER_CANCEL_REFUND Handlers ---
+  CancelEligibilityCheck: {
+    async execute(ctx) {
+      const orderId = String(ctx.payload.orderId ?? '').trim();
+      if (!orderId) {
+        throw new AppHttpError(400, 'ORDER_ID_REQUIRED', 'Order Required', 'Provide orderId to cancel.');
+      }
+      const order = await ctx.env.DB.prepare(
+        `SELECT o.*, v.owner_user_id
+         FROM orders o JOIN vendors v ON v.id = o.vendor_id
+         WHERE o.id = ? LIMIT 1`,
+      )
+        .bind(orderId)
+        .first<Record<string, unknown>>();
+      if (!order) {
+        throw new AppHttpError(404, 'ORDER_NOT_FOUND', 'Order Not Found', 'Order does not exist.');
+      }
+      const isCustomer = String(order.customer_id) === ctx.userId;
+      const isVendorOwner = String(order.owner_user_id) === ctx.userId || ctx.roles.includes('OPS_ADMIN');
+      if (!isCustomer && !isVendorOwner) {
+        throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot cancel this order.');
+      }
+      const currentStatus = String(order.status);
+      if (isCustomer && !isVendorOwner && currentStatus !== 'NEW') {
+        throw new AppHttpError(
+          409,
+          'CANNOT_CANCEL_IN_PROGRESS',
+          'Order Already Preparing',
+          'Orders can only be cancelled by the customer before preparation starts.',
+        );
+      }
+      if (currentStatus === 'SERVED' || currentStatus === 'CANCELLED') {
+        throw new AppHttpError(409, 'ORDER_FINALIZED', 'Order Finalized', `Order is already ${currentStatus}.`);
+      }
+      ctx.state.cancelOrder = order;
+      ctx.state.cancelByVendor = isVendorOwner;
+    },
+  },
+
+  CancelRazorpayRefund: {
+    async execute(ctx) {
+      const order = ctx.state.cancelOrder as Record<string, unknown>;
+      const isVendorOwner = Boolean(ctx.state.cancelByVendor);
+      const paidPaise = Math.max(0, Number(order.gross_paise ?? 0) - Number(order.instant_discount_paise ?? 0));
+      const razorpayPaymentId = String(order.razorpay_payment_id ?? '').trim();
+      let refundId: string | null = null;
+      let refundedPaise = paidPaise;
+      if (razorpayPaymentId && paidPaise > 0) {
+        const refund = await createRazorpayRefund(
+          ctx.env,
+          razorpayPaymentId,
+          paidPaise,
+          isVendorOwner ? 'Cancelled by Tapri Vendor' : 'Cancelled by Customer before prep',
+        );
+        refundId = refund.refundId;
+        refundedPaise = refund.refundedPaise;
+      }
+      ctx.state.refundId = refundId;
+      ctx.state.refundedPaise = refundedPaise;
+    },
+  },
+
+  CancelRestoreStockCoins: {
+    async execute(ctx) {
+      const order = ctx.state.cancelOrder as Record<string, unknown>;
+      const orderId = String(order.id);
+      const refundId = (ctx.state.refundId as string | null) ?? null;
+      const now = Date.now();
+      const orderItems = await ctx.env.DB.prepare(`SELECT menu_item_id, qty FROM order_items WHERE order_id = ?`)
+        .bind(orderId)
+        .all<{ menu_item_id: string; qty: number }>();
+
+      const stmts: D1PreparedStatement[] = [
+        ctx.env.DB.prepare(`UPDATE orders SET status = 'CANCELLED', payment_status = 'REFUNDED', refund_id = ?, updated_at = ? WHERE id = ?`)
+          .bind(refundId, now, orderId),
+        ctx.env.DB.prepare(`UPDATE vendor_settlement_ledger SET settlement_status = 'VOIDED' WHERE order_id = ? AND settlement_status = 'PENDING'`)
+          .bind(orderId),
+      ];
+      const redeemedCoins = Number(order.chahcoins_redeemed ?? 0);
+      const earnedCoins = Number(order.chahcoins_earned ?? 0);
+      const netCoinAdjust = redeemedCoins - earnedCoins;
+      if (netCoinAdjust !== 0) {
+        stmts.push(
+          ctx.env.DB.prepare(`UPDATE wallets SET chahcoins_balance = MAX(0, chahcoins_balance + ?), updated_at = ? WHERE user_id = ?`)
+            .bind(netCoinAdjust, now, String(order.customer_id)),
+        );
+      }
+      // Roll back leaderboard points for cancelled order so cancels never inflate scores
+      const orderMonthKey = String(order.settlement_date ?? '').slice(0, 7) || getIstMonthKey(now);
+      const customerPtsRollback = Math.max(2, Math.floor(Number(order.gross_paise ?? 0) / 1000) * 5) + 2;
+      stmts.push(
+        ctx.env.DB.prepare(
+          `UPDATE monthly_customer_scores
+           SET verified_orders = MAX(0, verified_orders - 1),
+               points = MAX(0, points - ?)
+           WHERE month_key = ? AND zone_id = ? AND user_id = ?`,
+        ).bind(customerPtsRollback, orderMonthKey, String(order.zone_id ?? ''), String(order.customer_id)),
+        ctx.env.DB.prepare(
+          `UPDATE monthly_vendor_scores
+           SET verified_orders = MAX(0, verified_orders - 1),
+               score = MAX(0, score - 18)
+           WHERE month_key = ? AND zone_id = ? AND vendor_id = ?`,
+        ).bind(orderMonthKey, String(order.zone_id ?? ''), String(order.vendor_id)),
+      );
+      for (const item of orderItems.results ?? []) {
+        stmts.push(
+          ctx.env.DB.prepare(`UPDATE menu_items SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?`)
+            .bind(item.qty, now, item.menu_item_id),
+        );
+      }
+      await ctx.env.DB.batch(stmts);
+      ctx.state.cancelledAt = now;
+    },
+  },
+
+  CancelLedgerAndBroadcast: {
+    async execute(ctx) {
+      const order = ctx.state.cancelOrder as Record<string, unknown>;
+      const now = Number(ctx.state.cancelledAt ?? Date.now());
+      ctx.executionCtx.waitUntil(
+        Promise.all([
+          ctx.env.CACHE_KV.delete(`menu:${String(order.vendor_id)}`),
+          broadcastToVendorBoard(ctx.env, String(order.vendor_id), {
+            type: 'ORDER_STATUS_CHANGED',
+            orderId: String(order.id),
+            tokenCode: String(order.token_code ?? ''),
+            status: 'CANCELLED',
+            updatedAt: now,
+          }),
+        ]),
+      );
+    },
+  },
+
+  // --- TRG_CHAHPASS_ACTIVATE Handlers ---
+  ChahPassPaymentVerify: {
+    async execute(ctx) {
+      const rzpOrderId = String(ctx.payload.razorpayOrderId ?? '').trim();
+      const rzpPaymentId = String(ctx.payload.razorpayPaymentId ?? '').trim();
+      const rzpSignature = String(ctx.payload.razorpaySignature ?? '').trim();
+      const isOpsManualGrant = Boolean(ctx.payload.opsManualGrant) && ctx.roles.includes('OPS_ADMIN');
+
+      if (!isOpsManualGrant) {
+        if (!rzpOrderId || !rzpPaymentId || !rzpSignature) {
+          throw new AppHttpError(400, 'MISSING_RAZORPAY_PROOF', 'Payment Required', 'Complete ₹99 Razorpay UPI checkout to activate ChahPass.');
+        }
+        const secret = ctx.env.RAZORPAY_KEY_SECRET;
+        if (!secret) {
+          throw new AppHttpError(503, 'RAZORPAY_UNCONFIGURED', 'Payment Gateway Unconfigured', 'Set RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.');
+        }
+        const expected = await hmacSha256Hex(secret, `${rzpOrderId}|${rzpPaymentId}`);
+        if (!constantTimeEqual(expected, rzpSignature)) {
+          throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Verification Failed', 'Razorpay HMAC-SHA256 payment signature mismatch.');
+        }
+        const replay = await ctx.env.DB.prepare(`SELECT id FROM wallet_ledger_entries WHERE idempotency_key = ? LIMIT 1`)
+          .bind(`chahpass_rzp_${rzpPaymentId}`)
+          .first<{ id: string }>();
+        if (replay) {
+          throw new AppHttpError(409, 'DUPLICATE_PAYMENT_PROOF', 'Already Activated', 'This payment has already activated ChahPass.');
+        }
+      }
+      ctx.state.chahPassRefId = isOpsManualGrant ? `ops_grant_${ctx.execId}` : rzpPaymentId;
+      ctx.state.chahPassIdempotencyKey = isOpsManualGrant ? `chahpass_ops_${ctx.execId}` : `chahpass_rzp_${rzpPaymentId}`;
+    },
+  },
+
+  ChahPassCreditValidity: {
+    async execute(ctx, config) {
+      const targetUserId = String(ctx.payload.targetUserId ?? ctx.userId);
+      const validityDays = Math.max(1, Number(config.validityDays ?? 30));
+      const bonusCoins = Math.max(0, Number(ctx.rules.chahpass_bonus_coins ?? config.bonusCoins ?? 10));
+      const now = Date.now();
+      const existingWallet = await ctx.env.DB.prepare(`SELECT chahpass_expires_at FROM wallets WHERE user_id = ? LIMIT 1`)
+        .bind(targetUserId)
+        .first<{ chahpass_expires_at: number }>();
+      const prevExpiry = Number(existingWallet?.chahpass_expires_at ?? 0);
+      const baseExpiry = Math.max(now, prevExpiry);
+      const newExpiresAt = baseExpiry + validityDays * 24 * 60 * 60 * 1000;
+      const refId = String(ctx.state.chahPassRefId ?? ctx.execId);
+      const idempKey = String(ctx.state.chahPassIdempotencyKey ?? `chahpass_${ctx.execId}`);
+
+      await ctx.env.DB.batch([
+        ctx.env.DB.prepare(
+          `INSERT INTO wallets (user_id, balance_paise, chahcoins_balance, streak_count, chahpass_expires_at, updated_at)
+           VALUES (?, 0, ?, 0, ?, ?)
+           ON CONFLICT(user_id) DO UPDATE SET
+             chahcoins_balance = wallets.chahcoins_balance + ?,
+             chahpass_expires_at = ?,
+             updated_at = ?`,
+        ).bind(targetUserId, bonusCoins, newExpiresAt, now, bonusCoins, newExpiresAt, now),
+        ctx.env.DB.prepare(
+          `INSERT INTO wallet_ledger_entries
+           (id, user_id, idempotency_key, entry_type, delta_paise, delta_chahcoins, reference_id, description, created_at)
+           VALUES (?, ?, ?, 'CHAHPASS', 0, ?, ?, ?, ?)`,
+        ).bind(
+          `wle_${crypto.randomUUID().slice(0, 12)}`,
+          targetUserId,
+          idempKey,
+          bonusCoins,
+          refId,
+          `ChahPass ${validityDays}-Day Membership Activated (+${bonusCoins} Bonus ChahCoins)`,
+          now,
+        ),
+      ]);
+      ctx.state.chahPassPrevExpiry = prevExpiry;
+      ctx.state.chahPassBonusCoins = bonusCoins;
+      ctx.state.chahPassTargetUserId = targetUserId;
+      ctx.state.chahPassExpiresAt = newExpiresAt;
+    },
+    async compensate(ctx) {
+      const targetUserId = String(ctx.state.chahPassTargetUserId ?? '');
+      if (!targetUserId) return;
+      const prevExpiry = Number(ctx.state.chahPassPrevExpiry ?? 0);
+      const bonusCoins = Number(ctx.state.chahPassBonusCoins ?? 0);
+      await ctx.env.DB.prepare(
+        `UPDATE wallets SET chahpass_expires_at = ?, chahcoins_balance = MAX(0, chahcoins_balance - ?), updated_at = ?
+         WHERE user_id = ?`,
+      )
+        .bind(prevExpiry, bonusCoins, Date.now(), targetUserId)
+        .run();
+    },
+  },
+
+  // --- TRG_ORDER_SERVED Handlers ---
+  OrderServeStatusUpdate: {
+    async execute(ctx) {
+      const orderId = String(ctx.payload.orderId ?? '').trim();
+      const tokenCodeInput = String(ctx.payload.tokenCode ?? '').trim();
+      if (!orderId) {
+        throw new AppHttpError(400, 'ORDER_ID_REQUIRED', 'Order Required', 'Provide orderId to serve.');
+      }
+      const order = await ctx.env.DB.prepare(
+        `SELECT o.id, o.vendor_id, o.token_code, v.owner_user_id
+         FROM orders o JOIN vendors v ON v.id = o.vendor_id
+         WHERE o.id = ? LIMIT 1`,
+      )
+        .bind(orderId)
+        .first<{ id: string; vendor_id: string; token_code: string; owner_user_id: string }>();
+
+      if (!order || (order.owner_user_id !== ctx.userId && !ctx.roles.includes('OPS_ADMIN'))) {
+        throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot modify this order.');
+      }
+      if (tokenCodeInput && tokenCodeInput.toUpperCase() !== order.token_code.toUpperCase()) {
+        throw new AppHttpError(400, 'TOKEN_MISMATCH', 'Token Mismatch', 'Entered pickup token does not match this order.');
+      }
+      const now = Date.now();
+      await ctx.env.DB.prepare(`UPDATE orders SET status = 'SERVED', updated_at = ? WHERE id = ?`)
+        .bind(now, orderId)
+        .run();
+      ctx.state.orderId = order.id;
+      ctx.state.tokenCode = order.token_code;
+      ctx.state.servedVendorId = order.vendor_id;
+      ctx.state.servedAt = now;
+    },
+  },
+
+  OrderServePostSync: {
+    async execute(ctx) {
+      const vendorId = String(ctx.state.servedVendorId ?? '');
+      if (!vendorId) return;
+      ctx.executionCtx.waitUntil(
+        broadcastToVendorBoard(ctx.env, vendorId, {
+          type: 'ORDER_STATUS_CHANGED',
+          orderId: String(ctx.state.orderId ?? ''),
+          tokenCode: String(ctx.state.tokenCode ?? ''),
+          status: 'SERVED',
+          updatedAt: Number(ctx.state.servedAt ?? Date.now()),
+        }),
+      );
+    },
+  },
+
+  // --- TRG_EOD_SETTLEMENT Handler ---
+  EodExecuteSettlementBatch: {
+    async execute(ctx) {
+      const triggerMode = String(ctx.payload.triggerMode ?? 'MANUAL').toUpperCase() === 'CRON' ? 'CRON' : 'MANUAL';
+      const triggeredBy = String(ctx.payload.triggeredBy ?? ctx.userName ?? 'OPS_ADMIN');
+      const vendorIdFilter = ctx.payload.vendorId ? String(ctx.payload.vendorId).trim() : undefined;
+      const summary = await runVendorEodSettlement(ctx.env, Date.now(), {
+        triggerMode,
+        triggeredBy,
+        vendorIdFilter: vendorIdFilter || undefined,
+        lockAlreadyHeld: true,
+      });
+      if (summary.status === 'LOCKED') {
+        throw new AppHttpError(409, 'EOD_LOCK_BUSY', 'EOD Settlement Running', 'Another EOD settlement run is currently in progress.');
+      }
+      ctx.state.eodSummary = summary;
+    },
+  },
 };
+
+const QUEUEABLE_WHEN_PAUSED = new Set(['TRG_FRESH_BATCH_ALERT', 'TRG_EOD_SETTLEMENT']);
+const CRITICAL_ON_FAILURE = new Set([
+  'TRG_ORDER_CANCEL_REFUND',
+  'TRG_EOD_SETTLEMENT',
+  'TRG_CHAHPASS_ACTIVATE',
+  'TRG_WALKIN_ORDER_PAY',
+]);
+
+function computeEntityLockKey(triggerCode: string, userId: string, payload: Record<string, unknown>): string | null {
+  switch (triggerCode) {
+    case 'TRG_CHAHPASS_ACTIVATE':
+      return `wallet:${String(payload.targetUserId ?? userId)}`;
+    case 'TRG_WALKIN_ORDER_PAY':
+      return `wallet:${userId}`;
+    case 'TRG_ORDER_CANCEL_REFUND':
+    case 'TRG_ORDER_SERVED':
+      return payload.orderId ? `order:${String(payload.orderId)}` : null;
+    case 'TRG_EOD_SETTLEMENT':
+      return payload.vendorId ? `eod:vendor:${String(payload.vendorId)}` : 'eod:global';
+    case 'TRG_FRESH_BATCH_ALERT':
+      return payload.vendorId ? `fresh_batch:${String(payload.vendorId)}` : null;
+    default:
+      return null;
+  }
+}
+
+async function acquireEntityLock(env: Env, lockKey: string, execId: string, triggerCode: string): Promise<boolean> {
+  const now = Date.now();
+  const expiresAt = now + 25_000;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await env.DB.prepare(`DELETE FROM trigger_entity_locks WHERE lock_key = ? AND expires_at <= ?`)
+      .bind(lockKey, now)
+      .run()
+      .catch(() => null);
+    const res = await env.DB.prepare(
+      `INSERT OR IGNORE INTO trigger_entity_locks (lock_key, exec_id, trigger_code, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+      .bind(lockKey, execId, triggerCode, expiresAt, now)
+      .run()
+      .catch(() => ({ meta: { changes: 1 } }));
+    if (res.meta.changes && res.meta.changes > 0) return true;
+    if (attempt < 2) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+  return false;
+}
+
+async function releaseEntityLock(env: Env, lockKey: string | null, execId: string): Promise<void> {
+  if (!lockKey) return;
+  await env.DB.prepare(`DELETE FROM trigger_entity_locks WHERE lock_key = ? AND exec_id = ?`)
+    .bind(lockKey, execId)
+    .run()
+    .catch(() => null);
+}
+
+function classifySeverity(
+  triggerCode: string,
+  state: TriggerExecutionState,
+  totalMs: number,
+  failureError: unknown,
+  ctxState: Record<string, unknown>,
+): TriggerSeverity {
+  if (state === 'FAILED' || state === 'ROLLED_BACK') {
+    if (failureError instanceof AppHttpError && failureError.status >= 400 && failureError.status < 500) {
+      if (triggerCode === 'TRG_ORDER_CANCEL_REFUND' || triggerCode === 'TRG_EOD_SETTLEMENT') {
+        return 'CRITICAL';
+      }
+      return 'WARNING';
+    }
+    return CRITICAL_ON_FAILURE.has(triggerCode) ? 'CRITICAL' : 'WARNING';
+  }
+  if (state === 'WAITING' || state === 'TO_BE_PROCESSED') {
+    return 'WARNING';
+  }
+  if (triggerCode === 'TRG_EOD_SETTLEMENT') {
+    const eod = ctxState.eodSummary as { status?: string; failedApiCount?: number } | undefined;
+    if (eod?.status === 'FAILED' || (eod?.failedApiCount ?? 0) > 0) return 'CRITICAL';
+    if (eod?.status === 'PARTIAL') return 'WARNING';
+  }
+  if (totalMs >= 1500) return 'WARNING';
+  return 'INFO';
+}
+
+function mapLegacyStatus(state: TriggerExecutionState): string {
+  switch (state) {
+    case 'PROCESSED':
+      return 'SUCCESS';
+    case 'ROLLED_BACK':
+      return 'ROLLED_BACK';
+    case 'WAITING':
+      return 'WAITING';
+    case 'TO_BE_PROCESSED':
+      return 'TO_BE_PROCESSED';
+    case 'UNDER_PROCESSING':
+      return 'UNDER_PROCESSING';
+    default:
+      return 'FAILED';
+  }
+}
 
 export async function executeTriggerPipeline(ctx: PipelineContext): Promise<{
   execId: string;
   status: string;
+  executionState: TriggerExecutionState;
+  severity: TriggerSeverity;
   totalMs: number;
   traces: StepTrace[];
   result: Record<string, unknown>;
 }> {
   const startedAt = Date.now();
-  const steps = await loadOrderedPipelineSteps(ctx.env, ctx.triggerCode);
-  if (steps.length === 0) {
-    throw new AppHttpError(404, 'TRIGGER_NOT_FOUND', 'Unknown Trigger', `Trigger ${ctx.triggerCode} is inactive or has no enabled steps.`);
+  const retryCount = ctx.retryCount ?? 0;
+  const maxRetries = ctx.maxRetries ?? 3;
+  const def = await loadTriggerDefinition(ctx.env, ctx.triggerCode);
+  if (!def) {
+    throw new AppHttpError(404, 'TRIGGER_NOT_FOUND', 'Unknown Trigger', `Trigger ${ctx.triggerCode} does not exist.`);
+  }
+
+  const entityLockKey = computeEntityLockKey(ctx.triggerCode, ctx.userId, ctx.payload);
+
+  // 1. Trigger PAUSED check (Ops Pause/Resume feature)
+  if (!def.isActive) {
+    const now = Date.now();
+    if (QUEUEABLE_WHEN_PAUSED.has(ctx.triggerCode) || ctx.allowDeferredRetry) {
+      await ctx.env.DB.prepare(
+        `INSERT OR REPLACE INTO trigger_execution_logs
+         (exec_id, idempotency_key, trigger_code, user_id, status, execution_state, severity,
+          entity_lock_key, payload_json, retry_count, max_retries, next_retry_at, step_traces_json,
+          total_ms, error_message, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'TO_BE_PROCESSED', 'TO_BE_PROCESSED', 'WARNING', ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`,
+      )
+        .bind(
+          ctx.execId,
+          ctx.idempotencyKey,
+          ctx.triggerCode,
+          ctx.userId,
+          entityLockKey,
+          JSON.stringify(ctx.payload),
+          retryCount,
+          maxRetries,
+          now + 60_000,
+          now - startedAt,
+          `Trigger ${ctx.triggerCode} is PAUSED by Ops — queued as TO_BE_PROCESSED until resumed.`,
+          startedAt,
+          now,
+        )
+        .run();
+
+      return {
+        execId: ctx.execId,
+        status: 'TO_BE_PROCESSED',
+        executionState: 'TO_BE_PROCESSED',
+        severity: 'WARNING',
+        totalMs: now - startedAt,
+        traces: [],
+        result: { queued: true, reason: 'Trigger paused by Ops; will auto-run on resume.' },
+      };
+    }
+
+    ctx.executionCtx.waitUntil(
+      ctx.env.DB.prepare(
+        `INSERT OR REPLACE INTO trigger_execution_logs
+         (exec_id, idempotency_key, trigger_code, user_id, status, execution_state, severity,
+          entity_lock_key, payload_json, retry_count, max_retries, next_retry_at, step_traces_json,
+          total_ms, error_message, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'WAITING', 'WAITING', 'WARNING', ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`,
+      )
+        .bind(
+          ctx.execId,
+          ctx.idempotencyKey,
+          ctx.triggerCode,
+          ctx.userId,
+          entityLockKey,
+          JSON.stringify(ctx.payload),
+          retryCount,
+          maxRetries,
+          now + 60_000,
+          now - startedAt,
+          `Trigger ${ctx.triggerCode} is currently paused by Ops.`,
+          startedAt,
+          now,
+        )
+        .run(),
+    );
+
+    throw new AppHttpError(
+      503,
+      'TRIGGER_PAUSED',
+      'Temporarily Paused',
+      `${ctx.triggerCode} is paused by Operations during rush/maintenance. Please try again shortly.`,
+    );
+  }
+
+  if (def.steps.length === 0) {
+    throw new AppHttpError(404, 'TRIGGER_NO_STEPS', 'No Enabled Steps', `Trigger ${ctx.triggerCode} has no enabled steps.`);
+  }
+
+  // 2. Acquire entity-scoped conflict lock (prevents e.g. ChahPass vs Order collision on same user wallet)
+  if (entityLockKey) {
+    const acquired = await acquireEntityLock(ctx.env, entityLockKey, ctx.execId, ctx.triggerCode);
+    if (!acquired) {
+      const now = Date.now();
+      const nextRetryAt = now + 30_000;
+      await ctx.env.DB.prepare(
+        `INSERT OR REPLACE INTO trigger_execution_logs
+         (exec_id, idempotency_key, trigger_code, user_id, status, execution_state, severity,
+          entity_lock_key, payload_json, retry_count, max_retries, next_retry_at, step_traces_json,
+          total_ms, error_message, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'WAITING', 'WAITING', 'WARNING', ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`,
+      )
+        .bind(
+          ctx.execId,
+          ctx.idempotencyKey,
+          ctx.triggerCode,
+          ctx.userId,
+          entityLockKey,
+          JSON.stringify(ctx.payload),
+          retryCount,
+          maxRetries,
+          nextRetryAt,
+          now - startedAt,
+          `Entity lock busy (${entityLockKey}) — parked in WAITING for automatic retry.`,
+          startedAt,
+          now,
+        )
+        .run();
+
+      if (ctx.allowDeferredRetry) {
+        return {
+          execId: ctx.execId,
+          status: 'WAITING',
+          executionState: 'WAITING',
+          severity: 'WARNING',
+          totalMs: now - startedAt,
+          traces: [],
+          result: { queued: true, state: 'WAITING', nextRetryAt },
+        };
+      }
+      throw new AppHttpError(
+        409,
+        'TRIGGER_CONFLICT_WAITING',
+        'Processing Another Action',
+        'Another update on your account is finishing. Your request is queued and will retry automatically.',
+      );
+    }
   }
 
   const traces: StepTrace[] = [];
   const completedRollbacks: Array<{ step: PipelineStepRow; handler: ServiceHandler }> = [];
-  let finalStatus: 'SUCCESS' | 'ROLLED_BACK' | 'FAILED' = 'SUCCESS';
+  let executionState: TriggerExecutionState = 'UNDER_PROCESSING';
   let failureError: unknown = null;
 
-  for (const step of steps) {
-    const handler = SERVICE_HANDLERS[step.handler_key];
-    if (!handler) {
-      traces.push({
-        serviceCode: step.service_code,
-        handlerKey: step.handler_key,
-        stepOrder: step.step_order,
-        status: 'SKIPPED',
-        durationMs: 0,
-        attempts: 0,
-        message: 'No registered handler',
-      });
-      continue;
-    }
+  try {
+    for (const step of def.steps) {
+      const handler = SERVICE_HANDLERS[step.handler_key];
+      if (!handler) {
+        traces.push({
+          serviceCode: step.service_code,
+          handlerKey: step.handler_key,
+          stepOrder: step.step_order,
+          status: 'SKIPPED',
+          durationMs: 0,
+          attempts: 0,
+          message: 'No registered handler',
+        });
+        continue;
+      }
 
-    const stepStart = Date.now();
-    const stepConfig = JSON.parse(step.config_json || '{}') as Record<string, unknown>;
-    let attempts = 0;
-    let stepErr: unknown = null;
+      const stepStart = Date.now();
+      const stepConfig = JSON.parse(step.config_json || '{}') as Record<string, unknown>;
+      let attempts = 0;
+      let stepErr: unknown = null;
 
-    while (attempts <= step.max_retries) {
-      attempts++;
-      try {
-        await handler.execute(ctx, stepConfig);
-        stepErr = null;
-        break;
-      } catch (err) {
-        stepErr = err;
-        // Never retry deterministic 4xx business/fraud errors
-        if (err instanceof AppHttpError && err.status >= 400 && err.status < 500) {
+      while (attempts <= step.max_retries) {
+        attempts++;
+        try {
+          await handler.execute(ctx, stepConfig);
+          stepErr = null;
+          break;
+        } catch (err) {
+          stepErr = err;
+          if (err instanceof AppHttpError && err.status >= 400 && err.status < 500) {
+            break;
+          }
+        }
+      }
+
+      if (stepErr === null) {
+        traces.push({
+          serviceCode: step.service_code,
+          handlerKey: step.handler_key,
+          stepOrder: step.step_order,
+          status: 'SUCCESS',
+          durationMs: Date.now() - stepStart,
+          attempts,
+        });
+        if (step.supports_rollback === 1 && handler.compensate) {
+          completedRollbacks.push({ step, handler });
+        }
+      } else {
+        traces.push({
+          serviceCode: step.service_code,
+          handlerKey: step.handler_key,
+          stepOrder: step.step_order,
+          status: 'FAILED',
+          durationMs: Date.now() - stepStart,
+          attempts,
+          message: stepErr instanceof Error ? stepErr.message : 'Step failed',
+        });
+
+        if (step.is_critical === 1) {
+          failureError = stepErr;
+          const isDeterministic4xx = stepErr instanceof AppHttpError && stepErr.status >= 400 && stepErr.status < 500;
+          const canDeferToWaiting = !isDeterministic4xx && retryCount < maxRetries && completedRollbacks.length === 0;
+
+          if (canDeferToWaiting) {
+            executionState = 'WAITING';
+          } else {
+            // Transient error after max retries OR deterministic 4xx OR partial side-effects -> Saga Rollback
+            executionState = completedRollbacks.length > 0 ? 'ROLLED_BACK' : 'FAILED';
+            for (const entry of completedRollbacks.reverse()) {
+              const rbStart = Date.now();
+              try {
+                await entry.handler.compensate?.(ctx);
+                traces.push({
+                  serviceCode: entry.step.service_code,
+                  handlerKey: `${entry.step.handler_key}:compensate`,
+                  stepOrder: entry.step.step_order,
+                  status: 'ROLLED_BACK',
+                  durationMs: Date.now() - rbStart,
+                  attempts: 1,
+                });
+              } catch {
+                // Best-effort rollback; 5-min Cron cleans any leftover stock_locks
+              }
+            }
+          }
           break;
         }
       }
     }
 
-    if (stepErr === null) {
-      traces.push({
-        serviceCode: step.service_code,
-        handlerKey: step.handler_key,
-        stepOrder: step.step_order,
-        status: 'SUCCESS',
-        durationMs: Date.now() - stepStart,
-        attempts,
-      });
-      if (step.supports_rollback === 1 && handler.compensate) {
-        completedRollbacks.push({ step, handler });
-      }
-    } else {
-      traces.push({
-        serviceCode: step.service_code,
-        handlerKey: step.handler_key,
-        stepOrder: step.step_order,
-        status: 'FAILED',
-        durationMs: Date.now() - stepStart,
-        attempts,
-        message: stepErr instanceof Error ? stepErr.message : 'Step failed',
-      });
-
-      if (step.is_critical === 1) {
-        failureError = stepErr;
-        finalStatus = completedRollbacks.length > 0 ? 'ROLLED_BACK' : 'FAILED';
-        // Execute Saga rollback in reverse order
-        for (const entry of completedRollbacks.reverse()) {
-          const rbStart = Date.now();
-          try {
-            await entry.handler.compensate?.(ctx);
-            traces.push({
-              serviceCode: entry.step.service_code,
-              handlerKey: `${entry.step.handler_key}:compensate`,
-              stepOrder: entry.step.step_order,
-              status: 'ROLLED_BACK',
-              durationMs: Date.now() - rbStart,
-              attempts: 1,
-            });
-          } catch {
-            // Log best-effort rollback failure; 5-min Cron cleans any leftover stock_locks
-          }
-        }
-        break;
-      }
+    if (!failureError) {
+      executionState = 'PROCESSED';
     }
+  } finally {
+    await releaseEntityLock(ctx.env, entityLockKey, ctx.execId);
   }
 
-  const totalMs = Date.now() - startedAt;
+  const finishedAt = Date.now();
+  const totalMs = finishedAt - startedAt;
+  const severity = classifySeverity(ctx.triggerCode, executionState, totalMs, failureError, ctx.state);
+  const legacyStatus = mapLegacyStatus(executionState);
   const errMsg = failureError instanceof Error ? failureError.message : null;
+  const nextRetryAt = executionState === 'WAITING' ? finishedAt + 45_000 : null;
 
-  // Non-blocking consolidated audit log write via ctx.waitUntil()
-  ctx.executionCtx.waitUntil(
-    ctx.env.DB.prepare(
-      `INSERT INTO trigger_execution_logs
-       (exec_id, idempotency_key, trigger_code, user_id, status, step_traces_json, total_ms, error_message, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  // Storage optimization: omit payload_json on fast INFO successes; keep full replay payload on WARNING/CRITICAL/WAITING/FAILED/ROLLED_BACK
+  const storedPayload = severity === 'INFO' && executionState === 'PROCESSED' ? null : JSON.stringify(ctx.payload);
+  const storedTraces =
+    severity === 'INFO' && executionState === 'PROCESSED'
+      ? JSON.stringify(
+          traces.map((t) => ({
+            serviceCode: t.serviceCode,
+            handlerKey: t.handlerKey,
+            stepOrder: t.stepOrder,
+            status: t.status,
+            durationMs: t.durationMs,
+            attempts: t.attempts,
+          })),
+        )
+      : JSON.stringify(traces);
+
+  const writePromise = ctx.env.DB.prepare(
+    `INSERT OR REPLACE INTO trigger_execution_logs
+     (exec_id, idempotency_key, trigger_code, user_id, status, execution_state, severity,
+      entity_lock_key, payload_json, retry_count, max_retries, next_retry_at, step_traces_json,
+      total_ms, error_message, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      ctx.execId,
+      ctx.idempotencyKey,
+      ctx.triggerCode,
+      ctx.userId,
+      legacyStatus,
+      executionState,
+      severity,
+      entityLockKey,
+      storedPayload,
+      retryCount,
+      maxRetries,
+      nextRetryAt,
+      storedTraces,
+      totalMs,
+      errMsg,
+      startedAt,
+      finishedAt,
     )
-      .bind(
-        ctx.execId,
-        ctx.idempotencyKey,
-        ctx.triggerCode,
-        ctx.userId,
-        finalStatus,
-        JSON.stringify(traces),
-        totalMs,
-        errMsg,
-        Date.now(),
-      )
-      .run(),
-  );
+    .run();
+
+  if (ctx.isManualReplay || executionState === 'WAITING') {
+    await writePromise;
+  } else {
+    ctx.executionCtx.waitUntil(writePromise);
+  }
 
   if (failureError) {
     throw failureError;
@@ -819,17 +1444,158 @@ export async function executeTriggerPipeline(ctx: PipelineContext): Promise<{
 
   return {
     execId: ctx.execId,
-    status: finalStatus,
+    status: legacyStatus,
+    executionState,
+    severity,
     totalMs,
     traces,
     result: {
       orderId: ctx.state.orderId,
       tokenCode: ctx.state.tokenCode,
       pricing: ctx.state.pricing,
-      topupAmountPaise: ctx.state.topupAmountPaise,
-      vendorReferralBonusAwardedPaise: ctx.state.vendorReferralBonusAwardedPaise,
+      refundId: ctx.state.refundId,
+      refundedPaise: ctx.state.refundedPaise,
+      chahPassExpiresAt: ctx.state.chahPassExpiresAt,
+      bonusChahCoins: ctx.state.chahPassBonusCoins,
       alertId: ctx.state.alertId,
       alertMessage: ctx.state.alertMessage,
+      eodSummary: ctx.state.eodSummary,
     },
   };
+}
+
+/**
+ * Called by 5-min Cron: picks up WAITING / TO_BE_PROCESSED trigger executions whose retry timer is due.
+ * Retries up to max_retries; if still failing on final attempt, executeTriggerPipeline rolls back & marks CRITICAL.
+ */
+export async function processPendingTriggerRetries(env: Env, now: number): Promise<number> {
+  const pending = await env.DB.prepare(
+    `SELECT exec_id, idempotency_key, trigger_code, user_id, payload_json, retry_count, max_retries
+     FROM trigger_execution_logs
+     WHERE execution_state IN ('WAITING', 'TO_BE_PROCESSED')
+       AND (next_retry_at IS NULL OR next_retry_at <= ?)
+     ORDER BY created_at ASC
+     LIMIT 15`,
+  )
+    .bind(now)
+    .all<{
+      exec_id: string;
+      idempotency_key: string;
+      trigger_code: string;
+      user_id: string;
+      payload_json: string | null;
+      retry_count: number;
+      max_retries: number;
+    }>();
+
+  let processed = 0;
+  const rules = await loadDynamicRules(env);
+
+  for (const job of pending.results ?? []) {
+    const def = await loadTriggerDefinition(env, job.trigger_code);
+    if (!def || !def.isActive) continue; // Stay queued while trigger is still paused
+
+    const user = await env.DB.prepare(`SELECT email, full_name, roles_json FROM users WHERE id = ? LIMIT 1`)
+      .bind(job.user_id)
+      .first<{ email: string; full_name: string; roles_json: string }>();
+
+    const roles = user ? (JSON.parse(user.roles_json || '["CUSTOMER"]') as AppRole[]) : (['OPS_ADMIN'] as AppRole[]);
+    const payload = job.payload_json ? (JSON.parse(job.payload_json) as Record<string, unknown>) : {};
+
+    await env.DB.prepare(`UPDATE trigger_execution_logs SET execution_state = 'UNDER_PROCESSING', updated_at = ? WHERE exec_id = ?`)
+      .bind(Date.now(), job.exec_id)
+      .run();
+
+    try {
+      await executeTriggerPipeline({
+        env,
+        executionCtx: { waitUntil: () => undefined },
+        execId: job.exec_id,
+        triggerCode: job.trigger_code,
+        idempotencyKey: job.idempotency_key,
+        userId: job.user_id,
+        userEmail: user?.email ?? 'system@chahsamosa.in',
+        userName: user?.full_name ?? 'System Retry',
+        roles,
+        payload,
+        rules,
+        state: {},
+        retryCount: Number(job.retry_count ?? 0) + 1,
+        maxRetries: Number(job.max_retries ?? 3),
+        allowDeferredRetry: true,
+        isManualReplay: true,
+      });
+    } catch {
+      // Final error state & rollback already persisted by executeTriggerPipeline
+    }
+    processed++;
+  }
+  return processed;
+}
+
+/**
+ * Ops Manual Replay: re-runs a WAITING, TO_BE_PROCESSED, FAILED, or ROLLED_BACK trigger execution on demand.
+ */
+export async function replayTriggerExecution(
+  env: Env,
+  executionCtx: Pick<ExecutionContext, 'waitUntil'>,
+  execId: string,
+  adminRoles: AppRole[],
+): Promise<{
+  execId: string;
+  status: string;
+  executionState: TriggerExecutionState;
+  severity: TriggerSeverity;
+  totalMs: number;
+  traces: StepTrace[];
+  result: Record<string, unknown>;
+}> {
+  const row = await env.DB.prepare(
+    `SELECT exec_id, idempotency_key, trigger_code, user_id, payload_json, execution_state, retry_count, max_retries
+     FROM trigger_execution_logs WHERE exec_id = ? LIMIT 1`,
+  )
+    .bind(execId)
+    .first<{
+      exec_id: string;
+      idempotency_key: string;
+      trigger_code: string;
+      user_id: string;
+      payload_json: string | null;
+      execution_state: string;
+      retry_count: number;
+      max_retries: number;
+    }>();
+
+  if (!row) {
+    throw new AppHttpError(404, 'TRACE_NOT_FOUND', 'Trace Not Found', 'Execution trace does not exist.');
+  }
+  if (row.execution_state === 'PROCESSED') {
+    throw new AppHttpError(409, 'ALREADY_PROCESSED', 'Already Processed', 'This trigger execution already completed successfully.');
+  }
+
+  const user = await env.DB.prepare(`SELECT email, full_name, roles_json FROM users WHERE id = ? LIMIT 1`)
+    .bind(row.user_id)
+    .first<{ email: string; full_name: string; roles_json: string }>();
+
+  const payload = row.payload_json ? (JSON.parse(row.payload_json) as Record<string, unknown>) : {};
+  const rules = await loadDynamicRules(env);
+
+  return executeTriggerPipeline({
+    env,
+    executionCtx,
+    execId: row.exec_id,
+    triggerCode: row.trigger_code,
+    idempotencyKey: row.idempotency_key,
+    userId: row.user_id,
+    userEmail: user?.email ?? 'ops@chahsamosa.in',
+    userName: user?.full_name ?? 'Ops Replay',
+    roles: Array.from(new Set([...(user ? (JSON.parse(user.roles_json || '["CUSTOMER"]') as AppRole[]) : []), ...adminRoles])),
+    payload,
+    rules,
+    state: {},
+    retryCount: Number(row.retry_count ?? 0) + 1,
+    maxRetries: Math.max(Number(row.max_retries ?? 3), Number(row.retry_count ?? 0) + 1),
+    allowDeferredRetry: false,
+    isManualReplay: true,
+  });
 }

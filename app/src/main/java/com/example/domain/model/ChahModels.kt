@@ -75,6 +75,13 @@ data class BootstrapConfig(
     val minOrderPaiseForPoints: Int,
     val groupDeliveryEnabled: Boolean,
     val groupDeliveryMinPaise: Int,
+    val chahPassDiscountBps: Int = 500,
+    val chahPassMaxDiscountPaise: Int = 1500,
+    val chahPassBonusCoins: Int = 10,
+    val nonPassInstantDiscountBps: Int = 0,
+    val chahCoinValuePaise: Int = 50,
+    val chahCoinsRedeemBalancePct: Int = 20,
+    val chahCoinsRedeemMaxOrderPct: Int = 15,
 )
 
 data class PincodeMicroDivision(
@@ -357,10 +364,159 @@ data class TriggerExecutionTrace(
     val execId: String,
     val triggerCode: String,
     val status: String,
+    val executionState: String = "PROCESSED",
+    val severity: String = "INFO",
+    val entityLockKey: String? = null,
+    val retryCount: Int = 0,
+    val maxRetries: Int = 3,
+    val canReplay: Boolean = false,
     val totalMs: Int,
     val errorMessage: String?,
     val steps: List<TriggerStepTraceItem>,
     val createdAt: Long,
+)
+
+data class OpsTracesSummary24h(
+    val criticalCount: Int = 0,
+    val warningCount: Int = 0,
+    val infoCount: Int = 0,
+    val queuedCount: Int = 0,
+)
+
+data class OpsTracesBundle(
+    val filter: String = "PROBLEMS",
+    val summary24h: OpsTracesSummary24h = OpsTracesSummary24h(),
+    val traces: List<TriggerExecutionTrace> = emptyList(),
+)
+
+data class OpsEodRunLog(
+    val runId: String,
+    val settlementDate: String,
+    val triggerMode: String,
+    val triggeredBy: String,
+    val status: String,
+    val settledCount: Int,
+    val skippedKycCount: Int,
+    val skippedNoRouteCount: Int,
+    val failedApiCount: Int,
+    val totalSettledPaise: Int,
+    val createdAt: Long,
+)
+
+data class OpsPendingEodVendor(
+    val vendorId: String,
+    val vendorName: String,
+    val kycStatus: String,
+    val payoutVpa: String,
+    val razorpayAccountId: String?,
+    val orderCount: Int,
+    val pendingNetPaise: Int,
+    val oldestDate: String,
+    val latestDate: String,
+    val blocker: String,
+)
+
+data class OpsVendorDirectoryItem(
+    val id: String,
+    val name: String,
+    val pincode: String,
+    val kycStatus: String,
+    val payoutVpa: String,
+    val razorpayAccountId: String?,
+    val isOpen: Boolean,
+    val dailyOrderCount: Int,
+)
+
+data class OpsAuditLogItem(
+    val id: String,
+    val adminName: String,
+    val actionType: String,
+    val targetId: String,
+    val severity: String,
+    val summary: String,
+    val createdAt: Long,
+)
+
+data class OpsEodBatchItem(
+    val batchId: String,
+    val vendorId: String,
+    val vendorName: String,
+    val settlementDate: String,
+    val orderCount: Int,
+    val netPayoutPaise: Int,
+    val payoutVpa: String,
+    val utrNumber: String?,
+    val routeTransferId: String?,
+    val status: String,
+    val createdAt: Long,
+)
+
+data class OpsEodDashboardData(
+    val todayIst: String = "",
+    val runs: List<OpsEodRunLog> = emptyList(),
+    val batches: List<OpsEodBatchItem> = emptyList(),
+    val pendingVendors: List<OpsPendingEodVendor> = emptyList(),
+    val vendors: List<OpsVendorDirectoryItem> = emptyList(),
+    val auditLogs: List<OpsAuditLogItem> = emptyList(),
+)
+
+data class VendorHistoryItemLine(
+    val itemName: String,
+    val qty: Int,
+    val unitPricePaise: Int,
+    val lineTotalPaise: Int,
+)
+
+data class VendorHistoryOrder(
+    val id: String,
+    val tokenCode: String,
+    val status: String,
+    val paymentStatus: String,
+    val orderMode: String,
+    val customerName: String,
+    val grossPaise: Int,
+    val instantDiscountPaise: Int,
+    val commissionPaise: Int,
+    val gstPaise: Int,
+    val vendorNetPayablePaise: Int,
+    val settlementDate: String,
+    val createdAt: Long,
+    val items: List<VendorHistoryItemLine>,
+)
+
+data class VendorDaySummary(
+    val orderCount: Int = 0,
+    val servedCount: Int = 0,
+    val cancelledCount: Int = 0,
+    val grossPaise: Int = 0,
+    val netPaise: Int = 0,
+)
+
+data class VendorDailyIncomeRow(
+    val settlementDate: String,
+    val orderCount: Int,
+    val grossPaise: Int,
+    val feesPaise: Int,
+    val netPaise: Int,
+    val settledPaise: Int,
+    val pendingPaise: Int,
+)
+
+data class VendorLifetimeIncome(
+    val totalOrders: Int = 0,
+    val totalGrossPaise: Int = 0,
+    val totalNetPaise: Int = 0,
+    val totalSettledPaise: Int = 0,
+    val totalPendingPaise: Int = 0,
+)
+
+data class VendorHistoryData(
+    val selectedDate: String = "",
+    val todayIst: String = "",
+    val daySummary: VendorDaySummary = VendorDaySummary(),
+    val orders: List<VendorHistoryOrder> = emptyList(),
+    val monthlyDailyIncome: List<VendorDailyIncomeRow> = emptyList(),
+    val lifetimeIncome: VendorLifetimeIncome = VendorLifetimeIncome(),
 )
 
 data class VendorBypassAlert(

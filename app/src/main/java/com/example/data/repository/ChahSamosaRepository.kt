@@ -54,15 +54,35 @@ import com.example.domain.model.LeaderboardEntry
 import com.example.domain.model.MenuItem
 import com.example.domain.model.MicroZone
 import com.example.data.remote.DailyMenuToggleRequestDto
+import com.example.data.remote.OpsEodRunRequestDto
+import com.example.data.remote.OpsManualSettleRequestDto
+import com.example.data.remote.OpsManualTriggerRunRequestDto
+import com.example.data.remote.OpsVendorRoutePatchRequestDto
 import com.example.data.remote.OrderRateRequestDto
+import com.example.data.remote.TriggerStatusPatchRequestDto
 import com.example.data.remote.VendorBannerUploadRequestDto
 import com.example.data.remote.VendorStatusPatchRequestDto
+import com.example.domain.model.OpsAuditLogItem
+import com.example.domain.model.OpsEodBatchItem
+import com.example.domain.model.OpsEodDashboardData
+import com.example.domain.model.OpsEodRunLog
+import com.example.domain.model.OpsPendingEodVendor
+import com.example.domain.model.OpsTracesBundle
+import com.example.domain.model.OpsTracesSummary24h
+import com.example.domain.model.OpsVendorDirectoryItem
 import com.example.domain.model.OrderCancelSummary
 import com.example.domain.model.OrderRatingSummary
 import com.example.domain.model.OrderToken
 import com.example.domain.model.PincodeMicroDivision
 import com.example.domain.model.PincodeValidationInfo
 import com.example.domain.model.PipelineStep
+import com.example.domain.model.SupportChatMessage
+import com.example.domain.model.VendorDailyIncomeRow
+import com.example.domain.model.VendorDaySummary
+import com.example.domain.model.VendorHistoryData
+import com.example.domain.model.VendorHistoryItemLine
+import com.example.domain.model.VendorHistoryOrder
+import com.example.domain.model.VendorLifetimeIncome
 import com.example.domain.model.PipelineTrigger
 import com.example.domain.model.PlatformRuleItem
 import com.example.domain.model.PromoBanner
@@ -73,6 +93,7 @@ import com.example.domain.model.TriggerStepTraceItem
 import com.example.domain.model.UserSessionProfile
 import com.example.domain.model.VendorBypassAlert
 import com.example.domain.model.VendorDashboardData
+import com.example.domain.model.formatRupees
 import com.example.domain.model.VendorKycInfo
 import com.example.domain.model.VendorLeaderboardEntry
 import com.example.domain.model.VendorPayoutBatch
@@ -633,6 +654,40 @@ class ChahSamosaRepository(
         mapper = { it.reply },
     )
 
+    suspend fun loadSavedSupportChat(): List<SupportChatMessage> {
+        val raw = sessionStore.getSupportChatJson() ?: return emptyList()
+        val listType = Types.newParameterizedType(List::class.java, Map::class.java)
+        val adapter = moshi.adapter<List<Map<String, Any?>>>(listType)
+        return runCatching {
+            adapter.fromJson(raw).orEmpty().mapNotNull { m ->
+                val id = m["id"]?.toString() ?: return@mapNotNull null
+                val text = m["text"]?.toString() ?: return@mapNotNull null
+                val isUser = m["isUser"] as? Boolean ?: false
+                val ts = (m["timestamp"] as? Number)?.toLong() ?: System.currentTimeMillis()
+                SupportChatMessage(id = id, isUser = isUser, text = text, timestamp = ts)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun saveSupportChat(messages: List<SupportChatMessage>) {
+        if (messages.isEmpty()) {
+            sessionStore.clearSupportChatJson()
+            return
+        }
+        val listType = Types.newParameterizedType(List::class.java, Map::class.java)
+        val adapter = moshi.adapter<List<Map<String, Any?>>>(listType)
+        val serialized = adapter.toJson(
+            messages.takeLast(60).map {
+                mapOf("id" to it.id, "isUser" to it.isUser, "text" to it.text, "timestamp" to it.timestamp)
+            },
+        )
+        sessionStore.saveSupportChatJson(serialized)
+    }
+
+    suspend fun clearSupportChat() {
+        sessionStore.clearSupportChatJson()
+    }
+
     // --- Vendor Counter Operations ---
     suspend fun fetchVendorDashboard(): ApiResult<VendorDashboardData> = executeCall(
         call = { api.getVendorDashboard() },
@@ -670,6 +725,66 @@ class ChahSamosaRepository(
                     vendorId = vendor.id,
                     payoutVpa = vendor.payoutVpa,
                     kycStatus = vendor.kycStatus,
+                ),
+            )
+        },
+    )
+
+    suspend fun fetchVendorHistory(date: String? = null): ApiResult<VendorHistoryData> = executeCall(
+        call = { api.getVendorHistory(date = date) },
+        mapper = { dto ->
+            VendorHistoryData(
+                selectedDate = dto.selectedDate,
+                todayIst = dto.todayIst,
+                daySummary = VendorDaySummary(
+                    orderCount = dto.daySummary?.orderCount ?: 0,
+                    servedCount = dto.daySummary?.servedCount ?: 0,
+                    cancelledCount = dto.daySummary?.cancelledCount ?: 0,
+                    grossPaise = dto.daySummary?.grossPaise ?: 0,
+                    netPaise = dto.daySummary?.netPaise ?: 0,
+                ),
+                orders = dto.orders.map { o ->
+                    VendorHistoryOrder(
+                        id = o.id,
+                        tokenCode = o.tokenCode,
+                        status = o.status,
+                        paymentStatus = o.paymentStatus,
+                        orderMode = o.orderMode,
+                        customerName = o.customerName,
+                        grossPaise = o.grossPaise,
+                        instantDiscountPaise = o.instantDiscountPaise,
+                        commissionPaise = o.commissionPaise,
+                        gstPaise = o.gstPaise,
+                        vendorNetPayablePaise = o.vendorNetPayablePaise,
+                        settlementDate = o.settlementDate,
+                        createdAt = o.createdAt,
+                        items = o.items.map { i ->
+                            VendorHistoryItemLine(
+                                itemName = i.itemName,
+                                qty = i.qty,
+                                unitPricePaise = i.unitPricePaise,
+                                lineTotalPaise = i.lineTotalPaise,
+                            )
+                        },
+                    )
+                },
+                monthlyDailyIncome = dto.monthlyDailyIncome.map { d ->
+                    VendorDailyIncomeRow(
+                        settlementDate = d.settlementDate,
+                        orderCount = d.orderCount,
+                        grossPaise = d.grossPaise,
+                        feesPaise = d.feesPaise,
+                        netPaise = d.netPaise,
+                        settledPaise = d.settledPaise,
+                        pendingPaise = d.pendingPaise,
+                    )
+                },
+                lifetimeIncome = VendorLifetimeIncome(
+                    totalOrders = dto.lifetimeIncome?.totalOrders ?: 0,
+                    totalGrossPaise = dto.lifetimeIncome?.totalGrossPaise ?: 0,
+                    totalNetPaise = dto.lifetimeIncome?.totalNetPaise ?: 0,
+                    totalSettledPaise = dto.lifetimeIncome?.totalSettledPaise ?: 0,
+                    totalPendingPaise = dto.lifetimeIncome?.totalPendingPaise ?: 0,
                 ),
             )
         },
@@ -933,6 +1048,40 @@ class ChahSamosaRepository(
         mapper = {},
     )
 
+    suspend fun toggleOpsTriggerActive(triggerCode: String, isActive: Boolean): ApiResult<Unit> = executeCall(
+        call = { api.updateOpsTriggerStatus(triggerCode, TriggerStatusPatchRequestDto(isActive = isActive)) },
+        mapper = {},
+    )
+
+    suspend fun runOpsTriggerManually(triggerCode: String, rawJsonPayload: String): ApiResult<String> {
+        val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+        val payloadMap: Map<String, Any?> = if (rawJsonPayload.isBlank()) {
+            emptyMap()
+        } else {
+            runCatching {
+                moshi.adapter<Map<String, Any?>>(mapType).fromJson(rawJsonPayload) ?: emptyMap()
+            }.getOrElse {
+                return ApiResult.Error("INVALID_JSON", "Invalid JSON Payload", "Fix JSON syntax before running trigger.")
+            }
+        }
+        return executeCall(
+            call = {
+                api.runOpsTriggerManually(
+                    triggerCode = triggerCode,
+                    body = OpsManualTriggerRunRequestDto(payload = payloadMap, allowDeferredRetry = true),
+                )
+            },
+            mapper = { res ->
+                "${res.execId} • ${res.executionState.ifBlank { res.status }} (${res.severity}, ${res.totalMs}ms)"
+            },
+        )
+    }
+
+    suspend fun replayOpsTrace(execId: String): ApiResult<String> = executeCall(
+        call = { api.replayOpsTrace(execId) },
+        mapper = { res -> "Replayed ${res.execId} -> ${res.executionState.ifBlank { res.status }} (${res.totalMs}ms)" },
+    )
+
     suspend fun fetchOpsRules(): ApiResult<List<PlatformRuleItem>> = executeCall(
         call = { api.getOpsRules() },
         mapper = { dto -> dto.rules.map { PlatformRuleItem(it.ruleKey, it.ruleValueJson, it.description) } },
@@ -943,26 +1092,159 @@ class ChahSamosaRepository(
         mapper = {},
     )
 
-    suspend fun fetchOpsTraces(): ApiResult<List<TriggerExecutionTrace>> = executeCall(
-        call = { api.getOpsTraces() },
+    suspend fun fetchOpsTraces(severity: String = "PROBLEMS"): ApiResult<OpsTracesBundle> = executeCall(
+        call = { api.getOpsTraces(severity = severity) },
         mapper = { dto ->
             val listType = Types.newParameterizedType(List::class.java, StepTraceDto::class.java)
             val traceAdapter = moshi.adapter<List<StepTraceDto>>(listType)
-            dto.traces.map { row ->
-                val parsedSteps = runCatching { traceAdapter.fromJson(row.stepTracesJson).orEmpty() }.getOrDefault(emptyList())
-                TriggerExecutionTrace(
-                    execId = row.execId,
-                    triggerCode = row.triggerCode,
-                    status = row.status,
-                    totalMs = row.totalMs,
-                    errorMessage = row.errorMessage,
-                    steps = parsedSteps.map {
-                        TriggerStepTraceItem(it.serviceCode, it.handlerKey, it.stepOrder, it.status, it.durationMs, it.attempts, it.message)
-                    },
-                    createdAt = row.createdAt,
-                )
-            }
+            OpsTracesBundle(
+                filter = dto.filter,
+                summary24h = OpsTracesSummary24h(
+                    criticalCount = dto.summary24h?.criticalCount ?: 0,
+                    warningCount = dto.summary24h?.warningCount ?: 0,
+                    infoCount = dto.summary24h?.infoCount ?: 0,
+                    queuedCount = dto.summary24h?.queuedCount ?: 0,
+                ),
+                traces = dto.traces.map { row ->
+                    val parsedSteps = runCatching { traceAdapter.fromJson(row.stepTracesJson).orEmpty() }.getOrDefault(emptyList())
+                    TriggerExecutionTrace(
+                        execId = row.execId,
+                        triggerCode = row.triggerCode,
+                        status = row.status,
+                        executionState = row.executionState ?: row.status,
+                        severity = row.severity ?: "INFO",
+                        entityLockKey = row.entityLockKey,
+                        retryCount = row.retryCount,
+                        maxRetries = row.maxRetries,
+                        canReplay = row.canReplay == 1,
+                        totalMs = row.totalMs,
+                        errorMessage = row.errorMessage,
+                        steps = parsedSteps.map {
+                            TriggerStepTraceItem(it.serviceCode, it.handlerKey, it.stepOrder, it.status, it.durationMs, it.attempts, it.message)
+                        },
+                        createdAt = row.createdAt,
+                    )
+                },
+            )
         },
+    )
+
+    suspend fun fetchOpsEodDashboard(): ApiResult<OpsEodDashboardData> = executeCall(
+        call = { api.getOpsEodDashboard() },
+        mapper = { dto ->
+            OpsEodDashboardData(
+                todayIst = dto.todayIst,
+                runs = dto.runs.map {
+                    OpsEodRunLog(
+                        runId = it.runId,
+                        settlementDate = it.settlementDate,
+                        triggerMode = it.triggerMode,
+                        triggeredBy = it.triggeredBy,
+                        status = it.status,
+                        settledCount = it.settledCount,
+                        skippedKycCount = it.skippedKycCount,
+                        skippedNoRouteCount = it.skippedNoRouteCount,
+                        failedApiCount = it.failedApiCount,
+                        totalSettledPaise = it.totalSettledPaise,
+                        createdAt = it.createdAt,
+                    )
+                },
+                batches = dto.batches.map {
+                    OpsEodBatchItem(
+                        batchId = it.batchId,
+                        vendorId = it.vendorId,
+                        vendorName = it.vendorName ?: it.vendorId,
+                        settlementDate = it.settlementDate,
+                        orderCount = it.orderCount,
+                        netPayoutPaise = it.netPayoutPaise,
+                        payoutVpa = it.payoutVpa,
+                        utrNumber = it.utrNumber,
+                        routeTransferId = it.routeTransferId,
+                        status = it.status,
+                        createdAt = it.createdAt,
+                    )
+                },
+                pendingVendors = dto.pendingVendors.map {
+                    OpsPendingEodVendor(
+                        vendorId = it.vendorId,
+                        vendorName = it.vendorName,
+                        kycStatus = it.kycStatus,
+                        payoutVpa = it.payoutVpa,
+                        razorpayAccountId = it.razorpayAccountId,
+                        orderCount = it.orderCount,
+                        pendingNetPaise = it.pendingNetPaise,
+                        oldestDate = it.oldestDate,
+                        latestDate = it.latestDate,
+                        blocker = it.blocker,
+                    )
+                },
+                vendors = dto.vendors.map {
+                    OpsVendorDirectoryItem(
+                        id = it.id,
+                        name = it.name,
+                        pincode = it.pincode,
+                        kycStatus = it.kycStatus,
+                        payoutVpa = it.payoutVpa,
+                        razorpayAccountId = it.razorpayAccountId,
+                        isOpen = it.isOpen == 1,
+                        dailyOrderCount = it.dailyOrderCount,
+                    )
+                },
+                auditLogs = dto.auditLogs.map {
+                    OpsAuditLogItem(
+                        id = it.id,
+                        adminName = it.adminName,
+                        actionType = it.actionType,
+                        targetId = it.targetId,
+                        severity = it.severity,
+                        summary = it.summary,
+                        createdAt = it.createdAt,
+                    )
+                },
+            )
+        },
+    )
+
+    suspend fun runOpsEodNow(vendorId: String? = null): ApiResult<String> = executeCall(
+        call = { api.runOpsEod(OpsEodRunRequestDto(vendorId = vendorId)) },
+        mapper = { res ->
+            val s = res.summary
+            if (s == null) "EOD executed (${res.execId})"
+            else "EOD ${s.status}: Settled ${s.settledCount} (${formatRupees(s.totalSettledPaise)}) • KYC skip: ${s.skippedKycCount} • Route skip: ${s.skippedNoRouteCount} • API fail: ${s.failedApiCount}"
+        },
+    )
+
+    suspend fun manualSettleOpsEod(vendorId: String, utrNumber: String, paymentMode: String): ApiResult<String> =
+        executeCall(
+            call = {
+                api.manualSettleOpsEod(
+                    OpsManualSettleRequestDto(
+                        vendorId = vendorId,
+                        utrNumber = utrNumber.trim(),
+                        paymentMode = paymentMode.trim(),
+                    ),
+                )
+            },
+            mapper = { res ->
+                "Settled ${formatRupees(res.netPayoutPaise)} for ${res.vendorName} (UTR: ${res.utrNumber})"
+            },
+        )
+
+    suspend fun updateOpsVendorRouteAccount(
+        vendorId: String,
+        razorpayAccountId: String?,
+        kycStatus: String?,
+    ): ApiResult<Unit> = executeCall(
+        call = {
+            api.updateOpsVendorRouteAccount(
+                vendorId = vendorId,
+                body = OpsVendorRoutePatchRequestDto(
+                    razorpayAccountId = razorpayAccountId?.trim()?.takeIf { it.isNotBlank() },
+                    kycStatus = kycStatus?.trim()?.takeIf { it.isNotBlank() },
+                ),
+            )
+        },
+        mapper = {},
     )
 
     suspend fun fetchOpsBypassAlerts(): ApiResult<List<VendorBypassAlert>> = executeCall(
@@ -1030,12 +1312,19 @@ class ChahSamosaRepository(
         banners = banners.map { PromoBanner(it.id, it.title, it.subtitle, it.badge) },
         commissionSlabs = commissionSlabs.map { CommissionSlab(it.maxOrders, it.bps) },
         walkinGeoRadiusMeters = rules["walkin_geo_radius_meters"]?.toIntOrNull() ?: 150,
-        instantWalletBps = rules["instant_cashback_wallet_bps"]?.toIntOrNull() ?: 300,
-        instantRazorpayBps = rules["instant_cashback_razorpay_bps"]?.toIntOrNull() ?: 200,
-        chahCoinsBps = rules["chahcoins_reward_bps"]?.toIntOrNull() ?: 250,
-        minOrderPaiseForPoints = rules["min_order_paise_for_points"]?.toIntOrNull() ?: 3000,
+        instantWalletBps = rules["instant_cashback_wallet_bps"]?.toIntOrNull() ?: 0,
+        instantRazorpayBps = rules["non_pass_instant_discount_bps"]?.toIntOrNull() ?: 0,
+        chahCoinsBps = rules["chahcoins_reward_bps"]?.toIntOrNull() ?: 100,
+        minOrderPaiseForPoints = rules["min_order_paise_for_points"]?.toIntOrNull() ?: 2500,
         groupDeliveryEnabled = featureFlags.groupDeliveryEnabled,
         groupDeliveryMinPaise = featureFlags.groupDeliveryMinPaise,
+        chahPassDiscountBps = rules["chahpass_discount_bps"]?.toIntOrNull() ?: 500,
+        chahPassMaxDiscountPaise = rules["chahpass_max_discount_paise"]?.toIntOrNull() ?: 1500,
+        chahPassBonusCoins = rules["chahpass_bonus_coins"]?.toIntOrNull() ?: 10,
+        nonPassInstantDiscountBps = (rules["non_pass_instant_discount_bps"]?.toIntOrNull() ?: 0).coerceIn(0, 100),
+        chahCoinValuePaise = (rules["chahcoin_value_paise"]?.toIntOrNull() ?: 50).coerceAtLeast(10),
+        chahCoinsRedeemBalancePct = (rules["chahcoins_redeem_balance_pct"]?.toIntOrNull() ?: 20).coerceIn(1, 50),
+        chahCoinsRedeemMaxOrderPct = (rules["chahcoins_redeem_max_order_pct"]?.toIntOrNull() ?: 15).coerceIn(5, 30),
     )
 
     private fun VendorDto.toDomain(now: Long) = TapriVendor(
