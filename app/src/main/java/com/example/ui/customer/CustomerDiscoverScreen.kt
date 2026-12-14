@@ -30,13 +30,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Directions
+import androidx.compose.material.icons.rounded.Eco
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.Whatshot
@@ -45,10 +48,12 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -75,6 +80,7 @@ import com.example.R
 import com.example.domain.model.AppRole
 import com.example.domain.model.BootstrapConfig
 import com.example.domain.model.MenuItem
+import com.example.domain.model.OrderToken
 import com.example.domain.model.TapriVendor
 import com.example.domain.model.UserSessionProfile
 import com.example.domain.model.formatRupees
@@ -83,6 +89,8 @@ import com.example.ui.common.CustomerTapriQrScannerDialog
 import com.example.ui.common.DualVerificationBanner
 import com.example.ui.common.EmptyStateCard
 import com.example.ui.common.ProblemErrorCard
+import com.example.ui.common.PureVegBadge
+import com.example.ui.common.RotatingRefreshIconButton
 import com.example.ui.common.VendorBannerImage
 import com.example.ui.common.WorkspaceSwitcherChip
 import com.example.ui.common.calculateDistanceMeters
@@ -106,8 +114,13 @@ fun CustomerDiscoverScreen(
     onSelectZone: (String) -> Unit,
     onSelectPincode: (String?) -> Unit,
     onSelectCategory: (String) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onTogglePureVeg: () -> Unit,
+    onToggleNearest: () -> Unit,
     onUpdateCustomerLocation: (lat: Double, lng: Double) -> Unit,
     onOpenVendor: (vendorId: String, mode: String) -> Unit,
+    onScanRegisteredVendorQr: (vendorId: String) -> Unit,
+    onRepeatOrder: (OrderToken) -> Unit,
     onNavigateToProfile: () -> Unit,
     onRefresh: () -> Unit,
     onSwitchWorkspace: (AppRole) -> Unit,
@@ -117,6 +130,18 @@ fun CustomerDiscoverScreen(
     val activeZone = zones.firstOrNull { it.id == selectedZoneId } ?: zones.first()
     val categories = bootstrap?.categories ?: listOf("All", "Combos", "Kulhad Chai", "Hot Samosa", "Snacks", "Other")
     var showQrScanner by remember { mutableStateOf(false) }
+
+    val visibleVendors = remember(state.vendors, state.pureVegOnly, state.sortByNearest, state.userLat, state.userLng) {
+        val filtered = if (state.pureVegOnly) state.vendors.filter { it.isPureVeg == true } else state.vendors
+        if (state.sortByNearest && state.userLat != null && state.userLng != null) {
+            filtered.sortedBy { v ->
+                if (v.lat == 0.0 && v.lng == 0.0) Int.MAX_VALUE
+                else calculateDistanceMeters(state.userLat, state.userLng, v.lat, v.lng)
+            }
+        } else {
+            filtered
+        }
+    }
 
     @SuppressLint("MissingPermission")
     fun captureCustomerGps() {
@@ -204,12 +229,12 @@ fun CustomerDiscoverScreen(
                     ) {
                         Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Scan Tapri Counter QR")
                     }
-                    IconButton(
+                    RotatingRefreshIconButton(
+                        isRefreshing = state.isLoadingDiscovery,
                         onClick = onRefresh,
+                        contentDescription = stringResource(R.string.cd_refresh),
                         modifier = Modifier.testTag("discover_refresh_button"),
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.cd_refresh))
-                    }
+                    )
                 }
             }
         }
@@ -262,6 +287,112 @@ fun CustomerDiscoverScreen(
                             label = { Text("${pin.pincode} • ${pin.localityName} (${pin.tapriCount})") },
                             modifier = Modifier.testTag("pincode_chip_${pin.pincode}"),
                         )
+                    }
+                }
+            }
+        }
+
+        // Global Food Item Search Bar across nearby tapris
+        item {
+            OutlinedTextField(
+                value = state.searchQuery,
+                onValueChange = onSearchQueryChange,
+                placeholder = { Text("Search samosa, chai, paratha, maggi...") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = "Search food items") },
+                trailingIcon = {
+                    when {
+                        state.isSearching -> CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        state.searchQuery.isNotEmpty() -> IconButton(onClick = { onSearchQueryChange("") }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("discover_food_search_input"),
+            )
+        }
+
+        if (state.searchQuery.isNotBlank()) {
+            if (!state.isSearching && state.searchResults.isEmpty()) {
+                item {
+                    EmptyStateCard(
+                        title = "No Matches for \"${state.searchQuery}\"",
+                        subtitle = "Try searching another snack, chai, or switch Pure Veg filter.",
+                    )
+                }
+            } else {
+                items(state.searchResults, key = { "sr_${it.itemId}" }) { hit ->
+                    val hitDist = if (state.userLat != null && state.userLng != null && hit.lat != 0.0 && hit.lng != 0.0) {
+                        formatDistanceLabel(calculateDistanceMeters(state.userLat, state.userLng, hit.lat, hit.lng))
+                    } else null
+                    Card(
+                        onClick = {
+                            if (hit.isOpen) {
+                                onOpenVendor(hit.vendorId, if (hit.acceptsPreorders) "PREORDER" else "WALKIN_QR")
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("search_result_${hit.itemId}"),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = hit.itemName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (hit.isPureVeg == true) {
+                                        PureVegBadge()
+                                    }
+                                }
+                                Text(
+                                    text = buildString {
+                                        append(hit.vendorName)
+                                        if (hitDist != null) append(" • $hitDist")
+                                        if (!hit.isOpen) append(" • Closed")
+                                        else if (!hit.acceptsPreorders) append(" • Walk-In Only")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = formatRupees(hit.pricePaise),
+                                    style = CurrencyMonoStyle,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = if (!hit.isOpen) "Closed" else "Open →",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (!hit.isOpen) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.tertiary,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -380,22 +511,71 @@ fun CustomerDiscoverScreen(
                         }
                         Spacer(Modifier.width(8.dp))
                         Button(
-                            onClick = { onOpenVendor(lastServedOrder.vendorId, "PREORDER") },
+                            onClick = { onRepeatOrder(lastServedOrder) },
+                            enabled = state.reorderingOrderId == null,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                             modifier = Modifier.height(48.dp).testTag("discover_repeat_last_order_button"),
                         ) {
-                            Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Order Again", maxLines = 1, softWrap = false)
+                            if (state.reorderingOrderId == lastServedOrder.id) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Replay, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Order Again", maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Dynamic Category Filter Chips
+        // Pure Veg + Nearest + Dynamic Category Filter Chips
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    FilterChip(
+                        selected = state.pureVegOnly,
+                        onClick = onTogglePureVeg,
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.Eco,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = Color(0xFF1B7A3E),
+                            )
+                        },
+                        label = { Text("Pure Veg") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = Color(0xFFE8F5E9),
+                            selectedLabelColor = Color(0xFF1B7A3E),
+                        ),
+                        modifier = Modifier.testTag("filter_chip_pure_veg"),
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = state.sortByNearest,
+                        onClick = {
+                            if (state.userLat == null) {
+                                val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                                val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                                if (hasFine || hasCoarse) captureCustomerGps()
+                                else gpsLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                            } else {
+                                onToggleNearest()
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.MyLocation, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                        label = { Text("Nearest") },
+                        modifier = Modifier.testTag("filter_chip_nearest"),
+                    )
+                }
                 items(categories) { cat ->
                     FilterChip(
                         selected = state.selectedCategory == cat,
@@ -412,23 +592,23 @@ fun CustomerDiscoverScreen(
             }
         }
 
-        if (state.isLoadingDiscovery && state.vendors.isEmpty()) {
+        if (state.isLoadingDiscovery && visibleVendors.isEmpty()) {
             item {
                 Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
             }
-        } else if (state.vendors.isEmpty()) {
+        } else if (visibleVendors.isEmpty()) {
             item {
                 EmptyStateCard(
-                    title = "No Live Tapris in ${state.selectedPincode ?: activeZone.name} Yet",
-                    subtitle = "Registered food counters and tapris in this Delhi NCR area will appear here with live menus, pincode tags, and Google Maps directions.",
-                    actionLabel = "Refresh Zone",
-                    onAction = onRefresh,
+                    title = if (state.pureVegOnly) "No Pure Veg Tapris Here Yet" else "No Live Tapris in ${state.selectedPincode ?: activeZone.name} Yet",
+                    subtitle = if (state.pureVegOnly) "Turn off the Pure Veg filter to see all registered tapris in this area." else "Registered food counters and tapris in this Delhi NCR area will appear here with live menus, pincode tags, and Google Maps directions.",
+                    actionLabel = if (state.pureVegOnly) "Show All Tapris" else "Refresh Zone",
+                    onAction = if (state.pureVegOnly) onTogglePureVeg else onRefresh,
                 )
             }
         } else {
-            items(state.vendors, key = { it.id }) { vendor ->
+            items(visibleVendors, key = { it.id }) { vendor ->
                 val distanceLabel = if (state.userLat != null && state.userLng != null && vendor.lat != 0.0 && vendor.lng != 0.0) {
                     formatDistanceLabel(calculateDistanceMeters(state.userLat, state.userLng, vendor.lat, vendor.lng))
                 } else null
@@ -450,7 +630,7 @@ fun CustomerDiscoverScreen(
             onDismiss = { showQrScanner = false },
             onTapriQrScanned = { vendorId ->
                 showQrScanner = false
-                onOpenVendor(vendorId, "WALKIN_QR")
+                onScanRegisteredVendorQr(vendorId)
             },
         )
     }
@@ -492,9 +672,9 @@ private fun TapriVendorCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (!vendor.isOpen) {
-                        Surface(color = Color(0xFFE65100), shape = CircleShape) {
+                        Surface(color = Color(0xFF616161), shape = CircleShape) {
                             Text(
-                                text = "On Break",
+                                text = "Closed",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
@@ -530,6 +710,9 @@ private fun TapriVendorCard(
                                 softWrap = false,
                             )
                         }
+                    }
+                    if (vendor.isPureVeg == true) {
+                        PureVegBadge()
                     }
                 }
                 Row(
@@ -586,9 +769,16 @@ private fun TapriVendorCard(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = if (vendor.isOpen) "${vendor.totalLiveStock} in stock" else "Paused",
+                        text = when {
+                            !vendor.isOpen -> "Closed"
+                            vendor.totalLiveStock <= 0 -> "Not Available"
+                            else -> "${vendor.totalLiveStock} in stock"
+                        },
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (vendor.isOpen) MaterialTheme.colorScheme.tertiary else Color(0xFFE65100),
+                        color = when {
+                            !vendor.isOpen || vendor.totalLiveStock <= 0 -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> MaterialTheme.colorScheme.tertiary
+                        },
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         softWrap = false,
@@ -616,21 +806,32 @@ private fun TapriVendorCard(
                     ) {
                         Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Walk-In", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                    }
-                    Button(
-                        onClick = onPreOrder,
-                        enabled = vendor.isOpen,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.weight(1f).height(48.dp),
-                    ) {
-                        Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
                         Text(
-                            text = if (vendor.isOpen) "Order" else "On Break",
+                            text = if (vendor.isOpen) "Walk-In" else "Closed",
                             style = MaterialTheme.typography.labelMedium,
                             maxLines = 1,
                             softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Button(
+                        onClick = onPreOrder,
+                        enabled = vendor.isOpen && vendor.acceptsPreorders,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1.25f).height(48.dp),
+                    ) {
+                        if (vendor.isOpen && vendor.acceptsPreorders) {
+                            Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = when {
+                                !vendor.isOpen -> "Closed"
+                                !vendor.acceptsPreorders -> "Only accepting walk-in orders"
+                                else -> "Pre-Order"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -651,6 +852,7 @@ fun CustomerTapriMenuScreen(
     onNavigateToProfile: () -> Unit,
     onUpdateQty: (MenuItem, Int) -> Unit,
     onSelectOrderMode: (String) -> Unit,
+    onSelectPickupSlot: (Int) -> Unit,
     onToggleRedeemChahCoins: (Boolean) -> Unit,
     onPlaceOrder: (lat: Double?, lng: Double?) -> Unit,
 ) {
@@ -666,9 +868,11 @@ fun CustomerTapriMenuScreen(
     val discountPreviewPaise = state.totalDiscountPreviewPaise
     val payablePaise = state.netPayablePaise
     val coinValuePaise = (bootstrap?.chahCoinValuePaise ?: state.chahCoinValuePaise).coerceAtLeast(10)
-    val chahCoinsPreview = if (state.cartSubtotalPaise >= (bootstrap?.minOrderPaiseForPoints ?: 2500)) {
-        ((state.cartSubtotalPaise * (bootstrap?.chahCoinsBps ?: 100)) / 10_000) / coinValuePaise
-    } else 0
+    val chahCoinsPreview = state.chahCoinsEarnPreview
+    val samratPtsPreview = state.chahSamratPointsPreview
+    val availableMenuItems = remember(state.menuItems) {
+        state.menuItems.filter { it.isAvailable && it.isAvailableToday && (it.isAutoStock || it.stockQty > 0) }
+    }
 
     Column(
         modifier = Modifier
@@ -686,7 +890,10 @@ fun CustomerTapriMenuScreen(
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.cd_back))
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(vendor.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(vendor.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (vendor.isPureVeg == true) PureVegBadge()
+                }
                 Text(
                     "${vendor.pincode.ifBlank { "Delhi NCR" }} • ${vendor.address}",
                     style = MaterialTheme.typography.bodySmall,
@@ -764,13 +971,13 @@ fun CustomerTapriMenuScreen(
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.medium,
-                        color = Color(0xFFFFF3E0),
-                        border = BorderStroke(1.dp, Color(0xFFE65100)),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     ) {
                         Text(
-                            text = "This Tapri counter is currently on a short break and not accepting new orders.",
+                            text = "Closed — This Tapri counter is not accepting orders right now.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFBF360C),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier.padding(12.dp),
                         )
@@ -790,41 +997,102 @@ fun CustomerTapriMenuScreen(
                 }
             }
 
+            // Clear Differentiation: Walk-In QR Express Counter vs Pre-Order Pickup Slot
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilterChip(
-                        selected = state.orderMode == "PREORDER",
-                        onClick = { onSelectOrderMode("PREORDER") },
-                        label = { Text("Pre-Order", maxLines = 1, softWrap = false) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    FilterChip(
-                        selected = state.orderMode == "WALKIN_QR",
-                        onClick = {
-                            onSelectOrderMode("WALKIN_QR")
-                            if (!locationGranted) {
-                                locationLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.ACCESS_COARSE_LOCATION,
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                    ),
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = state.orderMode == "WALKIN_QR",
+                            onClick = {
+                                onSelectOrderMode("WALKIN_QR")
+                                if (!locationGranted) {
+                                    locationLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                                            Manifest.permission.ACCESS_FINE_LOCATION,
+                                        ),
+                                    )
+                                }
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("Walk-In Express", maxLines = 1, softWrap = false) },
+                            modifier = Modifier.weight(1f).testTag("mode_walkin_chip"),
+                        )
+                        FilterChip(
+                            selected = state.orderMode == "PREORDER" && vendor.acceptsPreorders,
+                            enabled = vendor.acceptsPreorders,
+                            onClick = { onSelectOrderMode("PREORDER") },
+                            leadingIcon = { Icon(Icons.Rounded.Schedule, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = {
+                                Text(
+                                    text = if (vendor.acceptsPreorders) "Pre-Order Slot" else "Walk-In Only",
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
-                            }
-                        },
-                        label = { Text("Walk-In QR", maxLines = 1, softWrap = false) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
+                            },
+                            modifier = Modifier.weight(1f).testTag("mode_preorder_chip"),
+                        )
+                    }
 
-            if (state.menuError != null) {
-                item { ProblemErrorCard(error = state.menuError) }
-            }
-            if (state.checkoutError != null) {
-                item { ProblemErrorCard(error = state.checkoutError) }
+                    if (!vendor.acceptsPreorders) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "This tapri is currently only accepting walk-in orders at the counter.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    } else if (state.orderMode == "PREORDER") {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Pickup Ahead Slot • Skip Counter Queue",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf(5, 10, 15, 30).forEach { mins ->
+                                        FilterChip(
+                                            selected = state.pickupSlotMinutes == mins,
+                                            onClick = { onSelectPickupSlot(mins) },
+                                            label = { Text("In ${mins}m", maxLines = 1, softWrap = false) },
+                                            modifier = Modifier.testTag("pickup_slot_$mins"),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Express Counter • Standing at tapri? Pay via UPI & collect instant token immediately.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
             }
 
             if (state.menuLoading) {
@@ -833,9 +1101,25 @@ fun CustomerTapriMenuScreen(
                         CircularProgressIndicator()
                     }
                 }
+            } else if (!vendor.isOpen || state.menuItems.isEmpty() || availableMenuItems.isEmpty()) {
+                // Never show blank screen when all stocks are closed / 0!
+                item {
+                    EmptyStateCard(
+                        title = "Not Available",
+                        subtitle = if (!vendor.isOpen) {
+                            "${vendor.name} is currently closed. Check back when the counter reopens."
+                        } else {
+                            "All menu items at ${vendor.name} are currently out of stock or unavailable right now."
+                        },
+                        actionLabel = "Back to Discover",
+                        onAction = onBack,
+                    )
+                }
             } else {
                 items(state.menuItems, key = { it.id }) { item ->
                     val qty = state.cart[item.id]?.quantity ?: 0
+                    val maxAllowed = if (item.isAutoStock) 25 else item.stockQty
+                    val canOrderItem = vendor.isOpen && item.isAvailable && item.isAvailableToday && (item.isAutoStock || item.stockQty > 0)
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -865,9 +1149,14 @@ fun CustomerTapriMenuScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Text(formatRupees(item.pricePaise), style = CurrencyMonoStyle, color = MaterialTheme.colorScheme.primary)
                                     Text(
-                                        text = if (item.stockQty > 0) "${item.stockQty} left" else "Sold out",
+                                        text = when {
+                                            !item.isAvailableToday -> "Unavailable today"
+                                            item.isAutoStock -> "Available now"
+                                            item.stockQty > 0 -> "${item.stockQty} left"
+                                            else -> "Not Available"
+                                        },
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (item.stockQty > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                        color = if (canOrderItem) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
                                     )
                                 }
                             }
@@ -887,7 +1176,7 @@ fun CustomerTapriMenuScreen(
                                 )
                                 IconButton(
                                     onClick = { onUpdateQty(item, 1) },
-                                    enabled = qty < item.stockQty,
+                                    enabled = canOrderItem && qty < maxAllowed,
                                     modifier = Modifier.testTag("cart_plus_${item.id}"),
                                 ) {
                                     Icon(Icons.Rounded.Add, contentDescription = "Increase quantity")
@@ -993,7 +1282,11 @@ fun CustomerTapriMenuScreen(
                             Text(
                                 text = buildString {
                                     if (discountPreviewPaise > 0) append("Saved ${formatRupees(discountPreviewPaise)} • ")
-                                    append("Earn +$chahCoinsPreview ChahCoins")
+                                    if (chahCoinsPreview > 0) {
+                                        append("Earn +$chahCoinsPreview ChahCoin${if (chahCoinsPreview > 1) "s" else ""} (${formatRupees(chahCoinsPreview * coinValuePaise)})")
+                                    } else {
+                                        append("Earn +$samratPtsPreview ChahSamrat pts")
+                                    }
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.tertiary,

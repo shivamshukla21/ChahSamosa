@@ -8,6 +8,7 @@ import com.example.data.repository.ChahSamosaRepository
 import com.example.domain.model.ApiResult
 import com.example.domain.model.BootstrapConfig
 import com.example.domain.model.CartLine
+import com.example.domain.model.FoodSearchResult
 import com.example.domain.model.FreshBatchAlert
 import com.example.domain.model.LeaderboardEntry
 import com.example.domain.model.MenuItem
@@ -18,9 +19,11 @@ import com.example.domain.model.TapriVendor
 import com.example.domain.model.VendorLeaderboardEntry
 import com.example.domain.model.WalletLedgerItem
 import com.example.domain.model.WalletSummary
+import com.example.ui.common.AppToastBus
 import com.example.ui.common.calculateDistanceMeters
 import java.util.UUID
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,6 +38,7 @@ data class PendingRazorpayLaunch(
     val description: String,
     val vendorId: String? = null,
     val orderMode: String = "PREORDER",
+    val pickupSlotMinutes: Int = 10,
     val items: List<Pair<String, Int>> = emptyList(),
     val redeemChahCoins: Boolean = false,
     val userLat: Double? = null,
@@ -48,6 +52,11 @@ data class CustomerUiState(
     val pincodes: List<PincodeMicroDivision> = emptyList(),
     val userLat: Double? = null,
     val userLng: Double? = null,
+    val pureVegOnly: Boolean = false,
+    val sortByNearest: Boolean = false,
+    val searchQuery: String = "",
+    val isSearching: Boolean = false,
+    val searchResults: List<FoodSearchResult> = emptyList(),
     val vendors: List<TapriVendor> = emptyList(),
     val freshBatches: List<FreshBatchAlert> = emptyList(),
     val discoveryError: ApiResult.Error? = null,
@@ -58,6 +67,7 @@ data class CustomerUiState(
     val menuError: ApiResult.Error? = null,
     val cart: Map<String, CartLine> = emptyMap(),
     val orderMode: String = "PREORDER", // PREORDER or WALKIN_QR
+    val pickupSlotMinutes: Int = 10,
     val redeemChahCoins: Boolean = false,
     val checkoutLoading: Boolean = false,
     val checkoutError: ApiResult.Error? = null,
@@ -68,6 +78,7 @@ data class CustomerUiState(
     val ordersLoading: Boolean = false,
     val cancellingOrderId: String? = null,
     val ratingOrderId: String? = null,
+    val reorderingOrderId: String? = null,
     val ordersError: ApiResult.Error? = null,
     val liveWebSocketBanner: String? = null,
     // ChahPass Membership, ChahCoins & Leaderboard
@@ -79,12 +90,15 @@ data class CustomerUiState(
     val leaderboardMonth: String = "",
     val topCustomers: List<LeaderboardEntry> = emptyList(),
     val topVendors: List<VendorLeaderboardEntry> = emptyList(),
-    // Dynamic pricing rules synced from /bootstrap (0-hardcoding)
+    // Dynamic V3.1 pricing rules synced from /bootstrap (1 ChahCoin = ₹1.00, >= ₹50)
     val chahPassDiscountBps: Int = 500,
     val chahPassMaxDiscountPaise: Int = 1500,
-    val chahPassBonusCoins: Int = 10,
-    val nonPassInstantDiscountBps: Int = 0,
-    val chahCoinValuePaise: Int = 50,
+    val chahPassBonusCoins: Int = 5,
+    val nonPassInstantDiscountBps: Int = 100,
+    val nonPassInstantMaxPaise: Int = 50,
+    val nonPassComboMinPaise: Int = 7500,
+    val chahCoinValuePaise: Int = 100,
+    val chahCoinMinOrderPaise: Int = 5000,
     val chahCoinsRedeemBalancePct: Int = 20,
     val chahCoinsRedeemMaxOrderPct: Int = 15,
     // Cloudflare Workers AI Support Chat
@@ -100,20 +114,33 @@ data class CustomerUiState(
             minOf(chahPassMaxDiscountPaise, ((cartSubtotalPaise * chahPassDiscountBps) + 5_000) / 10_000)
         } else 0
 
+    // Non-ChahPass: ₹25–₹49 gets 1% instant (cap 50p); ₹50–₹74 gets 1 ChahCoin (₹1.00) only; >=₹75 gets BOTH 50p instant + ChahCoins!
     val nonPassInstantDiscountPaise: Int
-        get() = if (!wallet.isChahPassActive && cartSubtotalPaise >= 2500 && nonPassInstantDiscountBps > 0) {
-            ((cartSubtotalPaise * nonPassInstantDiscountBps) + 5_000) / 10_000
-        } else 0
+        get() {
+            if (wallet.isChahPassActive || nonPassInstantDiscountBps <= 0) return 0
+            val eligible = (cartSubtotalPaise in 2500 until chahCoinMinOrderPaise) || cartSubtotalPaise >= nonPassComboMinPaise
+            if (!eligible) return 0
+            val raw = ((cartSubtotalPaise * nonPassInstantDiscountBps) + 5_000) / 10_000
+            return minOf(nonPassInstantMaxPaise, raw)
+        }
 
     val instantPromoDiscountPaise: Int
         get() = chahPassDiscountPaise + nonPassInstantDiscountPaise
+
+    val chahCoinsEarnPreview: Int
+        get() = if (cartSubtotalPaise >= chahCoinMinOrderPaise) {
+            cartSubtotalPaise / chahCoinMinOrderPaise.coerceAtLeast(1000)
+        } else 0
+
+    val chahSamratPointsPreview: Int
+        get() = if (cartSubtotalPaise > 0) maxOf(2, (cartSubtotalPaise / 1000) * 5) + 2 else 0
 
     val chahCoinsRedeemableCount: Int
         get() {
             if (!redeemChahCoins || wallet.chahCoinsBalance <= 0 || cartSubtotalPaise < 2500) return 0
             val afterInstant = (cartSubtotalPaise - instantPromoDiscountPaise).coerceAtLeast(100)
             val coinVal = chahCoinValuePaise.coerceAtLeast(10)
-            val maxByLeftBalance = (wallet.chahCoinsBalance * chahCoinsRedeemBalancePct) / 100
+            val maxByLeftBalance = maxOf(1, (wallet.chahCoinsBalance * chahCoinsRedeemBalancePct) / 100)
             val maxByOrderCap = ((afterInstant * chahCoinsRedeemMaxOrderPct) / 100) / coinVal
             val maxLeavingMinPay = ((afterInstant - 100).coerceAtLeast(0)) / coinVal
             return minOf(wallet.chahCoinsBalance, maxByLeftBalance, maxByOrderCap, maxLeavingMinPay).coerceAtLeast(0)
@@ -149,6 +176,7 @@ class CustomerViewModel(
     private var walletJob: Job? = null
     private var leaderboardJob: Job? = null
     private var menuJob: Job? = null
+    private var searchJob: Job? = null
 
     // TTL in-memory cache metadata to prevent redundant GET hits on tab switches
     private var discoveryFetchedKey: String = ""
@@ -277,7 +305,10 @@ class CustomerViewModel(
                 chahPassMaxDiscountPaise = bootstrap.chahPassMaxDiscountPaise,
                 chahPassBonusCoins = bootstrap.chahPassBonusCoins,
                 nonPassInstantDiscountBps = bootstrap.nonPassInstantDiscountBps,
+                nonPassInstantMaxPaise = bootstrap.nonPassInstantMaxPaise,
+                nonPassComboMinPaise = bootstrap.nonPassComboMinPaise,
                 chahCoinValuePaise = bootstrap.chahCoinValuePaise,
+                chahCoinMinOrderPaise = bootstrap.chahCoinMinOrderPaise,
                 chahCoinsRedeemBalancePct = bootstrap.chahCoinsRedeemBalancePct,
                 chahCoinsRedeemMaxOrderPct = bootstrap.chahCoinsRedeemMaxOrderPct,
             )
@@ -293,15 +324,54 @@ class CustomerViewModel(
         refreshDiscovery(currentZoneId, pincode, forceRefresh = true)
     }
 
+    fun togglePureVegOnly() {
+        val next = !_uiState.value.pureVegOnly
+        _uiState.update { it.copy(pureVegOnly = next) }
+        if (_uiState.value.searchQuery.isNotBlank()) {
+            onSearchQueryChange(_uiState.value.searchQuery)
+        }
+    }
+
+    fun toggleSortByNearest() {
+        _uiState.update { state ->
+            val next = !state.sortByNearest
+            state.copy(
+                sortByNearest = next,
+                vendors = if (next) sortByDistanceIfAvailable(state.vendors, state.userLat, state.userLng) else state.vendors,
+            )
+        }
+    }
+
+    fun onSearchQueryChange(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        searchJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update { it.copy(isSearching = false, searchResults = emptyList()) }
+            return
+        }
+        searchJob = viewModelScope.launch {
+            _uiState.update { it.copy(isSearching = true) }
+            delay(280L)
+            when (val res = repository.searchZoneItems(currentZoneId, trimmed, _uiState.value.pureVegOnly)) {
+                is ApiResult.Success -> _uiState.update {
+                    it.copy(isSearching = false, searchResults = res.data)
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isSearching = false) }
+            }
+        }
+    }
+
     fun updateCustomerLocation(lat: Double, lng: Double) {
         _uiState.update { state ->
             state.copy(
                 userLat = lat,
                 userLng = lng,
+                sortByNearest = true,
                 vendors = sortByDistanceIfAvailable(state.vendors, lat, lng),
-                liveWebSocketBanner = "Sorted nearby Tapris closest to your GPS location!",
             )
         }
+        AppToastBus.showSuccess("Sorted nearby tapris closest to your location!")
     }
 
     fun refreshDiscovery(
@@ -357,7 +427,6 @@ class CustomerViewModel(
     }
 
     fun openVendorMenu(vendorId: String, mode: String = "PREORDER", forceRefresh: Boolean = false) {
-        // Fire non-blocking telemetry in background so menu fetch starts immediately
         viewModelScope.launch {
             repository.recordEngagement(vendorId, if (mode == "WALKIN_QR") "QR_SCAN" else "MENU_VIEW", 40)
         }
@@ -366,12 +435,13 @@ class CustomerViewModel(
         val now = System.currentTimeMillis()
         if (!forceRefresh && cached != null && (now - cached.first) < MENU_TTL_MS) {
             val (cachedVendor, cachedMenu) = cached.second
+            val resolvedMode = if (mode == "PREORDER" && !cachedVendor.acceptsPreorders) "WALKIN_QR" else mode
             _uiState.update { state ->
                 val shouldClearCart = state.activeVendor?.id != null && state.activeVendor.id != vendorId
                 state.copy(
                     menuLoading = false,
                     menuError = null,
-                    orderMode = mode,
+                    orderMode = resolvedMode,
                     checkoutError = null,
                     lastCreatedTokenCode = null,
                     activeVendor = cachedVendor,
@@ -396,17 +466,123 @@ class CustomerViewModel(
             when (val res = repository.fetchVendorMenu(vendorId)) {
                 is ApiResult.Success -> {
                     menuCache[vendorId] = System.currentTimeMillis() to res.data
+                    val resolvedMode = if (mode == "PREORDER" && !res.data.first.acceptsPreorders) "WALKIN_QR" else mode
                     _uiState.update { state ->
                         val shouldClearCart = state.activeVendor?.id != null && state.activeVendor.id != vendorId
                         state.copy(
                             menuLoading = false,
+                            orderMode = resolvedMode,
                             activeVendor = res.data.first,
                             menuItems = res.data.second,
                             cart = if (shouldClearCart) emptyMap() else state.cart,
                         )
                     }
                 }
-                is ApiResult.Error -> _uiState.update { it.copy(menuLoading = false, menuError = res) }
+                is ApiResult.Error -> {
+                    AppToastBus.showError(res.detail)
+                    _uiState.update { it.copy(menuLoading = false, menuError = res) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Strictly validates a scanned QR belongs to a registered ChahSamosa vendor
+     * and opens their Express Walk-In QR Counter immediately.
+     */
+    fun openVendorFromRegisteredQr(vendorId: String) {
+        val cleaned = vendorId.trim()
+        if (!cleaned.startsWith("vnd_") && !cleaned.startsWith("vendor_")) {
+            AppToastBus.showError("Invalid QR code. Scan a registered ChahSamosa Tapri counter QR.")
+            return
+        }
+        menuJob?.cancel()
+        menuJob = viewModelScope.launch {
+            _uiState.update { it.copy(menuLoading = true, menuError = null) }
+            when (val res = repository.fetchVendorMenu(cleaned)) {
+                is ApiResult.Success -> {
+                    val (vendor, items) = res.data
+                    if (!vendor.isOpen) {
+                        _uiState.update { it.copy(menuLoading = false) }
+                        AppToastBus.showError("${vendor.name} is currently closed and not accepting orders.")
+                        return@launch
+                    }
+                    menuCache[cleaned] = System.currentTimeMillis() to res.data
+                    _uiState.update { state ->
+                        val shouldClearCart = state.activeVendor?.id != null && state.activeVendor.id != cleaned
+                        state.copy(
+                            menuLoading = false,
+                            activeVendor = vendor,
+                            menuItems = items,
+                            orderMode = "WALKIN_QR",
+                            pickupSlotMinutes = 0,
+                            cart = if (shouldClearCart) emptyMap() else state.cart,
+                            checkoutError = null,
+                        )
+                    }
+                    AppToastBus.showSuccess("Connected to ${vendor.name} Express Counter!")
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(menuLoading = false) }
+                    AppToastBus.showError("Unregistered QR code. Please scan an official ChahSamosa Tapri QR.")
+                }
+            }
+        }
+    }
+
+    /**
+     * Reorders an exact past order by loading the vendor menu and restoring the exact
+     * items and quantities from that order (never resetting qty to 0!).
+     */
+    fun repeatOrder(order: OrderToken) {
+        if (_uiState.value.reorderingOrderId != null) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(reorderingOrderId = order.id) }
+            when (val res = repository.fetchVendorMenu(order.vendorId)) {
+                is ApiResult.Success -> {
+                    val (vendor, items) = res.data
+                    if (!vendor.isOpen) {
+                        _uiState.update { it.copy(reorderingOrderId = null) }
+                        AppToastBus.showError("${vendor.name} is currently closed.")
+                        return@launch
+                    }
+                    menuCache[order.vendorId] = System.currentTimeMillis() to res.data
+                    val menuById = items.associateBy { it.id }
+                    val menuByName = items.associateBy { it.name.trim().lowercase() }
+                    val restoredCart = linkedMapOf<String, CartLine>()
+                    for (line in order.items) {
+                        val matched = menuById[line.menuItemId] ?: menuByName[line.itemName.trim().lowercase()]
+                        if (matched != null && matched.isAvailable && matched.isAvailableToday) {
+                            val maxAllowed = if (matched.isAutoStock) 25 else matched.stockQty
+                            val targetQty = line.qty.coerceIn(0, maxAllowed)
+                            if (targetQty > 0) {
+                                restoredCart[matched.id] = CartLine(matched, targetQty)
+                            }
+                        }
+                    }
+                    val targetMode = if (vendor.acceptsPreorders) "PREORDER" else "WALKIN_QR"
+                    _uiState.update {
+                        it.copy(
+                            reorderingOrderId = null,
+                            activeVendor = vendor,
+                            menuItems = items,
+                            cart = restoredCart,
+                            orderMode = targetMode,
+                            checkoutError = null,
+                            menuError = null,
+                        )
+                    }
+                    if (restoredCart.isNotEmpty()) {
+                        val totalQty = restoredCart.values.sumOf { it.quantity }
+                        AppToastBus.showSuccess("Loaded $totalQty item(s) from Order #${order.tokenCode}")
+                    } else {
+                        AppToastBus.showError("Previous items are currently out of stock — pick fresh items from ${vendor.name}.")
+                    }
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(reorderingOrderId = null) }
+                    AppToastBus.showError("Could not load ${order.vendorName} menu. Please try again.")
+                }
             }
         }
     }
@@ -419,7 +595,8 @@ class CustomerViewModel(
     fun updateCartItem(item: MenuItem, delta: Int) {
         _uiState.update { state ->
             val current = state.cart[item.id]?.quantity ?: 0
-            val next = (current + delta).coerceIn(0, item.stockQty)
+            val maxAllowed = if (item.isAutoStock) 25 else item.stockQty
+            val next = (current + delta).coerceIn(0, maxAllowed)
             val mutable = state.cart.toMutableMap()
             if (next == 0) mutable.remove(item.id) else mutable[item.id] = CartLine(item, next)
             state.copy(cart = mutable, checkoutError = null)
@@ -427,7 +604,16 @@ class CustomerViewModel(
     }
 
     fun setOrderMode(mode: String) {
+        val vendor = _uiState.value.activeVendor
+        if (mode == "PREORDER" && vendor != null && !vendor.acceptsPreorders) {
+            AppToastBus.showError("This counter is currently only accepting walk-in orders.")
+            return
+        }
         _uiState.update { it.copy(orderMode = mode) }
+    }
+
+    fun setPickupSlotMinutes(minutes: Int) {
+        _uiState.update { it.copy(pickupSlotMinutes = minutes.coerceIn(5, 60)) }
     }
 
     fun setRedeemChahCoins(enabled: Boolean) {
@@ -445,6 +631,7 @@ class CustomerViewModel(
 
         val payablePaise = state.netPayablePaise
         val itemsPayload = state.cart.values.map { it.item.id to it.quantity }
+        val slotMins = if (state.orderMode == "PREORDER") state.pickupSlotMinutes else 0
 
         viewModelScope.launch {
             _uiState.update { it.copy(checkoutLoading = true, checkoutError = null) }
@@ -455,7 +642,10 @@ class CustomerViewModel(
                     vendorId = vendor.id,
                 )
             ) {
-                is ApiResult.Error -> _uiState.update { it.copy(checkoutLoading = false, checkoutError = rzpRes) }
+                is ApiResult.Error -> {
+                    AppToastBus.showError(rzpRes.detail)
+                    _uiState.update { it.copy(checkoutLoading = false, checkoutError = null) }
+                }
                 is ApiResult.Success -> _uiState.update {
                     it.copy(
                         pendingRazorpayLaunch = PendingRazorpayLaunch(
@@ -466,6 +656,7 @@ class CustomerViewModel(
                             description = "Order at ${vendor.name} (${state.cartItemCount} items)",
                             vendorId = vendor.id,
                             orderMode = state.orderMode,
+                            pickupSlotMinutes = slotMins,
                             items = itemsPayload,
                             redeemChahCoins = state.redeemChahCoins,
                             userLat = userLat ?: state.userLat,
@@ -536,6 +727,7 @@ class CustomerViewModel(
                         userLat = launch.userLat,
                         userLng = launch.userLng,
                         redeemChahCoins = launch.redeemChahCoins,
+                        pickupSlotMinutes = launch.pickupSlotMinutes,
                         razorpayOrderId = proof.razorpayOrderId,
                         razorpayPaymentId = proof.razorpayPaymentId,
                         razorpaySignature = proof.razorpaySignature,
@@ -551,30 +743,35 @@ class CustomerViewModel(
                                 redeemChahCoins = false,
                                 activeVendor = null,
                                 lastCreatedTokenCode = tokenCode,
-                                liveWebSocketBanner = tokenCode?.let { code -> "Token #$code paid & confirmed! Tracking counter live." },
                             )
                         }
+                        AppToastBus.showSuccess(tokenCode?.let { "Order #$it confirmed! Tracking counter live." } ?: "Order confirmed!")
                         repository.webSocketClient.connect(vendorId, "CUSTOMER")
                         refreshOrders(forceRefresh = true)
                         refreshWallet(forceRefresh = true)
                         refreshDiscovery(currentZoneId, forceRefresh = true)
                     }
-                    is ApiResult.Error -> _uiState.update { it.copy(checkoutLoading = false, checkoutError = res) }
+                    is ApiResult.Error -> {
+                        AppToastBus.showError(res.detail)
+                        _uiState.update { it.copy(checkoutLoading = false, checkoutError = null) }
+                    }
                 }
             }
         }
     }
 
     fun onRazorpayPaymentFailed(launch: PendingRazorpayLaunch, code: Int, message: String) {
-        val err = ApiResult.Error(
-            code = "RAZORPAY_PAYMENT_FAILED_$code",
-            title = "UPI Payment Not Completed",
-            detail = message,
-        )
-        if (launch.purpose == "CHAHPASS") {
-            _uiState.update { it.copy(walletLoading = false, walletError = err) }
+        android.util.Log.w("ChahPay", "Razorpay payment did not complete: code=$code msg=$message")
+        val cleanMsg = if (code == 0 || message.contains("cancel", ignoreCase = true)) {
+            "Payment was cancelled."
         } else {
-            _uiState.update { it.copy(checkoutLoading = false, checkoutError = err) }
+            "UPI payment did not complete. Please try again."
+        }
+        AppToastBus.showError(cleanMsg)
+        if (launch.purpose == "CHAHPASS") {
+            _uiState.update { it.copy(walletLoading = false, walletError = null) }
+        } else {
+            _uiState.update { it.copy(checkoutLoading = false, checkoutError = null) }
         }
     }
 
@@ -585,24 +782,29 @@ class CustomerViewModel(
                 is ApiResult.Success -> {
                     val refundNote = res.data.refundId?.let { " Refund ID: $it." }.orEmpty()
                     val coinsNote = if (res.data.restoredChahCoins > 0) " +${res.data.restoredChahCoins} ChahCoins restored." else ""
-                    _uiState.update {
-                        it.copy(
-                            cancellingOrderId = null,
-                            liveWebSocketBanner = "${res.data.message}$refundNote$coinsNote",
-                        )
-                    }
+                    _uiState.update { it.copy(cancellingOrderId = null) }
+                    AppToastBus.showSuccess("${res.data.message}$refundNote$coinsNote")
                     refreshOrders(forceRefresh = true)
                     refreshWallet(forceRefresh = true)
                 }
-                is ApiResult.Error -> _uiState.update { it.copy(cancellingOrderId = null, ordersError = res) }
+                is ApiResult.Error -> {
+                    AppToastBus.showError(res.detail)
+                    _uiState.update { it.copy(cancellingOrderId = null, ordersError = null) }
+                }
             }
         }
     }
 
-    fun rateOrder(orderId: String, foodRating: Int, hygieneScore: Int, reviewNote: String? = null) {
+    fun rateOrder(
+        orderId: String,
+        foodRating: Int,
+        hygieneScore: Int,
+        freshnessScore: Int = 90,
+        reviewNote: String? = null,
+    ) {
         viewModelScope.launch {
             _uiState.update { it.copy(ratingOrderId = orderId, ordersError = null) }
-            when (val res = repository.rateServedOrder(orderId, foodRating, hygieneScore, reviewNote)) {
+            when (val res = repository.rateServedOrder(orderId, foodRating, hygieneScore, freshnessScore, reviewNote)) {
                 is ApiResult.Success -> {
                     val now = System.currentTimeMillis()
                     menuCache.remove(res.data.vendorId)
@@ -614,6 +816,7 @@ class CustomerViewModel(
                                     o.copy(
                                         foodRating = res.data.foodRating,
                                         hygieneRating = res.data.hygieneScore,
+                                        freshnessRating = res.data.freshnessScore,
                                         ratedAt = now,
                                     )
                                 } else o
@@ -623,17 +826,21 @@ class CustomerViewModel(
                                     v.copy(
                                         rating = res.data.vendorAvgRating,
                                         hygieneScore = res.data.vendorAvgHygiene,
+                                        avgFreshnessScore = res.data.vendorAvgFreshness,
                                         ratingCount = res.data.vendorRatingCount,
                                     )
                                 } else v
                             },
-                            liveWebSocketBanner = "Thanks! Rated ${res.data.foodRating}★ Food & ${res.data.hygieneScore}/100 Hygiene.",
                         )
                     }
+                    AppToastBus.showSuccess("Thanks! Rated ${res.data.foodRating}★ Food, ${res.data.hygieneScore}% Hygiene & ${res.data.freshnessScore}% Freshness.")
                     refreshOrders(forceRefresh = true)
                     refreshDiscovery(currentZoneId, forceRefresh = true)
                 }
-                is ApiResult.Error -> _uiState.update { it.copy(ratingOrderId = null, ordersError = res) }
+                is ApiResult.Error -> {
+                    AppToastBus.showError(res.detail)
+                    _uiState.update { it.copy(ratingOrderId = null, ordersError = null) }
+                }
             }
         }
     }

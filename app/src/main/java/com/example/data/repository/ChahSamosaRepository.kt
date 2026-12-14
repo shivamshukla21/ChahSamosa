@@ -49,7 +49,9 @@ import com.example.domain.model.AppRole
 import com.example.domain.model.BootstrapConfig
 import com.example.domain.model.ChahPassActivationSummary
 import com.example.domain.model.CommissionSlab
+import com.example.domain.model.FoodSearchResult
 import com.example.domain.model.FreshBatchAlert
+import com.example.domain.model.GoogleSignInOutcome
 import com.example.domain.model.LeaderboardEntry
 import com.example.domain.model.MenuItem
 import com.example.domain.model.MicroZone
@@ -71,8 +73,10 @@ import com.example.domain.model.OpsTracesBundle
 import com.example.domain.model.OpsTracesSummary24h
 import com.example.domain.model.OpsVendorDirectoryItem
 import com.example.domain.model.OrderCancelSummary
+import com.example.domain.model.OrderItemLine
 import com.example.domain.model.OrderRatingSummary
 import com.example.domain.model.OrderToken
+import com.example.domain.model.PendingGoogleSignup
 import com.example.domain.model.PincodeMicroDivision
 import com.example.domain.model.PincodeValidationInfo
 import com.example.domain.model.PipelineStep
@@ -249,7 +253,12 @@ class ChahSamosaRepository(
         )
     }
 
-    suspend fun signInWithGoogle(idToken: String, role: AppRole): ApiResult<UserSessionProfile> {
+    suspend fun signInWithGoogle(
+        idToken: String,
+        role: AppRole,
+        confirmCreate: Boolean = false,
+        fullName: String? = null,
+    ): ApiResult<GoogleSignInOutcome> {
         val prevSid = sessionStore.getSessionId()
         return executeCall(
             call = {
@@ -259,10 +268,32 @@ class ChahSamosaRepository(
                         role = role.wireValue,
                         deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".take(60),
                         previousSessionId = prevSid,
+                        confirmCreate = confirmCreate,
+                        fullName = fullName?.trim()?.takeIf { it.isNotBlank() },
                     ),
                 )
             },
-            mapper = { dto -> persistSingleRoleSession(dto) },
+            mapper = { dto ->
+                if (dto.requiresSignupConfirmation) {
+                    GoogleSignInOutcome.NeedsSignupConfirmation(
+                        PendingGoogleSignup(
+                            idToken = idToken,
+                            role = role,
+                            suggestedName = dto.suggestedName.orEmpty(),
+                            email = dto.email.orEmpty(),
+                        ),
+                    )
+                } else {
+                    val sessionDto = com.example.data.remote.AuthSessionResponseDto(
+                        accessToken = dto.accessToken.orEmpty(),
+                        refreshToken = dto.refreshToken.orEmpty(),
+                        expiresInSeconds = dto.expiresInSeconds ?: 3600,
+                        sessionId = dto.sessionId.orEmpty(),
+                        user = dto.user ?: throw IllegalStateException("Missing user payload"),
+                    )
+                    GoogleSignInOutcome.SignedIn(persistSingleRoleSession(sessionDto))
+                }
+            },
         )
     }
 
@@ -413,6 +444,45 @@ class ChahSamosaRepository(
         },
     )
 
+    suspend fun searchZoneItems(
+        zoneId: String,
+        query: String,
+        pureVegOnly: Boolean = false,
+    ): ApiResult<List<FoodSearchResult>> = executeCall(
+        call = {
+            api.searchZoneItems(
+                zoneId = zoneId,
+                query = query.trim(),
+                pureVeg = if (pureVegOnly) "1" else null,
+            )
+        },
+        mapper = { dto ->
+            dto.results.map { r ->
+                FoodSearchResult(
+                    itemId = r.itemId,
+                    vendorId = r.vendorId,
+                    itemName = r.itemName,
+                    category = r.category,
+                    pricePaise = r.pricePaise,
+                    stockQty = r.stockQty,
+                    isAutoStock = r.isAutoStock == 1,
+                    isCombo = r.isCombo == 1,
+                    vendorName = r.vendorName,
+                    vendorAddress = r.vendorAddress,
+                    pincode = r.pincode,
+                    localityName = r.localityName,
+                    lat = r.lat,
+                    lng = r.lng,
+                    isOpen = r.isOpen == 1,
+                    isPureVeg = r.isPureVeg?.let { it == 1 },
+                    acceptsPreorders = r.acceptsPreorders == 1,
+                    rating = r.rating,
+                    hygieneScore = r.hygieneScore,
+                )
+            }
+        },
+    )
+
     suspend fun fetchVendorMenu(vendorId: String): ApiResult<Pair<TapriVendor, List<MenuItem>>> = executeCall(
         call = { api.getVendorMenu(vendorId) },
         mapper = { dto ->
@@ -483,6 +553,7 @@ class ChahSamosaRepository(
         orderId: String,
         foodRating: Int,
         hygieneScore: Int,
+        freshnessScore: Int = 90,
         reviewNote: String? = null,
     ): ApiResult<OrderRatingSummary> = executeCall(
         call = {
@@ -491,6 +562,7 @@ class ChahSamosaRepository(
                 body = OrderRateRequestDto(
                     foodRating = foodRating,
                     hygieneScore = hygieneScore,
+                    freshnessScore = freshnessScore,
                     reviewNote = reviewNote?.trim()?.takeIf { it.isNotBlank() },
                 ),
             )
@@ -501,8 +573,10 @@ class ChahSamosaRepository(
                 vendorId = it.vendorId,
                 foodRating = it.foodRating,
                 hygieneScore = it.hygieneScore,
+                freshnessScore = it.freshnessScore,
                 vendorAvgRating = it.vendorAvgRating,
                 vendorAvgHygiene = it.vendorAvgHygiene,
+                vendorAvgFreshness = it.vendorAvgFreshness,
                 vendorRatingCount = it.vendorRatingCount,
             )
         },
@@ -516,6 +590,7 @@ class ChahSamosaRepository(
         userLat: Double?,
         userLng: Double?,
         redeemChahCoins: Boolean = false,
+        pickupSlotMinutes: Int = 0,
         razorpayOrderId: String? = null,
         razorpayPaymentId: String? = null,
         razorpaySignature: String? = null,
@@ -531,6 +606,7 @@ class ChahSamosaRepository(
                         put("orderMode", orderMode)
                         put("paymentMethod", paymentMethod)
                         put("redeemChahCoins", redeemChahCoins)
+                        put("pickupSlotMinutes", pickupSlotMinutes)
                         put("items", items.map { mapOf("menuItemId" to it.first, "qty" to it.second) })
                         if (userLat != null) put("userLat", userLat)
                         if (userLng != null) put("userLng", userLng)
@@ -805,6 +881,8 @@ class ChahSamosaRepository(
         lat: Double,
         lng: Double,
         payoutVpa: String,
+        isPureVeg: Boolean,
+        acceptsPreorders: Boolean = true,
     ): ApiResult<String> = executeCall(
         call = {
             api.createVendorProfile(
@@ -817,6 +895,8 @@ class ChahSamosaRepository(
                     lat = lat,
                     lng = lng,
                     payoutVpa = payoutVpa.trim(),
+                    isPureVeg = isPureVeg,
+                    acceptsPreorders = acceptsPreorders,
                 ),
             )
         },
@@ -833,6 +913,8 @@ class ChahSamosaRepository(
         lng: Double,
         payoutVpa: String,
         isOpen: Boolean,
+        isPureVeg: Boolean? = null,
+        acceptsPreorders: Boolean? = null,
     ): ApiResult<Unit> = executeCall(
         call = {
             api.updateVendorProfile(
@@ -846,6 +928,8 @@ class ChahSamosaRepository(
                     lng = lng,
                     payoutVpa = payoutVpa.trim(),
                     isOpen = isOpen,
+                    isPureVeg = isPureVeg,
+                    acceptsPreorders = acceptsPreorders,
                 ),
             )
         },
@@ -855,6 +939,21 @@ class ChahSamosaRepository(
     suspend fun toggleVendorOpenStatus(isOpen: Boolean): ApiResult<Boolean> = executeCall(
         call = { api.updateVendorStatus(VendorStatusPatchRequestDto(isOpen = isOpen)) },
         mapper = { it.isOpen },
+    )
+
+    suspend fun updateVendorPreferences(
+        acceptsPreorders: Boolean? = null,
+        isPureVeg: Boolean? = null,
+    ): ApiResult<Pair<Boolean, Boolean?>> = executeCall(
+        call = {
+            api.updateVendorStatus(
+                VendorStatusPatchRequestDto(
+                    acceptsPreorders = acceptsPreorders,
+                    isPureVeg = isPureVeg,
+                ),
+            )
+        },
+        mapper = { it.acceptsPreorders to it.isPureVeg },
     )
 
     suspend fun uploadVendorBanner(mimeType: String, imageBase64: String): ApiResult<Long> = executeCall(
@@ -891,6 +990,7 @@ class ChahSamosaRepository(
         comboSavingsPaise: Int = 0,
         defaultDailyQty: Int = stockQty.coerceAtLeast(1),
         isAvailableToday: Boolean = true,
+        isAutoStock: Boolean = false,
     ): ApiResult<String> = executeCall(
         call = {
             api.createVendorMenuItem(
@@ -902,6 +1002,7 @@ class ChahSamosaRepository(
                     stockQty = stockQty,
                     defaultDailyQty = defaultDailyQty.coerceAtLeast(1),
                     isAvailableToday = isAvailableToday,
+                    isAutoStock = isAutoStock,
                     isCombo = isCombo,
                     comboSavingsPaise = comboSavingsPaise,
                 ),
@@ -921,6 +1022,7 @@ class ChahSamosaRepository(
         comboSavingsPaise: Int = 0,
         defaultDailyQty: Int = stockQty.coerceAtLeast(1),
         isAvailableToday: Boolean = true,
+        isAutoStock: Boolean = false,
     ): ApiResult<Unit> = executeCall(
         call = {
             api.updateVendorMenuItem(
@@ -933,6 +1035,7 @@ class ChahSamosaRepository(
                     stockQty = stockQty,
                     defaultDailyQty = defaultDailyQty.coerceAtLeast(1),
                     isAvailableToday = isAvailableToday,
+                    isAutoStock = isAutoStock,
                     isCombo = isCombo,
                     comboSavingsPaise = comboSavingsPaise,
                 ),
@@ -946,9 +1049,19 @@ class ChahSamosaRepository(
         mapper = {},
     )
 
-    suspend fun updateVendorStock(itemId: String, delta: Int? = null, setQty: Int? = null): ApiResult<Unit> =
+    suspend fun updateVendorStock(
+        itemId: String,
+        delta: Int? = null,
+        setQty: Int? = null,
+        isAutoStock: Boolean? = null,
+    ): ApiResult<Unit> =
         executeCall(
-            call = { api.updateVendorItemStock(itemId, UpdateStockRequestDto(delta = delta, setQty = setQty)) },
+            call = {
+                api.updateVendorItemStock(
+                    itemId,
+                    UpdateStockRequestDto(delta = delta, setQty = setQty, isAutoStock = isAutoStock),
+                )
+            },
             mapper = {},
         )
 
@@ -1276,32 +1389,46 @@ class ChahSamosaRepository(
     private fun parseError(resp: Response<*>): ApiResult.Error {
         val raw = runCatching { resp.errorBody()?.string() }.getOrNull()
         val problem = raw?.let { runCatching { moshi.adapter(ProblemDetailDto::class.java).fromJson(it) }.getOrNull() }
+        val rawDetail = problem?.detail ?: ""
+        val sanitizedDetail = when {
+            rawDetail.contains("D1_ERROR", ignoreCase = true) ||
+                rawDetail.contains("SQLITE", ignoreCase = true) ||
+                resp.code() >= 500 -> "Something went wrong on our side. Please try again in a moment."
+            rawDetail.isNotBlank() -> rawDetail
+            resp.code() == 401 -> "Your session expired. Please sign in again."
+            resp.code() == 403 -> "You don't have permission for this action."
+            resp.code() == 404 -> "Requested item was not found."
+            else -> "Could not complete request. Please try again."
+        }
         val err = ApiResult.Error(
             code = problem?.code ?: "HTTP_${resp.code()}",
-            title = problem?.title ?: "Request Failed (${resp.code()})",
-            detail = problem?.detail ?: "The server returned status ${resp.code()}. Please try again.",
+            title = problem?.title ?: "Request Failed",
+            detail = sanitizedDetail,
             httpStatus = resp.code(),
             correlationId = problem?.correlationId ?: resp.headers()["X-Correlation-Id"],
         )
-        Log.e("ChahAuth", "API HTTP error: status=${err.httpStatus}, code=${err.code}, detail=${err.detail}, raw=${raw?.take(240)}")
+        Log.e("ChahApi", "HTTP error status=${err.httpStatus} code=${err.code} detail=$rawDetail raw=${raw?.take(280)}")
         return err
     }
 
-    private fun mapException(e: Exception): ApiResult.Error = when (e) {
-        is IOException -> ApiResult.Error(
-            code = "NETWORK_UNREACHABLE",
-            title = if (!isBackendConfigured) "Cloudflare Worker URL Not Set" else "Connection Unavailable",
-            detail = if (!isBackendConfigured) {
-                "Deploy cloudflare-backend/ via Wrangler and set CHAH_API_BASE_URL in AI Studio Secrets."
-            } else {
-                "Could not reach ${configuredBaseUrl}. Check internet connectivity and retry."
-            },
-        )
-        else -> ApiResult.Error(
-            code = "CLIENT_ERROR",
-            title = "Unexpected Error",
-            detail = e.localizedMessage ?: "An unexpected error occurred.",
-        )
+    private fun mapException(e: Exception): ApiResult.Error {
+        Log.e("ChahApi", "Network/client exception: ${e.javaClass.simpleName}: ${e.message}", e)
+        return when (e) {
+            is IOException -> ApiResult.Error(
+                code = "NETWORK_UNREACHABLE",
+                title = if (!isBackendConfigured) "Service Not Configured" else "No Internet Connection",
+                detail = if (!isBackendConfigured) {
+                    "App backend URL is not configured."
+                } else {
+                    "Unable to connect. Please check your internet and try again."
+                },
+            )
+            else -> ApiResult.Error(
+                code = "CLIENT_ERROR",
+                title = "Something Went Wrong",
+                detail = "Could not complete your request. Please try again.",
+            )
+        }
     }
 
     // --- Mappers ---
@@ -1313,16 +1440,19 @@ class ChahSamosaRepository(
         commissionSlabs = commissionSlabs.map { CommissionSlab(it.maxOrders, it.bps) },
         walkinGeoRadiusMeters = rules["walkin_geo_radius_meters"]?.toIntOrNull() ?: 150,
         instantWalletBps = rules["instant_cashback_wallet_bps"]?.toIntOrNull() ?: 0,
-        instantRazorpayBps = rules["non_pass_instant_discount_bps"]?.toIntOrNull() ?: 0,
+        instantRazorpayBps = rules["non_pass_instant_discount_bps"]?.toIntOrNull() ?: 100,
         chahCoinsBps = rules["chahcoins_reward_bps"]?.toIntOrNull() ?: 100,
         minOrderPaiseForPoints = rules["min_order_paise_for_points"]?.toIntOrNull() ?: 2500,
         groupDeliveryEnabled = featureFlags.groupDeliveryEnabled,
         groupDeliveryMinPaise = featureFlags.groupDeliveryMinPaise,
         chahPassDiscountBps = rules["chahpass_discount_bps"]?.toIntOrNull() ?: 500,
         chahPassMaxDiscountPaise = rules["chahpass_max_discount_paise"]?.toIntOrNull() ?: 1500,
-        chahPassBonusCoins = rules["chahpass_bonus_coins"]?.toIntOrNull() ?: 10,
-        nonPassInstantDiscountBps = (rules["non_pass_instant_discount_bps"]?.toIntOrNull() ?: 0).coerceIn(0, 100),
-        chahCoinValuePaise = (rules["chahcoin_value_paise"]?.toIntOrNull() ?: 50).coerceAtLeast(10),
+        chahPassBonusCoins = rules["chahpass_bonus_coins"]?.toIntOrNull() ?: 5,
+        nonPassInstantDiscountBps = (rules["non_pass_instant_discount_bps"]?.toIntOrNull() ?: 100).coerceIn(0, 100),
+        nonPassInstantMaxPaise = (rules["non_pass_instant_max_paise"]?.toIntOrNull() ?: 50).coerceAtLeast(0),
+        nonPassComboMinPaise = (rules["non_pass_combo_min_paise"]?.toIntOrNull() ?: 7500).coerceAtLeast(5000),
+        chahCoinValuePaise = (rules["chahcoin_value_paise"]?.toIntOrNull() ?: 100).coerceAtLeast(10),
+        chahCoinMinOrderPaise = (rules["chahcoin_min_order_paise"]?.toIntOrNull() ?: 5000).coerceAtLeast(1000),
         chahCoinsRedeemBalancePct = (rules["chahcoins_redeem_balance_pct"]?.toIntOrNull() ?: 20).coerceIn(1, 50),
         chahCoinsRedeemMaxOrderPct = (rules["chahcoins_redeem_max_order_pct"]?.toIntOrNull() ?: 15).coerceIn(5, 30),
     )
@@ -1353,6 +1483,9 @@ class ChahSamosaRepository(
         razorpayAccountId = razorpayAccountId,
         bannerUpdatedAt = bannerUpdatedAt,
         ratingCount = ratingCount,
+        isPureVeg = isPureVeg?.let { it == 1 },
+        acceptsPreorders = acceptsPreorders == 1,
+        avgFreshnessScore = avgFreshnessScore.toInt().coerceIn(0, 100),
     )
 
     private fun VendorKycDto.toDomain() = VendorKycInfo(
@@ -1438,6 +1571,7 @@ class ChahSamosaRepository(
         isAvailable = isAvailable == 1,
         defaultDailyQty = defaultDailyQty.coerceAtLeast(1),
         isAvailableToday = isAvailableToday == 1,
+        isAutoStock = isAutoStock == 1,
     )
 
     private fun OrderDto.toDomain() = OrderToken(
@@ -1462,7 +1596,18 @@ class ChahSamosaRepository(
         refundId = refundId,
         foodRating = foodRating,
         hygieneRating = hygieneRating,
+        freshnessRating = freshnessRating,
         ratedAt = ratedAt,
+        pickupSlotMinutes = pickupSlotMinutes,
+        items = items.map {
+            OrderItemLine(
+                menuItemId = it.menuItemId,
+                itemName = it.itemName,
+                qty = it.qty,
+                unitPricePaise = it.unitPricePaise,
+                lineTotalPaise = it.lineTotalPaise,
+            )
+        },
         createdAt = createdAt,
     )
 

@@ -233,6 +233,7 @@ fun CustomerWorkspaceShell(
                         onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
                         onUpdateQty = customerViewModel::updateCartItem,
                         onSelectOrderMode = customerViewModel::setOrderMode,
+                        onSelectPickupSlot = customerViewModel::setPickupSlotMinutes,
                         onToggleRedeemChahCoins = customerViewModel::setRedeemChahCoins,
                         onPlaceOrder = customerViewModel::placeOrder,
                     )
@@ -246,8 +247,13 @@ fun CustomerWorkspaceShell(
                         onSelectZone = onSelectZone,
                         onSelectPincode = customerViewModel::selectPincode,
                         onSelectCategory = customerViewModel::selectCategory,
+                        onSearchQueryChange = customerViewModel::onSearchQueryChange,
+                        onTogglePureVeg = customerViewModel::togglePureVegOnly,
+                        onToggleNearest = customerViewModel::toggleSortByNearest,
                         onUpdateCustomerLocation = customerViewModel::updateCustomerLocation,
                         onOpenVendor = { id, mode -> customerViewModel.openVendorMenu(id, mode) },
+                        onScanRegisteredVendorQr = customerViewModel::openVendorFromRegisteredQr,
+                        onRepeatOrder = customerViewModel::repeatOrder,
                         onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
                         onRefresh = { customerViewModel.refreshDiscovery(selectedZoneId, forceRefresh = true) },
                         onSwitchWorkspace = onSwitchWorkspace,
@@ -255,9 +261,11 @@ fun CustomerWorkspaceShell(
                     currentTab == CustomerTab.TOKENS -> CustomerTokensScreen(
                         state = state,
                         onRefresh = { customerViewModel.refreshOrders(forceRefresh = true) },
-                        onReorderVendor = { vendorId -> customerViewModel.openVendorMenu(vendorId, "PREORDER") },
+                        onRepeatOrder = customerViewModel::repeatOrder,
                         onCancelOrder = customerViewModel::cancelOrder,
-                        onRateOrder = { orderId, food, hygiene -> customerViewModel.rateOrder(orderId, food, hygiene) },
+                        onRateOrder = { orderId, food, hygiene, freshness ->
+                            customerViewModel.rateOrder(orderId, food, hygiene, freshness)
+                        },
                     )
                     currentTab == CustomerTab.WALLET -> CustomerWalletAndRankScreen(
                         state = state,
@@ -275,7 +283,6 @@ fun CustomerWorkspaceShell(
                         onLoadSessions = onLoadSessions,
                         onRevokeSession = onRevokeSession,
                         onSendChat = customerViewModel::sendSupportMessage,
-                        onDeleteChatMessage = customerViewModel::deleteChatMessage,
                         onClearAllChat = customerViewModel::clearAllSupportChat,
                         onSendContactOtp = onSendContactOtp,
                         onVerifyAndLinkContact = onVerifyAndLinkContact,

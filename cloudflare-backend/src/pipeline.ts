@@ -105,6 +105,15 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       if (!vendor) {
         throw new AppHttpError(404, 'VENDOR_UNAVAILABLE', 'Tapri Closed or Not Found', 'This tapri is currently closed.');
       }
+      const acceptsPreorders = Number(vendor.accepts_preorders ?? 1) === 1;
+      if (orderMode === 'PREORDER' && !acceptsPreorders) {
+        throw new AppHttpError(
+          409,
+          'PREORDERS_DISABLED',
+          'Walk-In Orders Only',
+          'This counter is currently accepting walk-in orders only. Scan the counter QR at the tapri to order.',
+        );
+      }
       ctx.state.vendor = vendor;
 
       const maxRadius = Number(ctx.rules.walkin_geo_radius_meters ?? '150');
@@ -119,9 +128,9 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
 
       if (orderMode === 'WALKIN_QR') {
         if (distanceMeters < 0 || distanceMeters > maxRadius) {
-          if (config.fallbackToPreorderIfDenied) {
+          if (config.fallbackToPreorderIfDenied && acceptsPreorders) {
             effectiveMode = 'PREORDER';
-          } else {
+          } else if (!config.fallbackToPreorderIfDenied) {
             throw new AppHttpError(
               403,
               'OUTSIDE_TAPRI_RADIUS',
@@ -131,7 +140,10 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
           }
         }
       }
+      const rawSlot = Math.floor(Number(ctx.payload.pickupSlotMinutes ?? 0));
+      const pickupSlotMinutes = effectiveMode === 'PREORDER' ? Math.max(5, Math.min(60, rawSlot || 10)) : 0;
       ctx.state.effectiveOrderMode = effectiveMode;
+      ctx.state.pickupSlotMinutes = pickupSlotMinutes;
       ctx.state.distanceMeters = distanceMeters;
     },
   },
@@ -164,40 +176,44 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         }
 
         const menuRow = await ctx.env.DB.prepare(
-          `SELECT id, name, price_paise, stock_qty FROM menu_items
+          `SELECT id, name, price_paise, stock_qty, is_auto_stock FROM menu_items
            WHERE id = ? AND vendor_id = ? AND is_available = 1 AND is_available_today = 1`,
         )
           .bind(item.menuItemId, vendorId)
-          .first<{ id: string; name: string; price_paise: number; stock_qty: number }>();
+          .first<{ id: string; name: string; price_paise: number; stock_qty: number; is_auto_stock: number }>();
 
         if (!menuRow) {
           throw new AppHttpError(404, 'ITEM_NOT_FOUND', 'Item Unavailable', 'One or more menu items are unavailable.');
         }
 
-        // Atomic conditional update prevents overselling under concurrent rush traffic
-        const updateRes = await ctx.env.DB.prepare(
-          `UPDATE menu_items SET stock_qty = stock_qty - ?, updated_at = ?
-           WHERE id = ? AND stock_qty >= ?`,
-        )
-          .bind(qty, now, menuRow.id, qty)
-          .run();
+        const isAutoStock = Number(menuRow.is_auto_stock ?? 0) === 1;
+        let lockId = '';
+        if (!isAutoStock) {
+          // Atomic conditional update prevents overselling under concurrent rush traffic
+          const updateRes = await ctx.env.DB.prepare(
+            `UPDATE menu_items SET stock_qty = stock_qty - ?, updated_at = ?
+             WHERE id = ? AND stock_qty >= ?`,
+          )
+            .bind(qty, now, menuRow.id, qty)
+            .run();
 
-        if (!updateRes.meta.changes || updateRes.meta.changes === 0) {
-          throw new AppHttpError(
-            409,
-            'INSUFFICIENT_STOCK',
-            'Fresh Batch Selling Fast',
-            `Only ${menuRow.stock_qty} left for ${menuRow.name}. Please adjust quantity.`,
-          );
+          if (!updateRes.meta.changes || updateRes.meta.changes === 0) {
+            throw new AppHttpError(
+              409,
+              'INSUFFICIENT_STOCK',
+              'Fresh Batch Selling Fast',
+              `Only ${menuRow.stock_qty} left for ${menuRow.name}. Please adjust quantity.`,
+            );
+          }
+
+          lockId = `lock_${crypto.randomUUID().slice(0, 12)}`;
+          await ctx.env.DB.prepare(
+            `INSERT INTO stock_locks (id, idempotency_key, menu_item_id, qty, status, expires_at, created_at)
+             VALUES (?, ?, ?, ?, 'LOCKED', ?, ?)`,
+          )
+            .bind(lockId, ctx.idempotencyKey, menuRow.id, qty, expiresAt, now)
+            .run();
         }
-
-        const lockId = `lock_${crypto.randomUUID().slice(0, 12)}`;
-        await ctx.env.DB.prepare(
-          `INSERT INTO stock_locks (id, idempotency_key, menu_item_id, qty, status, expires_at, created_at)
-           VALUES (?, ?, ?, ?, 'LOCKED', ?, ?)`,
-        )
-          .bind(lockId, ctx.idempotencyKey, menuRow.id, qty, expiresAt, now)
-          .run();
 
         lockedLines.push({
           lockId,
@@ -216,9 +232,10 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const lockedLines = (ctx.state.lockedLines as Array<{ lockId: string; menuItemId: string; qty: number }>) ?? [];
       const now = Date.now();
       for (const line of lockedLines) {
+        if (!line.lockId) continue;
         await ctx.env.DB.batch([
           ctx.env.DB.prepare(`UPDATE stock_locks SET status = 'RELEASED' WHERE id = ? AND status = 'LOCKED'`).bind(line.lockId),
-          ctx.env.DB.prepare(`UPDATE menu_items SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?`).bind(
+          ctx.env.DB.prepare(`UPDATE menu_items SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ? AND is_auto_stock = 0`).bind(
             line.qty,
             now,
             line.menuItemId,
@@ -282,36 +299,45 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const maxVisits = Number(ctx.rules.max_discounted_visits_per_vendor_day ?? '2');
       const discountEligible = (visitsRow?.cnt ?? 0) < maxVisits && String(vendor.bypass_flag_status) !== 'FLAGGED_BYPASS';
 
-      // 1. Instant Discount:
+      // 1. Instant Discount (V3.1 Zero-Loss Psychology Model):
       //    - Active ChahPass member: 5% instant discount on orders >= ₹25 (capped at ₹15/order)
-      //    - Non-ChahPass customer: 0% by default (Ops editable 0–100 bps = 0%–1% only)
+      //    - Non-ChahPass customer:
+      //        * ₹25 to ₹49: 1% instant discount (up to 50p) so customer sees immediate savings
+      //        * ₹50 to ₹74: earns 1 full ChahCoin (₹1.00) immediately (no double-dip instant discount)
+      //        * >= ₹75: gets BOTH 50p instant discount AND ChahCoins (2% commission >= ₹1.50 covers both!)
       const isChahPassActive = Number(walletRow?.chahpass_expires_at ?? 0) > now;
       const chahPassBps = Number(ctx.rules.chahpass_discount_bps ?? '500');
       const chahPassMaxPaise = Number(ctx.rules.chahpass_max_discount_paise ?? '1500');
-      const nonPassBps = Math.max(0, Math.min(100, Number(ctx.rules.non_pass_instant_discount_bps ?? '0')));
+      const nonPassBps = Math.max(0, Math.min(100, Number(ctx.rules.non_pass_instant_discount_bps ?? '100')));
+      const nonPassMaxPaise = Math.max(0, Number(ctx.rules.non_pass_instant_max_paise ?? '50'));
+      const coinMinOrderPaise = Math.max(2500, Number(ctx.rules.chahcoin_min_order_paise ?? '5000'));
+      const nonPassComboMinPaise = Math.max(coinMinOrderPaise, Number(ctx.rules.non_pass_combo_min_paise ?? '7500'));
 
       const chahPassBenefitPaise =
         discountEligible && isChahPassActive && grossPaise >= 2500
           ? Math.min(chahPassMaxPaise, Math.round((grossPaise * chahPassBps) / 10_000))
           : 0;
-      const nonPassInstantPaise =
-        discountEligible && !isChahPassActive && grossPaise >= 2500 && nonPassBps > 0
-          ? Math.round((grossPaise * nonPassBps) / 10_000)
-          : 0;
+      const nonPassGetsInstant =
+        discountEligible &&
+        !isChahPassActive &&
+        nonPassBps > 0 &&
+        ((grossPaise >= 2500 && grossPaise < coinMinOrderPaise) || grossPaise >= nonPassComboMinPaise);
+      const nonPassInstantPaise = nonPassGetsInstant
+        ? Math.min(nonPassMaxPaise, Math.round((grossPaise * nonPassBps) / 10_000))
+        : 0;
       const instantPromoPaise = chahPassBenefitPaise + nonPassInstantPaise;
       const afterInstantPaise = Math.max(100, grossPaise - instantPromoPaise);
 
-      // 2. ChahCoins Loyalty Redemption (Same logic for ChahPass & Non-ChahPass):
-      //    - 1 ChahCoin = ₹0.50 (50 paise, configurable via chahcoin_value_paise)
-      //    - Max 20% of customer's LEFT ChahCoins balance per order (NOT 20% of order total!)
+      // 2. ChahCoins Loyalty Redemption (1 ChahCoin = ₹1.00, Same logic for ChahPass & Non-ChahPass):
+      //    - Max 20% of customer's LEFT ChahCoins balance (at least 1 coin if balance >= 1)
       //    - Safety cap: max 15% of post-instant-discount payable
-      const coinValuePaise = Math.max(10, Number(ctx.rules.chahcoin_value_paise ?? '50'));
+      const coinValuePaise = Math.max(10, Number(ctx.rules.chahcoin_value_paise ?? '100'));
       const walletCoins = Number(walletRow?.chahcoins_balance ?? 0);
       let chahCoinsRedeemed = 0;
       if (redeemChahCoins && walletCoins > 0 && grossPaise >= 2500) {
         const maxBalancePct = Math.max(1, Math.min(50, Number(ctx.rules.chahcoins_redeem_balance_pct ?? '20')));
         const maxOrderPct = Math.max(5, Math.min(30, Number(ctx.rules.chahcoins_redeem_max_order_pct ?? '15')));
-        const maxCoinsByLeftBalance = Math.floor((walletCoins * maxBalancePct) / 100);
+        const maxCoinsByLeftBalance = Math.max(1, Math.floor((walletCoins * maxBalancePct) / 100));
         const maxCoinsByOrderCap = Math.floor(((afterInstantPaise * maxOrderPct) / 100) / coinValuePaise);
         const maxCoinsLeavingMinPay = Math.max(0, Math.floor((afterInstantPaise - 100) / coinValuePaise));
         chahCoinsRedeemed = Math.max(0, Math.min(walletCoins, maxCoinsByLeftBalance, maxCoinsByOrderCap, maxCoinsLeavingMinPay));
@@ -319,11 +345,8 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const chahCoinsDiscountPaise = chahCoinsRedeemed * coinValuePaise;
       const instantDiscountPaise = Math.min(grossPaise - 100, instantPromoPaise + chahCoinsDiscountPaise);
 
-      // 3. Sustainable ChahCoins Earning (1% effective rate: ₹50 -> 1 coin worth ₹0.50, ₹100 -> 2 coins)
-      const minPointsPaise = Number(ctx.rules.min_order_paise_for_points ?? '2500');
-      const chahCoinsBps = Number(ctx.rules.chahcoins_reward_bps ?? '100');
-      const chahCoinsEarned =
-        grossPaise >= minPointsPaise ? Math.floor(((grossPaise * chahCoinsBps) / 10_000) / coinValuePaise) : 0;
+      // 3. Clear ChahCoins Earning: 1 ChahCoin (₹1.00) per ₹50 on orders >= ₹50 (e.g. ₹50 -> 1 coin, ₹100 -> 2 coins)
+      const chahCoinsEarned = grossPaise >= coinMinOrderPaise ? Math.floor(grossPaise / coinMinOrderPaise) : 0;
 
       // Anti-Bypass Vendor-Friendly Commission:
       // - New customer discovery order at this Tapri: 8%
@@ -467,13 +490,13 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const statements: D1PreparedStatement[] = [
         ctx.env.DB.prepare(
           `INSERT INTO orders
-           (id, idempotency_key, customer_id, vendor_id, zone_id, order_mode, token_code, status,
+           (id, idempotency_key, customer_id, vendor_id, zone_id, order_mode, pickup_slot_minutes, token_code, status,
             payment_method, payment_status, razorpay_order_id, razorpay_payment_id, customer_vpa,
             gross_paise, instant_discount_paise, chahcoins_earned, chahcoins_redeemed, commission_slab_bps,
             commission_paise, gst_on_commission_paise, reward_pool_paise, gateway_fee_paise,
             vendor_net_payable_paise, platform_net_profit_paise, settlement_date,
             pickup_lat, pickup_lng, pickup_address, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'NEW', ?, 'PAID', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'NEW', ?, 'PAID', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).bind(
           orderId,
           ctx.idempotencyKey,
@@ -481,6 +504,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
           String(vendor.id),
           String(vendor.zone_id),
           String(ctx.state.effectiveOrderMode ?? 'PREORDER'),
+          Number(ctx.state.pickupSlotMinutes ?? 0),
           tokenCode,
           'RAZORPAY',
           (ctx.state.razorpayOrderId as string | undefined) ?? null,
@@ -845,7 +869,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       );
       for (const item of orderItems.results ?? []) {
         stmts.push(
-          ctx.env.DB.prepare(`UPDATE menu_items SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?`)
+          ctx.env.DB.prepare(`UPDATE menu_items SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ? AND is_auto_stock = 0`)
             .bind(item.qty, now, item.menu_item_id),
         );
       }
@@ -909,7 +933,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
     async execute(ctx, config) {
       const targetUserId = String(ctx.payload.targetUserId ?? ctx.userId);
       const validityDays = Math.max(1, Number(config.validityDays ?? 30));
-      const bonusCoins = Math.max(0, Number(ctx.rules.chahpass_bonus_coins ?? config.bonusCoins ?? 10));
+      const bonusCoins = Math.max(0, Number(ctx.rules.chahpass_bonus_coins ?? config.bonusCoins ?? 5));
       const now = Date.now();
       const existingWallet = await ctx.env.DB.prepare(`SELECT chahpass_expires_at FROM wallets WHERE user_id = ? LIMIT 1`)
         .bind(targetUserId)

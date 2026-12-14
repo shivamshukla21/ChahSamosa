@@ -94,6 +94,21 @@ data class GoogleAuthRequestDto(
     val role: String,
     val deviceName: String,
     val previousSessionId: String? = null,
+    val confirmCreate: Boolean = false,
+    val fullName: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class GoogleAuthResponseDto(
+    val requiresSignupConfirmation: Boolean = false,
+    val suggestedName: String? = null,
+    val email: String? = null,
+    val role: String? = null,
+    val accessToken: String? = null,
+    val refreshToken: String? = null,
+    val expiresInSeconds: Int? = null,
+    val sessionId: String? = null,
+    val user: AuthUserDto? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -207,6 +222,9 @@ data class VendorDto(
     @Json(name = "razorpay_account_id") val razorpayAccountId: String? = null,
     @Json(name = "banner_updated_at") val bannerUpdatedAt: Long = 0L,
     @Json(name = "rating_count") val ratingCount: Int = 0,
+    @Json(name = "is_pure_veg") val isPureVeg: Int? = null,
+    @Json(name = "accepts_preorders") val acceptsPreorders: Int = 1,
+    @Json(name = "avg_freshness_score") val avgFreshnessScore: Double = 85.0,
 )
 
 @JsonClass(generateAdapter = true)
@@ -242,6 +260,36 @@ data class MenuItemDto(
     @Json(name = "is_available") val isAvailable: Int = 1,
     @Json(name = "default_daily_qty") val defaultDailyQty: Int = 25,
     @Json(name = "is_available_today") val isAvailableToday: Int = 1,
+    @Json(name = "is_auto_stock") val isAutoStock: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class FoodSearchItemDto(
+    @Json(name = "item_id") val itemId: String,
+    @Json(name = "vendor_id") val vendorId: String,
+    @Json(name = "item_name") val itemName: String,
+    val category: String = "",
+    @Json(name = "price_paise") val pricePaise: Int = 0,
+    @Json(name = "stock_qty") val stockQty: Int = 0,
+    @Json(name = "is_auto_stock") val isAutoStock: Int = 0,
+    @Json(name = "is_combo") val isCombo: Int = 0,
+    @Json(name = "vendor_name") val vendorName: String = "",
+    @Json(name = "vendor_address") val vendorAddress: String = "",
+    val pincode: String = "",
+    @Json(name = "locality_name") val localityName: String = "",
+    val lat: Double = 0.0,
+    val lng: Double = 0.0,
+    @Json(name = "is_open") val isOpen: Int = 1,
+    @Json(name = "is_pure_veg") val isPureVeg: Int? = null,
+    @Json(name = "accepts_preorders") val acceptsPreorders: Int = 1,
+    val rating: Double = 4.5,
+    @Json(name = "hygiene_score") val hygieneScore: Int = 90,
+)
+
+@JsonClass(generateAdapter = true)
+data class FoodSearchResponseDto(
+    val query: String = "",
+    val results: List<FoodSearchItemDto> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)
@@ -299,6 +347,7 @@ data class OrderCancelResponseDto(
 data class OrderRateRequestDto(
     val foodRating: Int,
     val hygieneScore: Int,
+    val freshnessScore: Int = 90,
     val reviewNote: String? = null,
 )
 
@@ -309,8 +358,10 @@ data class OrderRateResponseDto(
     val vendorId: String = "",
     val foodRating: Int = 5,
     val hygieneScore: Int = 90,
+    val freshnessScore: Int = 90,
     val vendorAvgRating: Double = 5.0,
     val vendorAvgHygiene: Int = 90,
+    val vendorAvgFreshness: Int = 90,
     val vendorRatingCount: Int = 1,
 )
 
@@ -358,6 +409,15 @@ data class TriggerExecuteResponseDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class OrderItemLineDto(
+    @Json(name = "menu_item_id") val menuItemId: String = "",
+    @Json(name = "item_name") val itemName: String = "",
+    val qty: Int = 1,
+    @Json(name = "unit_price_paise") val unitPricePaise: Int = 0,
+    @Json(name = "line_total_paise") val lineTotalPaise: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
 data class OrderDto(
     val id: String,
     @Json(name = "vendor_id") val vendorId: String,
@@ -380,7 +440,10 @@ data class OrderDto(
     @Json(name = "refund_id") val refundId: String? = null,
     @Json(name = "food_rating") val foodRating: Int? = null,
     @Json(name = "hygiene_rating") val hygieneRating: Int? = null,
+    @Json(name = "freshness_rating") val freshnessRating: Int? = null,
     @Json(name = "rated_at") val ratedAt: Long? = null,
+    @Json(name = "pickup_slot_minutes") val pickupSlotMinutes: Int = 0,
+    val items: List<OrderItemLineDto> = emptyList(),
     @Json(name = "created_at") val createdAt: Long = 0L,
 )
 
@@ -502,6 +565,7 @@ data class UpdateOrderStatusRequestDto(
 data class UpdateStockRequestDto(
     val delta: Int? = null,
     val setQty: Int? = null,
+    val isAutoStock: Boolean? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -514,6 +578,8 @@ data class CreateVendorProfileRequestDto(
     val lat: Double,
     val lng: Double,
     val payoutVpa: String,
+    val isPureVeg: Boolean,
+    val acceptsPreorders: Boolean = true,
 )
 
 @JsonClass(generateAdapter = true)
@@ -527,6 +593,8 @@ data class UpdateVendorProfileRequestDto(
     val lng: Double,
     val payoutVpa: String,
     val isOpen: Boolean,
+    val isPureVeg: Boolean? = null,
+    val acceptsPreorders: Boolean? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -547,6 +615,7 @@ data class CreateMenuItemRequestDto(
     val stockQty: Int,
     val defaultDailyQty: Int? = null,
     val isAvailableToday: Boolean = true,
+    val isAutoStock: Boolean = false,
     val isCombo: Boolean = false,
     val comboSavingsPaise: Int = 0,
 )
@@ -560,13 +629,16 @@ data class UpdateMenuItemRequestDto(
     val stockQty: Int,
     val defaultDailyQty: Int? = null,
     val isAvailableToday: Boolean = true,
+    val isAutoStock: Boolean = false,
     val isCombo: Boolean = false,
     val comboSavingsPaise: Int = 0,
 )
 
 @JsonClass(generateAdapter = true)
 data class VendorStatusPatchRequestDto(
-    val isOpen: Boolean,
+    val isOpen: Boolean? = null,
+    val acceptsPreorders: Boolean? = null,
+    val isPureVeg: Boolean? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -574,6 +646,8 @@ data class VendorStatusPatchResponseDto(
     val updated: Boolean = true,
     val vendorId: String = "",
     val isOpen: Boolean = true,
+    val acceptsPreorders: Boolean = true,
+    val isPureVeg: Boolean? = null,
 )
 
 @JsonClass(generateAdapter = true)

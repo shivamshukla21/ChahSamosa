@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -77,9 +78,10 @@ import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.example.domain.model.ApiResult
 import com.example.domain.model.AppRole
+import com.example.domain.model.PendingGoogleSignup
+import com.example.ui.common.AppToastBus
 import com.example.ui.common.AuthLegalFooterNotice
 import com.example.ui.common.BackendStatusBanner
-import com.example.ui.common.ProblemErrorCard
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
@@ -103,6 +105,7 @@ fun AuthScreen(
     otpSent: Boolean,
     otpMessage: String?,
     otpIsExistingUser: Boolean,
+    pendingGoogleSignup: PendingGoogleSignup? = null,
     isBackendConfigured: Boolean,
     configuredBaseUrl: String,
     isGoogleSignInConfigured: Boolean,
@@ -111,6 +114,8 @@ fun AuthScreen(
     onVerifyMobileOtpAndSignIn: (phone: String, otpCode: String, fullName: String, role: AppRole) -> Unit,
     onResetOtp: () -> Unit,
     onGoogleSignIn: (idToken: String, role: AppRole) -> Unit,
+    onConfirmGoogleSignup: (fullName: String) -> Unit = {},
+    onDismissGoogleSignup: () -> Unit = {},
     onAuthValidationError: (code: String, title: String, detail: String) -> Unit,
     onClearError: () -> Unit,
     onRetryBootstrap: () -> Unit = {},
@@ -224,20 +229,10 @@ fun AuthScreen(
                 baseUrl = configuredBaseUrl,
             )
 
-            if (isBackendConfigured && bootstrapError != null) {
-                ProblemErrorCard(
-                    error = ApiResult.Error(
-                        code = bootstrapError.code,
-                        title = "Backend URL Error (${bootstrapError.httpStatus ?: "Offline"})",
-                        detail = "App is calling $configuredBaseUrl which returned: ${bootstrapError.detail}. Verify CHAH_API_BASE_URL in AI Studio Secrets matches your deployed Wrangler URL.",
-                        httpStatus = bootstrapError.httpStatus,
-                    ),
-                    onRetry = onRetryBootstrap,
-                )
-            }
-
-            if (error != null) {
-                ProblemErrorCard(error = error)
+            LaunchedEffect(bootstrapError?.code) {
+                if (isBackendConfigured && bootstrapError != null) {
+                    Log.w("ChahAuth", "Bootstrap unavailable: ${bootstrapError.code} ${bootstrapError.detail}")
+                }
             }
 
             Surface(
@@ -559,14 +554,7 @@ fun AuthScreen(
                         }
                     }
 
-                    if (error != null) {
-                        Text(
-                            text = "${error.title}: ${error.detail}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.testTag("auth_inline_error_text"),
-                        )
-                    }
+                    // Errors are surfaced via clean dismissible red Toast rather than raw inline stack text.
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -625,52 +613,23 @@ fun AuthScreen(
                                         onGoogleSignIn(googleCred.idToken, selectedRole)
                                     } else {
                                         Log.e("ChahAuth", "Unexpected credential type: ${credential.type}")
-                                        onAuthValidationError(
-                                            "GOOGLE_UNEXPECTED_CREDENTIAL",
-                                            "Unexpected Google Credential",
-                                            "Received unsupported credential type: ${credential.type}",
-                                        )
+                                        AppToastBus.showError("Could not complete Google Sign-In. Please try again.")
                                     }
                                 } catch (e: GoogleIdTokenParsingException) {
                                     Log.e("ChahAuth", "Google ID token parse failed", e)
-                                    onAuthValidationError(
-                                        "GOOGLE_TOKEN_PARSE_ERROR",
-                                        "Google Token Parse Error",
-                                        e.localizedMessage ?: "Failed to parse Google ID token.",
-                                    )
+                                    AppToastBus.showError("Google Sign-In failed to verify. Please try again.")
                                 } catch (e: GetCredentialCancellationException) {
-                                    val reason = e.errorMessage?.toString()?.trim().orEmpty()
-                                    Log.w("ChahAuth", "Google Sign-In cancelled/aborted: reason=$reason", e)
-                                    onAuthValidationError(
-                                        "GOOGLE_SIGNIN_CANCELLED",
-                                        "Google Sign-In Did Not Complete",
-                                        buildString {
-                                            append("Google Sign-In closed")
-                                            if (reason.isNotBlank()) append(" ($reason)")
-                                            append(". If you selected an account and it closed immediately, verify your local debug keystore SHA-1 is registered in an Android OAuth 2.0 Client ID (package: com.aistudio.chahsamosa.kpxmvr) in the same Google Cloud project as your Web Client ID.")
-                                        },
-                                    )
+                                    // User backed out or closed Google account picker — log for dev only, zero scary UI error!
+                                    Log.w("ChahAuth", "Google Sign-In cancelled by user: ${e.errorMessage}", e)
                                 } catch (e: NoCredentialException) {
                                     Log.e("ChahAuth", "Google Sign-In NoCredentialException: ${e.errorMessage}", e)
-                                    onAuthValidationError(
-                                        "GOOGLE_NO_ACCOUNT",
-                                        "No Google Account Found",
-                                        "Add a Google account in device Settings or use Mobile SMS OTP above. Details: ${e.errorMessage ?: e.localizedMessage ?: "No matching credential."}",
-                                    )
+                                    AppToastBus.showError("No Google account found on this device. Please use Mobile SMS OTP.")
                                 } catch (e: GetCredentialException) {
                                     Log.e("ChahAuth", "Google Sign-In GetCredentialException (${e.type}): ${e.errorMessage}", e)
-                                    onAuthValidationError(
-                                        "GOOGLE_SIGNIN_FAILED",
-                                        "Google Sign-In Error",
-                                        "${e.errorMessage ?: e.localizedMessage ?: "Google Credential Manager error"} (${e.type})",
-                                    )
+                                    AppToastBus.showError("Google Sign-In could not complete. Please try again or use SMS OTP.")
                                 } catch (e: Exception) {
                                     Log.e("ChahAuth", "Google Sign-In unexpected exception", e)
-                                    onAuthValidationError(
-                                        "GOOGLE_SIGNIN_FAILED",
-                                        "Google Sign-In Error",
-                                        e.localizedMessage ?: "Could not complete Google OAuth sign-in on this device.",
-                                    )
+                                    AppToastBus.showError("Unable to sign in with Google right now. Please try SMS OTP.")
                                 } finally {
                                     googlePickerBusy = false
                                 }
@@ -721,5 +680,61 @@ fun AuthScreen(
 
             AuthLegalFooterNotice()
         }
+    }
+
+    // Explicit New-Account Name Confirmation Dialog for brand-new Google users
+    if (pendingGoogleSignup != null) {
+        var confirmName by remember(pendingGoogleSignup.email) {
+            mutableStateOf(pendingGoogleSignup.suggestedName)
+        }
+        val validConfirmName = confirmName.trim().length >= 2
+        AlertDialog(
+            onDismissRequest = { if (!isGoogleAuthBusy) onDismissGoogleSignup() },
+            title = { Text("Create Your ChahSamosa Account") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "No existing account was found for ${pendingGoogleSignup.email}. Confirm your name below to create a new ${pendingGoogleSignup.role.label} account.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    OutlinedTextField(
+                        value = confirmName,
+                        onValueChange = { confirmName = it },
+                        label = { Text("Your Full Name") },
+                        leadingIcon = { Icon(Icons.Rounded.Person, contentDescription = null) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("google_signup_name_input"),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { onConfirmGoogleSignup(confirmName.trim()) },
+                    enabled = !isGoogleAuthBusy && validConfirmName,
+                    modifier = Modifier.testTag("google_signup_confirm_button"),
+                ) {
+                    if (isGoogleAuthBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text("Create Account")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onDismissGoogleSignup,
+                    enabled = !isGoogleAuthBusy,
+                    modifier = Modifier.testTag("google_signup_cancel_button"),
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }

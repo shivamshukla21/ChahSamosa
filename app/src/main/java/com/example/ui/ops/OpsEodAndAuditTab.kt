@@ -428,7 +428,7 @@ fun OpsEodAndAuditTab(
             text = {
                 Text(
                     "This runs TRG_EOD_SETTLEMENT with a global lock to prevent duplicate payouts. " +
-                            "Only KYC-VERIFIED vendors with a linked Razorpay Route acc_ ID will be auto-transferred; others will be reported with exact skip reasons.",
+                        "Only KYC-VERIFIED vendors with a linked Razorpay Route acc_ ID will be auto-transferred; others will be reported with exact skip reasons.",
                 )
             },
             confirmButton = {

@@ -37,6 +37,18 @@ data class UserSessionProfile(
         get() = (emailVerified && phoneVerified) || AppRole.OPS_ADMIN in roles
 }
 
+data class PendingGoogleSignup(
+    val idToken: String,
+    val role: AppRole,
+    val suggestedName: String,
+    val email: String,
+)
+
+sealed interface GoogleSignInOutcome {
+    data class SignedIn(val profile: UserSessionProfile) : GoogleSignInOutcome
+    data class NeedsSignupConfirmation(val pending: PendingGoogleSignup) : GoogleSignInOutcome
+}
+
 data class MicroZone(
     val id: String,
     val name: String,
@@ -77,9 +89,12 @@ data class BootstrapConfig(
     val groupDeliveryMinPaise: Int,
     val chahPassDiscountBps: Int = 500,
     val chahPassMaxDiscountPaise: Int = 1500,
-    val chahPassBonusCoins: Int = 10,
-    val nonPassInstantDiscountBps: Int = 0,
-    val chahCoinValuePaise: Int = 50,
+    val chahPassBonusCoins: Int = 5,
+    val nonPassInstantDiscountBps: Int = 100,
+    val nonPassInstantMaxPaise: Int = 50,
+    val nonPassComboMinPaise: Int = 7500,
+    val chahCoinValuePaise: Int = 100,
+    val chahCoinMinOrderPaise: Int = 5000,
     val chahCoinsRedeemBalancePct: Int = 20,
     val chahCoinsRedeemMaxOrderPct: Int = 15,
 )
@@ -128,6 +143,9 @@ data class TapriVendor(
     val walkMinutesEstimate: Int = 3,
     val bannerUpdatedAt: Long = 0L,
     val ratingCount: Int = 0,
+    val isPureVeg: Boolean? = null,
+    val acceptsPreorders: Boolean = true,
+    val avgFreshnessScore: Int = 85,
 ) {
     fun bannerUrl(baseUrl: String): String? =
         if (bannerUpdatedAt > 0L && baseUrl.isNotBlank()) {
@@ -156,6 +174,37 @@ data class MenuItem(
     val isAvailable: Boolean,
     val defaultDailyQty: Int = 25,
     val isAvailableToday: Boolean = true,
+    val isAutoStock: Boolean = false,
+)
+
+data class FoodSearchResult(
+    val itemId: String,
+    val vendorId: String,
+    val itemName: String,
+    val category: String,
+    val pricePaise: Int,
+    val stockQty: Int,
+    val isAutoStock: Boolean,
+    val isCombo: Boolean,
+    val vendorName: String,
+    val vendorAddress: String,
+    val pincode: String,
+    val localityName: String,
+    val lat: Double,
+    val lng: Double,
+    val isOpen: Boolean,
+    val isPureVeg: Boolean?,
+    val acceptsPreorders: Boolean,
+    val rating: Double,
+    val hygieneScore: Int,
+)
+
+data class OrderItemLine(
+    val menuItemId: String,
+    val itemName: String,
+    val qty: Int,
+    val unitPricePaise: Int,
+    val lineTotalPaise: Int,
 )
 
 data class FreshBatchAlert(
@@ -197,7 +246,10 @@ data class OrderToken(
     val refundId: String? = null,
     val foodRating: Int? = null,
     val hygieneRating: Int? = null,
+    val freshnessRating: Int? = null,
     val ratedAt: Long? = null,
+    val pickupSlotMinutes: Int = 0,
+    val items: List<OrderItemLine> = emptyList(),
     val createdAt: Long,
 ) {
     val paidPaise: Int get() = (grossPaise - instantDiscountPaise).coerceAtLeast(0)
@@ -209,8 +261,10 @@ data class OrderRatingSummary(
     val vendorId: String,
     val foodRating: Int,
     val hygieneScore: Int,
+    val freshnessScore: Int = 90,
     val vendorAvgRating: Double,
     val vendorAvgHygiene: Int,
+    val vendorAvgFreshness: Int = 90,
     val vendorRatingCount: Int,
 )
 

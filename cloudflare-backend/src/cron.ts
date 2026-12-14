@@ -119,16 +119,26 @@ async function evaluateVendorBypassRisk(env: Env, now: number): Promise<void> {
 
 async function runMonthEndLeaderboardRewards(env: Env, now: number): Promise<void> {
   const prevMonthKey = getIstMonthKey(now - 3 * 24 * 60 * 60 * 1000);
+  const rules = await loadDynamicRules(env);
+  const top1Coins = Number(rules.monthly_chahsamrat_top1_coins ?? '50');
+  const top2Coins = Number(rules.monthly_chahsamrat_top2_coins ?? '30');
+  const top3Coins = Number(rules.monthly_chahsamrat_top3_coins ?? '20');
+  const top10Coins = Number(rules.monthly_chahsamrat_top10_coins ?? '10');
+
   const topCustomers = await env.DB.prepare(
     `SELECT user_id, zone_id, points FROM monthly_customer_scores
-     WHERE month_key = ? ORDER BY points DESC LIMIT 10`,
+     WHERE month_key = ? AND points > 0 ORDER BY points DESC LIMIT 10`,
   )
     .bind(prevMonthKey)
     .all<{ user_id: string; zone_id: string; points: number }>();
 
-  for (const winner of topCustomers.results ?? []) {
-    await env.DB.prepare(`UPDATE wallets SET chahcoins_balance = chahcoins_balance + 150, updated_at = ? WHERE user_id = ?`)
-      .bind(now, winner.user_id)
+  const winners = topCustomers.results ?? [];
+  for (let i = 0; i < winners.length; i++) {
+    const winner = winners[i];
+    const rewardCoins = i === 0 ? top1Coins : i === 1 ? top2Coins : i === 2 ? top3Coins : top10Coins;
+    if (rewardCoins <= 0) continue;
+    await env.DB.prepare(`UPDATE wallets SET chahcoins_balance = chahcoins_balance + ?, updated_at = ? WHERE user_id = ?`)
+      .bind(rewardCoins, now, winner.user_id)
       .run();
   }
 

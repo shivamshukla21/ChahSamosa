@@ -106,6 +106,8 @@ import com.example.ui.common.DualVerificationBanner
 import com.example.ui.common.EmptyStateCard
 import com.example.ui.common.LegalComplianceCard
 import com.example.ui.common.ProblemErrorCard
+import com.example.ui.common.PureVegBadge
+import com.example.ui.common.RotatingRefreshIconButton
 import com.example.ui.common.TokenQrMatrix
 import com.example.ui.common.WorkspaceSwitcherChip
 import com.example.ui.common.openTapriInGoogleMaps
@@ -265,7 +267,7 @@ fun VendorWorkspaceShell(
                             Text(
                                 text = state.dashboard?.vendor?.let {
                                     "${it.localityName.ifBlank { "Delhi NCR" }} • ${it.pincode.ifBlank { "Pin Pending" }} • Live Sync"
-                                } ?: "One-Handed Rush Board • Delhi NCR",
+                                } ?: "Tapri Counter Portal • Delhi NCR",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -286,9 +288,11 @@ fun VendorWorkspaceShell(
                                     tint = if (soundboxEnabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            IconButton(onClick = { vendorViewModel.refreshDashboard(forceRefresh = true) }) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.cd_refresh))
-                            }
+                            RotatingRefreshIconButton(
+                                isRefreshing = state.isLoading,
+                                onClick = { vendorViewModel.refreshDashboard(forceRefresh = true) },
+                                contentDescription = stringResource(R.string.cd_refresh),
+                            )
                         }
                     }
 
@@ -340,8 +344,19 @@ fun VendorWorkspaceShell(
                                 pincodeError = state.pincodeError,
                                 onValidatePincode = vendorViewModel::validatePincode,
                                 onClearPincodeValidation = vendorViewModel::clearPincodeValidation,
-                                onSubmit = { name, specialty, address, zoneId, pincode, lat, lng, vpa, _ ->
-                                    vendorViewModel.createTapriProfile(name, specialty, address, zoneId, pincode, lat, lng, vpa)
+                                onSubmit = { name, specialty, address, zoneId, pincode, lat, lng, vpa, _, isPureVeg, acceptsPreorders ->
+                                    vendorViewModel.createTapriProfile(
+                                        name = name,
+                                        specialty = specialty,
+                                        address = address,
+                                        zoneId = zoneId,
+                                        pincode = pincode,
+                                        lat = lat,
+                                        lng = lng,
+                                        payoutVpa = vpa,
+                                        isPureVeg = isPureVeg,
+                                        acceptsPreorders = acceptsPreorders,
+                                    )
                                 },
                             )
                             OutlinedButton(
@@ -362,6 +377,7 @@ fun VendorWorkspaceShell(
                                 soundboxEnabled = soundboxEnabled,
                                 soundboxLanguage = soundboxLanguage,
                                 onToggleAcceptingOrders = vendorViewModel::toggleAcceptingOrders,
+                                onUpdatePreferences = vendorViewModel::updatePreferences,
                                 onSelectSoundboxLanguage = { soundboxLanguage = it },
                                 onTestSoundbox = {
                                     soundbox.announceOrderPayment(
@@ -377,14 +393,16 @@ fun VendorWorkspaceShell(
                             VendorTab.BATCH -> VendorBatchAndStockTab(
                                 dashboard = dashboard,
                                 isMutating = state.isMutating,
-                                onUpdateStock = vendorViewModel::updateStock,
+                                onUpdateStock = { itemId, delta, setQty, isAutoStock ->
+                                    vendorViewModel.updateStock(itemId, delta = delta, setQty = setQty, isAutoStock = isAutoStock)
+                                },
                                 onAnnounceBatch = vendorViewModel::announceFreshBatch,
                                 onDailyToggleMenu = vendorViewModel::dailyToggleMenu,
-                                onAddMenuItem = { name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs ->
-                                    vendorViewModel.addMenuItem(name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true)
+                                onAddMenuItem = { name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs, isAuto ->
+                                    vendorViewModel.addMenuItem(name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true, isAuto)
                                 },
-                                onUpdateMenuItem = { id, name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs ->
-                                    vendorViewModel.updateMenuItem(id, name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true)
+                                onUpdateMenuItem = { id, name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs, isAuto ->
+                                    vendorViewModel.updateMenuItem(id, name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true, isAuto)
                                 },
                                 onDeleteMenuItem = vendorViewModel::deleteMenuItem,
                             )
@@ -446,6 +464,7 @@ private fun VendorQueueTab(
     soundboxEnabled: Boolean,
     soundboxLanguage: SoundboxLanguage,
     onToggleAcceptingOrders: (Boolean) -> Unit,
+    onUpdatePreferences: (acceptsPreorders: Boolean?, isPureVeg: Boolean?) -> Unit,
     onSelectSoundboxLanguage: (SoundboxLanguage) -> Unit,
     onTestSoundbox: () -> Unit,
     onQuickRestock: (itemId: String, delta: Int) -> Unit,
@@ -454,16 +473,55 @@ private fun VendorQueueTab(
 ) {
     var verifyServeOrder by remember { mutableStateOf<OrderToken?>(null) }
     var enteredToken by remember { mutableStateOf("") }
-    val isOpen = dashboard.vendor.isOpen
+    val vendor = dashboard.vendor
+    val isOpen = vendor.isOpen
     val lowStockItems = remember(dashboard.menuItems) {
-        dashboard.menuItems.filter { it.isAvailableToday && it.stockQty <= 3 }
+        dashboard.menuItems.filter { it.isAvailableToday && !it.isAutoStock && it.stockQty <= 3 }
     }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // 1-Tap Accepting Orders / Tea Break Switch
+        // Mandatory Pure Veg Selection Banner (if not yet set on existing tapri)
+        if (vendor.isPureVeg == null) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth().testTag("vendor_mandatory_pure_veg_card"),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Action Required: Is your counter Pure Veg?",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Text(
+                            text = "Choose Yes or No before accepting orders. Pure Veg counters display a green Pure Veg badge to customers.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onUpdatePreferences(null, true) },
+                                enabled = !isMutating,
+                                modifier = Modifier.weight(1f).height(44.dp).testTag("vendor_queue_pure_veg_yes"),
+                            ) { Text("Pure Veg (Yes)", maxLines = 1, softWrap = false) }
+                            OutlinedButton(
+                                onClick = { onUpdatePreferences(null, false) },
+                                enabled = !isMutating,
+                                modifier = Modifier.weight(1f).height(44.dp).testTag("vendor_queue_pure_veg_no"),
+                            ) { Text("No (Veg + Non-Veg)", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1-Tap Accepting Orders / Closed Switch
         item {
             Card(
                 modifier = Modifier.fillMaxWidth().testTag("vendor_accepting_orders_card"),
@@ -494,14 +552,22 @@ private fun VendorQueueTab(
                             tint = if (isOpen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
                         )
                         Column {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = if (isOpen) "Accepting Orders (OPEN)" else "Counter CLOSED",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isOpen) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                                if (vendor.isPureVeg == true) {
+                                    PureVegBadge()
+                                }
+                            }
                             Text(
-                                text = if (isOpen) "Accepting Orders (OPEN)" else "On Break (PAUSED)",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isOpen) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onErrorContainer,
-                            )
-                            Text(
-                                text = if (isOpen) "Switch off anytime for a tea break or lunch" else "Customers see 'On Break' — switch on to resume",
+                                text = if (isOpen) "Customers can order live from Discover & QR" else "Customers see Closed — buttons are disabled",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (isOpen) MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
                             )
@@ -513,6 +579,58 @@ private fun VendorQueueTab(
                         enabled = !isMutating,
                         modifier = Modifier.testTag("vendor_queue_open_switch"),
                     )
+                }
+            }
+        }
+
+        // Order Preference Toggle: Both (Walk-In + Pre-Order) OR Walk-In Only (never Pre-Order Only)
+        item {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth().testTag("vendor_order_preference_card"),
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Order Preference",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = vendor.acceptsPreorders,
+                            enabled = !isMutating,
+                            onClick = { if (!vendor.acceptsPreorders) onUpdatePreferences(true, null) },
+                            label = {
+                                Text(
+                                    text = "Walk-In + Pre-Order",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            modifier = Modifier.weight(1f).testTag("vendor_pref_both"),
+                        )
+                        FilterChip(
+                            selected = !vendor.acceptsPreorders,
+                            enabled = !isMutating,
+                            onClick = { if (vendor.acceptsPreorders) onUpdatePreferences(false, null) },
+                            label = {
+                                Text(
+                                    text = "Walk-In Only",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            },
+                            modifier = Modifier.weight(1f).testTag("vendor_pref_walkin_only"),
+                        )
+                    }
                 }
             }
         }
@@ -567,7 +685,7 @@ private fun VendorQueueTab(
             }
         }
 
-        // Rush-Hour Low-Stock Quick Controls (stock <= 3)
+        // Low-Stock Quick Controls (counted stock <= 3; Auto items excluded)
         if (lowStockItems.isNotEmpty()) {
             item {
                 VendorLowStockQuickStrip(
@@ -593,6 +711,11 @@ private fun VendorQueueTab(
                     "FRYING", "PREPARING" -> Triple("READY", "Mark Ready", MaterialTheme.colorScheme.primary)
                     else -> Triple("SERVED", "Serve Order #${order.tokenCode}", MaterialTheme.colorScheme.tertiary)
                 }
+                val modePill = if (order.orderMode == "PREORDER") {
+                    "Pre-Order • Pickup in ${order.pickupSlotMinutes ?: 10}m"
+                } else {
+                    "Walk-In Express"
+                }
 
                 Card(
                     modifier = Modifier.fillMaxWidth().testTag("vendor_queue_card_${order.tokenCode}"),
@@ -600,16 +723,22 @@ private fun VendorQueueTab(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     border = BorderStroke(1.5.dp, ctaColor.copy(alpha = 0.5f)),
                 ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = modePill,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold,
+                                )
                                 Text("Order #${order.tokenCode}", style = TokenDisplayStyle, color = ctaColor, maxLines = 1, softWrap = false)
                                 Text(
-                                    "${order.customerName.ifBlank { "Walk-In Customer" }} • PAID ${formatRupees(order.paidPaise)}",
+                                    "${order.customerName.ifBlank { "Customer" }} • PAID ${formatRupees(order.paidPaise)}",
                                     style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -625,6 +754,41 @@ private fun VendorQueueTab(
                                     softWrap = false,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
+                            }
+                        }
+
+                        if (order.items.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    order.items.forEach { line ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = "${line.qty}× ${line.itemName}",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = formatRupees(line.lineTotalPaise),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -691,11 +855,11 @@ private fun VendorQueueTab(
 private fun VendorBatchAndStockTab(
     dashboard: VendorDashboardData,
     isMutating: Boolean,
-    onUpdateStock: (itemId: String, delta: Int?, setQty: Int?) -> Unit,
+    onUpdateStock: (itemId: String, delta: Int?, setQty: Int?, isAutoStock: Boolean?) -> Unit,
     onAnnounceBatch: (itemName: String, qty: Int) -> Unit,
     onDailyToggleMenu: (mode: String, itemId: String?, isAvailableToday: Boolean?, resetStockToDefault: Boolean) -> Unit,
-    onAddMenuItem: (name: String, category: String, description: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean, comboSavingsRupees: Int) -> Unit,
-    onUpdateMenuItem: (itemId: String, name: String, category: String, description: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean, comboSavingsRupees: Int) -> Unit,
+    onAddMenuItem: (name: String, category: String, description: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean, comboSavingsRupees: Int, isAutoStock: Boolean) -> Unit,
+    onUpdateMenuItem: (itemId: String, name: String, category: String, description: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean, comboSavingsRupees: Int, isAutoStock: Boolean) -> Unit,
     onDeleteMenuItem: (itemId: String) -> Unit,
 ) {
     var batchItemName by rememberSaveable { mutableStateOf("Fresh Hot Batch Ready!") }
@@ -891,11 +1055,20 @@ private fun VendorBatchAndStockTab(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Surface(
-                            color = if (isTodayOpen && item.stockQty > 0) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.errorContainer,
+                            color = when {
+                                !isTodayOpen -> MaterialTheme.colorScheme.errorContainer
+                                item.isAutoStock -> MaterialTheme.colorScheme.tertiaryContainer
+                                item.stockQty > 0 -> MaterialTheme.colorScheme.tertiaryContainer
+                                else -> MaterialTheme.colorScheme.errorContainer
+                            },
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             Text(
-                                text = if (isTodayOpen) "Today Stock: ${item.stockQty}" else "Paused Today",
+                                text = when {
+                                    !isTodayOpen -> "Paused Today"
+                                    item.isAutoStock -> "Auto (Always Available)"
+                                    else -> "Today Stock: ${item.stockQty}"
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
@@ -913,25 +1086,50 @@ private fun VendorBatchAndStockTab(
                     }
 
                     if (isTodayOpen) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { onUpdateStock(item.id, 10, null) },
-                                enabled = !isMutating,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.weight(1f).height(48.dp),
-                            ) { Text("+10", maxLines = 1, softWrap = false) }
-                            OutlinedButton(
-                                onClick = { onUpdateStock(item.id, -5, null) },
-                                enabled = !isMutating && item.stockQty > 0,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.weight(1f).height(48.dp),
-                            ) { Text("-5", maxLines = 1, softWrap = false) }
-                            OutlinedButton(
-                                onClick = { onUpdateStock(item.id, null, 0) },
-                                enabled = !isMutating && item.stockQty > 0,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.weight(1f).height(48.dp),
-                            ) { Text("Sold Out", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false) }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (item.isAutoStock) {
+                                Button(
+                                    onClick = { onUpdateStock(item.id, null, null, false) },
+                                    enabled = !isMutating,
+                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp).testTag("vendor_item_auto_${item.id}"),
+                                ) { Text("Auto ✓ (Tap for Count)", maxLines = 1, softWrap = false) }
+                            } else {
+                                Button(
+                                    onClick = { onUpdateStock(item.id, 10, null, null) },
+                                    enabled = !isMutating,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp),
+                                ) { Text("+10", maxLines = 1, softWrap = false) }
+                                OutlinedButton(
+                                    onClick = { onUpdateStock(item.id, -5, null, null) },
+                                    enabled = !isMutating && item.stockQty > 0,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp),
+                                ) { Text("-5", maxLines = 1, softWrap = false) }
+                                OutlinedButton(
+                                    onClick = { onUpdateStock(item.id, null, 0, null) },
+                                    enabled = !isMutating && item.stockQty > 0,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp),
+                                ) { Text("0", maxLines = 1, softWrap = false) }
+                                OutlinedButton(
+                                    onClick = { onUpdateStock(item.id, null, null, true) },
+                                    enabled = !isMutating,
+                                    border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.tertiary),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1.1f).height(48.dp).testTag("vendor_item_auto_${item.id}"),
+                                ) {
+                                    Text(
+                                        text = "Auto",
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -942,8 +1140,8 @@ private fun VendorBatchAndStockTab(
     if (showAddDialog) {
         MenuItemEditorDialog(
             onDismiss = { showAddDialog = false },
-            onSave = { name, category, desc, priceRs, qty, defaultQty, isCombo ->
-                onAddMenuItem(name, category, desc, priceRs, qty, defaultQty, isCombo, if (isCombo) 5 else 0)
+            onSave = { name, category, desc, priceRs, qty, defaultQty, isCombo, isAuto ->
+                onAddMenuItem(name, category, desc, priceRs, qty, defaultQty, isCombo, if (isCombo) 5 else 0, isAuto)
                 showAddDialog = false
             },
         )
@@ -953,8 +1151,8 @@ private fun VendorBatchAndStockTab(
         MenuItemEditorDialog(
             initialItem = item,
             onDismiss = { editingItem = null },
-            onSave = { name, category, desc, priceRs, qty, defaultQty, isCombo ->
-                onUpdateMenuItem(item.id, name, category, desc, priceRs, qty, defaultQty, isCombo, if (isCombo) 5 else 0)
+            onSave = { name, category, desc, priceRs, qty, defaultQty, isCombo, isAuto ->
+                onUpdateMenuItem(item.id, name, category, desc, priceRs, qty, defaultQty, isCombo, if (isCombo) 5 else 0, isAuto)
                 editingItem = null
             },
         )
@@ -1169,7 +1367,7 @@ private fun VendorGrowthHubTab(
     onVerifyAndLinkContact: (channel: String, target: String, otpCode: String) -> Unit,
     onValidatePincode: (pincode: String, zoneId: String) -> Unit,
     onClearPincodeValidation: () -> Unit,
-    onUpdateProfile: (String, String, String, String, String, Double, Double, String, Boolean, () -> Unit) -> Unit,
+    onUpdateProfile: (String, String, String, String, String, Double, Double, String, Boolean, Boolean?, Boolean?, () -> Unit) -> Unit,
     onVerifyPan: (pan: String, legalName: String) -> Unit,
     onSendAadhaarOtp: (aadhaar: String) -> Unit,
     onVerifyAadhaarOtp: (otp: String) -> Unit,
@@ -1212,9 +1410,23 @@ private fun VendorGrowthHubTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(vendor.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(vendor.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                if (vendor.isPureVeg == true) {
+                                    PureVegBadge()
+                                }
+                            }
                             Text(vendor.specialty, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                text = if (vendor.acceptsPreorders) "Mode: Walk-In + Pre-Order" else "Mode: Walk-In Only",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                         Surface(
                             color = if (vendor.isOpen) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.errorContainer,
@@ -1327,7 +1539,7 @@ private fun VendorGrowthHubTab(
                 ) {
                     Text("Your Tapri Counter QR (Tap to Enlarge)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        "Walk-in customers scan this ISO QR with ChahSamosa to pay via UPI with ChahPass ₹5 off & get instant spoken Voice Soundbox confirmation at just 2% repeat fee!",
+                        "Walk-in customers scan this ISO QR with ChahSamosa to pay via UPI with ChahPass 5% off & get instant spoken Voice Soundbox confirmation at just 2% repeat fee!",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     TokenQrMatrix(
@@ -1396,8 +1608,8 @@ private fun VendorGrowthHubTab(
             onValidatePincode = onValidatePincode,
             onClearPincodeValidation = onClearPincodeValidation,
             onDismiss = { showEditProfileDialog = false },
-            onSave = { name, specialty, address, zoneId, pincode, lat, lng, vpa, isOpen ->
-                onUpdateProfile(name, specialty, address, zoneId, pincode, lat, lng, vpa, isOpen) {
+            onSave = { name, specialty, address, zoneId, pincode, lat, lng, vpa, isOpen, isPureVeg, acceptsPreorders ->
+                onUpdateProfile(name, specialty, address, zoneId, pincode, lat, lng, vpa, isOpen, isPureVeg, acceptsPreorders) {
                     showEditProfileDialog = false
                 }
             },

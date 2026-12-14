@@ -9,7 +9,10 @@ import com.example.domain.model.ActiveSession
 import com.example.domain.model.ApiResult
 import com.example.domain.model.AppRole
 import com.example.domain.model.BootstrapConfig
+import com.example.domain.model.GoogleSignInOutcome
+import com.example.domain.model.PendingGoogleSignup
 import com.example.domain.model.UserSessionProfile
+import com.example.ui.common.AppToastBus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,6 +31,7 @@ data class AppSessionUiState(
     val otpSent: Boolean = false,
     val otpMessage: String? = null,
     val otpIsExistingUser: Boolean = true,
+    val pendingGoogleSignup: PendingGoogleSignup? = null,
     val profileVerifyBusy: Boolean = false,
     val profileVerifyStatus: String? = null,
     val profileVerifyError: String? = null,
@@ -135,8 +139,9 @@ class AppSessionViewModel(
                 }
                 is ApiResult.Error -> {
                     Log.e("ChahAuth", "sendAuthMobileOtp ERROR: status=${res.httpStatus}, code=${res.code}, detail=${res.detail}")
+                    AppToastBus.showError(res.detail)
                     _uiState.update {
-                        it.copy(otpBusy = false, authError = res)
+                        it.copy(otpBusy = false, authError = null)
                     }
                 }
             }
@@ -176,6 +181,7 @@ class AppSessionViewModel(
             ) {
                 is ApiResult.Success -> {
                     Log.d("ChahAuth", "verifyMobileOtpAndSignIn SUCCESS: userId=${res.data.userId}, workspace=${res.data.activeWorkspace}")
+                    AppToastBus.showSuccess("Signed in as ${res.data.fullName}")
                     sessionsFetchedAtMs = 0L
                     profileFetchedAtMs = 0L
                     _uiState.update {
@@ -191,7 +197,8 @@ class AppSessionViewModel(
                 }
                 is ApiResult.Error -> {
                     Log.e("ChahAuth", "verifyMobileOtpAndSignIn ERROR: status=${res.httpStatus}, code=${res.code}, detail=${res.detail}")
-                    _uiState.update { it.copy(isMobileAuthBusy = false, authError = res) }
+                    AppToastBus.showError(res.detail)
+                    _uiState.update { it.copy(isMobileAuthBusy = false, authError = null) }
                 }
             }
         }
@@ -253,25 +260,86 @@ class AppSessionViewModel(
     fun signInWithGoogle(idToken: String, role: AppRole) {
         viewModelScope.launch {
             Log.d("ChahAuth", "ViewModel.signInWithGoogle started: role=$role")
-            _uiState.update { it.copy(isGoogleAuthBusy = true, authError = null) }
-            when (val res = repository.signInWithGoogle(idToken, role)) {
+            _uiState.update { it.copy(isGoogleAuthBusy = true, authError = null, pendingGoogleSignup = null) }
+            when (val res = repository.signInWithGoogle(idToken, role, confirmCreate = false)) {
                 is ApiResult.Success -> {
-                    Log.d("ChahAuth", "ViewModel.signInWithGoogle SUCCESS: userId=${res.data.userId}, workspace=${res.data.activeWorkspace}")
-                    sessionsFetchedAtMs = 0L
-                    profileFetchedAtMs = 0L
-                    _uiState.update { it.copy(isGoogleAuthBusy = false, authError = null) }
-                    refreshBootstrap(forceRefresh = false)
+                    when (val outcome = res.data) {
+                        is GoogleSignInOutcome.SignedIn -> {
+                            Log.d("ChahAuth", "ViewModel.signInWithGoogle SUCCESS: userId=${outcome.profile.userId}, workspace=${outcome.profile.activeWorkspace}")
+                            AppToastBus.showSuccess("Welcome back, ${outcome.profile.fullName}!")
+                            sessionsFetchedAtMs = 0L
+                            profileFetchedAtMs = 0L
+                            _uiState.update { it.copy(isGoogleAuthBusy = false, authError = null, pendingGoogleSignup = null) }
+                            refreshBootstrap(forceRefresh = false)
+                        }
+                        is GoogleSignInOutcome.NeedsSignupConfirmation -> {
+                            Log.d("ChahAuth", "Google sign-in requires new-account name confirmation for ${outcome.pending.email}")
+                            _uiState.update {
+                                it.copy(
+                                    isGoogleAuthBusy = false,
+                                    authError = null,
+                                    pendingGoogleSignup = outcome.pending,
+                                )
+                            }
+                        }
+                    }
                 }
                 is ApiResult.Error -> {
                     Log.e("ChahAuth", "ViewModel.signInWithGoogle ERROR: status=${res.httpStatus}, code=${res.code}, detail=${res.detail}")
-                    _uiState.update { it.copy(isGoogleAuthBusy = false, authError = res) }
+                    AppToastBus.showError(res.detail)
+                    _uiState.update { it.copy(isGoogleAuthBusy = false, authError = null) }
                 }
             }
         }
     }
 
+    fun confirmGoogleAccountCreation(fullName: String) {
+        val pending = _uiState.value.pendingGoogleSignup ?: return
+        val trimmed = fullName.trim()
+        if (trimmed.length < 2) {
+            AppToastBus.showError("Please enter your full name (at least 2 characters).")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isGoogleAuthBusy = true, authError = null) }
+            when (
+                val res = repository.signInWithGoogle(
+                    idToken = pending.idToken,
+                    role = pending.role,
+                    confirmCreate = true,
+                    fullName = trimmed,
+                )
+            ) {
+                is ApiResult.Success -> {
+                    when (val outcome = res.data) {
+                        is GoogleSignInOutcome.SignedIn -> {
+                            AppToastBus.showSuccess("Account created! Welcome, ${outcome.profile.fullName}.")
+                            sessionsFetchedAtMs = 0L
+                            profileFetchedAtMs = 0L
+                            _uiState.update { it.copy(isGoogleAuthBusy = false, pendingGoogleSignup = null, authError = null) }
+                            refreshBootstrap(forceRefresh = false)
+                        }
+                        is GoogleSignInOutcome.NeedsSignupConfirmation -> {
+                            _uiState.update { it.copy(isGoogleAuthBusy = false, pendingGoogleSignup = outcome.pending) }
+                        }
+                    }
+                }
+                is ApiResult.Error -> {
+                    Log.e("ChahAuth", "confirmGoogleAccountCreation ERROR: ${res.code} ${res.detail}")
+                    AppToastBus.showError(res.detail)
+                    _uiState.update { it.copy(isGoogleAuthBusy = false) }
+                }
+            }
+        }
+    }
+
+    fun dismissPendingGoogleSignup() {
+        _uiState.update { it.copy(pendingGoogleSignup = null) }
+    }
+
     fun reportAuthError(code: String, title: String, detail: String) {
-        _uiState.update { it.copy(authError = ApiResult.Error(code = code, title = title, detail = detail)) }
+        Log.w("ChahAuth", "Auth validation/error: code=$code title=$title detail=$detail")
+        AppToastBus.showError(detail)
     }
 
     fun clearAuthError() {

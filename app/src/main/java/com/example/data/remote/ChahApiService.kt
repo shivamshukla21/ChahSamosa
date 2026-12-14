@@ -28,7 +28,7 @@ interface ChahApiService {
     suspend fun signInWithMobileOtp(@Body body: MobileOtpAuthRequestDto): Response<AuthSessionResponseDto>
 
     @POST("api/v1/auth/google")
-    suspend fun signInWithGoogle(@Body body: GoogleAuthRequestDto): Response<AuthSessionResponseDto>
+    suspend fun signInWithGoogle(@Body body: GoogleAuthRequestDto): Response<GoogleAuthResponseDto>
 
     @POST("api/v1/auth/refresh")
     suspend fun refresh(@Body body: RefreshRequestDto): Response<AuthSessionResponseDto>
@@ -62,6 +62,13 @@ interface ChahApiService {
         @Path("zoneId") zoneId: String,
         @Query("pincode") pincode: String? = null,
     ): Response<ZoneVendorsResponseDto>
+
+    @GET("api/v1/zones/{zoneId}/search-items")
+    suspend fun searchZoneItems(
+        @Path("zoneId") zoneId: String,
+        @Query("q") query: String,
+        @Query("pureVeg") pureVeg: String? = null,
+    ): Response<FoodSearchResponseDto>
 
     @GET("api/v1/vendors/{vendorId}/menu")
     suspend fun getVendorMenu(@Path("vendorId") vendorId: String): Response<VendorMenuResponseDto>

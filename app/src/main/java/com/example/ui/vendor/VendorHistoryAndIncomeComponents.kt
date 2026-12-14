@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.MenuItem
@@ -48,6 +49,7 @@ import com.example.domain.model.VendorHistoryData
 import com.example.domain.model.VendorHistoryOrder
 import com.example.domain.model.formatRupees
 import com.example.ui.common.EmptyStateCard
+import com.example.ui.common.RotatingRefreshIconButton
 import com.example.ui.theme.CurrencyMonoStyle
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -55,7 +57,7 @@ import java.util.Locale
 import java.util.TimeZone
 
 /**
- * Rush-hour 1-tap Low Stock Alert Strip right inside the Live Queue screen
+ * 1-tap Low Stock Alert Strip right inside the Live Queue screen
  * so vendors can restock (+20) or mark Sold Out without switching tabs.
  */
 @Composable
@@ -167,9 +169,11 @@ fun VendorDailyTransactionsSection(
                         )
                     }
                 }
-                IconButton(onClick = onRefresh) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh history")
-                }
+                RotatingRefreshIconButton(
+                    isRefreshing = isLoading,
+                    onClick = onRefresh,
+                    contentDescription = "Refresh history",
+                )
             }
 
             if (availableDates.isNotEmpty()) {
@@ -248,6 +252,7 @@ private fun VendorHistoryOrderCard(order: VendorHistoryOrder) {
             fmt.format(Date(order.createdAt))
         }
     }
+    val isCancelled = order.status == "CANCELLED"
     val statusColor = when (order.status) {
         "SERVED" -> MaterialTheme.colorScheme.tertiary
         "CANCELLED" -> MaterialTheme.colorScheme.error
@@ -275,14 +280,14 @@ private fun VendorHistoryOrderCard(order: VendorHistoryOrder) {
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "$timeText • ${order.orderMode}",
+                        text = "$timeText • ${if (order.orderMode == "PREORDER") "Pre-Order" else "Walk-In"}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Surface(color = statusColor.copy(alpha = 0.14f), shape = CircleShape) {
                     Text(
-                        text = order.status,
+                        text = if (isCancelled) "ORDER CANCELLED" else order.status,
                         style = MaterialTheme.typography.labelSmall,
                         color = statusColor,
                         fontWeight = FontWeight.Bold,
@@ -309,6 +314,8 @@ private fun VendorHistoryOrderCard(order: VendorHistoryOrder) {
                         Text(
                             text = formatRupees(line.lineTotalPaise),
                             style = MaterialTheme.typography.labelSmall,
+                            textDecoration = if (isCancelled) TextDecoration.LineThrough else TextDecoration.None,
+                            color = if (isCancelled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             softWrap = false,
                         )
@@ -326,12 +333,13 @@ private fun VendorHistoryOrderCard(order: VendorHistoryOrder) {
                     text = "Gross ${formatRupees(order.grossPaise)} • Fee -${formatRupees(order.commissionPaise + order.gstPaise)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textDecoration = if (isCancelled) TextDecoration.LineThrough else TextDecoration.None,
                     modifier = Modifier.weight(1f).padding(end = 8.dp),
                 )
                 Text(
-                    text = if (order.status == "CANCELLED") "Refunded" else "Net ${formatRupees(order.vendorNetPayablePaise)}",
+                    text = if (isCancelled) "Net ₹0" else "Net ${formatRupees(order.vendorNetPayablePaise)}",
                     style = CurrencyMonoStyle,
-                    color = if (order.status == "CANCELLED") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+                    color = if (isCancelled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.tertiary,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     softWrap = false,
@@ -374,9 +382,11 @@ fun VendorProfileIncomeSection(
                         Text("Lifetime total + daily EOD net earnings", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                IconButton(onClick = onRefresh) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh income")
-                }
+                RotatingRefreshIconButton(
+                    isRefreshing = isLoading,
+                    onClick = onRefresh,
+                    contentDescription = "Refresh income",
+                )
             }
 
             if (isLoading && historyData == null) {

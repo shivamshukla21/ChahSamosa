@@ -5,10 +5,22 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.core.net.toUri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -22,9 +34,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Refresh
@@ -36,11 +51,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +65,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -78,6 +101,176 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
+
+enum class AppToastType { SUCCESS, ERROR }
+
+data class AppToastMessage(
+    val id: Long = System.currentTimeMillis(),
+    val text: String,
+    val type: AppToastType,
+)
+
+object AppToastBus {
+    private val _currentToast = MutableStateFlow<AppToastMessage?>(null)
+    val currentToast: StateFlow<AppToastMessage?> = _currentToast.asStateFlow()
+
+    fun showSuccess(message: String) {
+        val clean = message.trim()
+        if (clean.isNotEmpty()) {
+            _currentToast.value = AppToastMessage(id = System.nanoTime(), text = clean, type = AppToastType.SUCCESS)
+        }
+    }
+
+    fun showError(message: String) {
+        val clean = message.trim()
+        if (clean.isNotEmpty()) {
+            _currentToast.value = AppToastMessage(id = System.nanoTime(), text = clean, type = AppToastType.ERROR)
+        }
+    }
+
+    fun dismiss() {
+        _currentToast.value = null
+    }
+}
+
+@Composable
+fun AppToastHost(modifier: Modifier = Modifier) {
+    val toast by AppToastBus.currentToast.collectAsStateWithLifecycle()
+
+    LaunchedEffect(toast?.id) {
+        if (toast != null) {
+            delay(3800L)
+            AppToastBus.dismiss()
+        }
+    }
+
+    AnimatedVisibility(
+        visible = toast != null,
+        enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(tween(180)),
+        exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(tween(180)),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        val current = toast ?: return@AnimatedVisibility
+        val isSuccess = current.type == AppToastType.SUCCESS
+        val bgColor = if (isSuccess) Color(0xFF1B7A3E) else Color(0xFFC62828)
+        Surface(
+            color = bgColor,
+            contentColor = Color.White,
+            shape = RoundedCornerShape(14.dp),
+            shadowElevation = 6.dp,
+            modifier = Modifier
+                .widthIn(max = 520.dp)
+                .fillMaxWidth()
+                .testTag(if (isSuccess) "toast_success_banner" else "toast_error_banner"),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = if (isSuccess) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                    contentDescription = if (isSuccess) "Success" else "Error",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    text = current.text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = { AppToastBus.dismiss() },
+                    modifier = Modifier.testTag("toast_dismiss_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss notification",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RotatingRefreshIconButton(
+    isRefreshing: Boolean,
+    onClick: () -> Unit,
+    contentDescription: String = "Refresh",
+    modifier: Modifier = Modifier,
+) {
+    val rotation = if (isRefreshing) {
+        val infiniteTransition = rememberInfiniteTransition(label = "refresh_spin")
+        infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 750, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "refresh_angle",
+        ).value
+    } else {
+        0f
+    }
+
+    IconButton(
+        onClick = onClick,
+        enabled = !isRefreshing,
+        modifier = modifier,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Refresh,
+            contentDescription = contentDescription,
+            modifier = Modifier.rotate(rotation),
+        )
+    }
+}
+
+@Composable
+fun PureVegBadge(modifier: Modifier = Modifier) {
+    Surface(
+        color = Color(0xFFE8F5E9),
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(1.dp, Color(0xFF2E7D32).copy(alpha = 0.45f)),
+        modifier = modifier.testTag("pure_veg_badge"),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .border(1.dp, Color(0xFF1B7A3E), RoundedCornerShape(2.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF1B7A3E)),
+                )
+            }
+            Text(
+                text = "Pure Veg",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF1B7A3E),
+            )
+        }
+    }
+}
 
 @Composable
 fun BackendStatusBanner(

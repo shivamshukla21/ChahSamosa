@@ -22,7 +22,6 @@ import androidx.compose.material.icons.rounded.CardMembership
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.LocalFireDepartment
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stars
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material3.Button
@@ -31,7 +30,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -49,6 +47,7 @@ import com.example.R
 import com.example.domain.model.formatRupees
 import com.example.ui.common.EmptyStateCard
 import com.example.ui.common.ProblemErrorCard
+import com.example.ui.common.RotatingRefreshIconButton
 import com.example.ui.theme.CurrencyMonoStyle
 import com.example.ui.theme.TokenDisplayStyle
 import com.example.ui.viewmodel.CustomerUiState
@@ -81,17 +80,20 @@ fun CustomerWalletAndRankScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text("ChahPass & Zone Ranks", style = MaterialTheme.typography.headlineMedium)
                     Text(
-                        "Direct UPI rewards • Zero cash-wallet lock-in",
+                        "1 ChahCoin = ${formatRupees(state.chahCoinValuePaise)} • Direct UPI rewards",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                IconButton(onClick = onRefresh, modifier = Modifier.testTag("wallet_refresh_button")) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.cd_refresh))
-                }
+                RotatingRefreshIconButton(
+                    isRefreshing = state.walletLoading,
+                    onClick = onRefresh,
+                    contentDescription = stringResource(R.string.cd_refresh),
+                    modifier = Modifier.testTag("wallet_refresh_button"),
+                )
             }
         }
 
@@ -140,9 +142,9 @@ fun CustomerWalletAndRankScreen(
                     )
                     Text(
                         text = if (passActive && expiryLabel != null) {
-                            "Active until $expiryLabel • Auto 5% OFF on every order ≥ ₹25 (cap ₹15) + redeem up to 20% of left ChahCoins (${formatRupees(state.chahCoinValuePaise)}/coin)."
+                            "Active until $expiryLabel • 5% instant OFF on ≥ ₹25 (cap ₹15) + 1 ChahCoin (${formatRupees(state.chahCoinValuePaise)}) per ₹50 + redeem up to 20% of coin balance."
                         } else {
-                            "Get 5% instant OFF on every order ≥ ₹25 (cap ₹15) across all Delhi NCR tapris + ${state.chahPassBonusCoins} instant bonus ChahCoins!"
+                            "Get 5% instant OFF on orders ≥ ₹25 (cap ₹15) + ${state.chahPassBonusCoins} instant ChahCoins (${formatRupees(state.chahPassBonusCoins * state.chahCoinValuePaise)})! Non-pass orders earn 50p off on ₹25–₹49, 1 ChahCoin on ₹50–₹74, and BOTH on ≥ ₹75."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFFDF7F0),
@@ -179,7 +181,7 @@ fun CustomerWalletAndRankScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Rounded.LocalFireDepartment, contentDescription = null, tint = Color(0xFFF6B95E), modifier = Modifier.size(14.dp))
                                     Spacer(Modifier.width(3.dp))
-                                    Text("Tapri Streak", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFDF7F0))
+                                    Text("Tapri Visits", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFDF7F0))
                                 }
                                 Text("${state.wallet.streakCount} visits", style = MaterialTheme.typography.titleSmall, color = Color.White)
                             }
@@ -235,7 +237,7 @@ fun CustomerWalletAndRankScreen(
                     )
                 }
                 Text(
-                    "Scoring: 5 pts per ₹10 spent (min 2 pts) + 2 streak pts on every paid order",
+                    "Every paid order (even < ₹25) earns ChahSamrat points • Monthly Top 10 win ChahCoins (#1: 50, #2: 30, #3: 20, #4–10: 10)",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -246,7 +248,7 @@ fun CustomerWalletAndRankScreen(
             item {
                 EmptyStateCard(
                     title = "Be the First ChahSamrat This Month",
-                    subtitle = "Every paid UPI order earns 5 pts per ₹10 spent + 2 streak pts toward monthly rewards.",
+                    subtitle = "Every paid UPI order (including ₹10–₹24 orders) earns ChahSamrat points toward monthly ChahCoin rewards.",
                 )
             }
         } else {
@@ -273,7 +275,7 @@ fun CustomerWalletAndRankScreen(
                             Column {
                                 Text(entry.displayName, style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    "${entry.verifiedOrders} orders • ${entry.streakDays}d streak",
+                                    "${entry.verifiedOrders} orders • ${entry.streakDays} visits",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -293,7 +295,7 @@ fun CustomerWalletAndRankScreen(
                     Text("Golden Kulhad Tapris (Top Vendors)", style = MaterialTheme.typography.titleMedium)
                 }
                 Text(
-                    "Scoring: 10 base + Hygiene bonus + Food Rating bonus per verified order",
+                    "Scoring: 10 base + Hygiene bonus + Freshness & Food Rating bonus per verified order",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -332,7 +334,7 @@ fun CustomerWalletAndRankScreen(
             item {
                 EmptyStateCard(
                     title = "No ChahCoins Activity Yet",
-                    subtitle = "Activate ChahPass (₹99/month) or place UPI orders at nearby tapris to earn and redeem ChahCoins.",
+                    subtitle = "Activate ChahPass (₹99/month) or place UPI orders ≥ ₹50 at nearby tapris to earn and redeem ChahCoins.",
                 )
             }
         } else {

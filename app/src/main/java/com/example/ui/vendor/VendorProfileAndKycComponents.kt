@@ -130,6 +130,8 @@ fun VendorTapriProfileForm(
         lng: Double,
         payoutVpa: String,
         isOpen: Boolean,
+        isPureVeg: Boolean,
+        acceptsPreorders: Boolean,
     ) -> Unit,
 ) {
     val locationLocked = initialVendor != null && activeOrderCount > 0
@@ -147,6 +149,8 @@ fun VendorTapriProfileForm(
     }
     var pincode by rememberSaveable(initialVendor?.id) { mutableStateOf(initialVendor?.pincode.orEmpty()) }
     var isOpen by rememberSaveable(initialVendor?.id) { mutableStateOf(initialVendor?.isOpen ?: true) }
+    var isPureVegChoice by rememberSaveable(initialVendor?.id) { mutableStateOf(initialVendor?.isPureVeg) }
+    var acceptsPreorders by rememberSaveable(initialVendor?.id) { mutableStateOf(initialVendor?.acceptsPreorders ?: true) }
 
     var lat by rememberSaveable(initialVendor?.id) {
         mutableStateOf(initialVendor?.lat?.takeIf { it != 0.0 })
@@ -222,6 +226,7 @@ fun VendorTapriProfileForm(
         address.trim().length >= 4 &&
         pincode.length == 6 &&
         payoutVpa.contains("@") &&
+        isPureVegChoice != null &&
         hasValidNcrCoords
 
     Card(
@@ -490,6 +495,61 @@ fun VendorTapriProfileForm(
                 modifier = Modifier.fillMaxWidth().testTag("vendor_profile_vpa"),
             )
 
+            // Mandatory Pure Veg Selection
+            Text(
+                text = "4. Pure Veg Counter? (Mandatory)",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = isPureVegChoice == true,
+                    onClick = { isPureVegChoice = true },
+                    label = { Text("Pure Veg (Yes)", maxLines = 1, softWrap = false) },
+                    modifier = Modifier.weight(1f).testTag("vendor_form_pure_veg_yes"),
+                )
+                FilterChip(
+                    selected = isPureVegChoice == false,
+                    onClick = { isPureVegChoice = false },
+                    label = { Text("No (Veg + Non-Veg/Egg)", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
+                    modifier = Modifier.weight(1f).testTag("vendor_form_pure_veg_no"),
+                )
+            }
+            if (isPureVegChoice == null) {
+                Text(
+                    text = "Required: choose Yes or No before launching or accepting orders.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            // Order Preference Toggle (Both or Walk-In Only — never Pre-Order Only)
+            Text(
+                text = "5. Order Preference",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = acceptsPreorders,
+                    onClick = { acceptsPreorders = true },
+                    label = { Text("Walk-In + Pre-Order", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) },
+                    modifier = Modifier.weight(1f).testTag("vendor_form_mode_both"),
+                )
+                FilterChip(
+                    selected = !acceptsPreorders,
+                    onClick = { acceptsPreorders = false },
+                    label = { Text("Walk-In Only", maxLines = 1, softWrap = false) },
+                    modifier = Modifier.weight(1f).testTag("vendor_form_mode_walkin"),
+                )
+            }
+
             if (initialVendor != null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -523,8 +583,21 @@ fun VendorTapriProfileForm(
 
             Button(
                 onClick = {
-                    if (currentLat != null && currentLng != null) {
-                        onSubmit(tapriName, specialty, address, selectedZoneId, pincode, currentLat, currentLng, payoutVpa, isOpen)
+                    val pureVeg = isPureVegChoice
+                    if (currentLat != null && currentLng != null && pureVeg != null) {
+                        onSubmit(
+                            tapriName,
+                            specialty,
+                            address,
+                            selectedZoneId,
+                            pincode,
+                            currentLat,
+                            currentLng,
+                            payoutVpa,
+                            isOpen,
+                            pureVeg,
+                            acceptsPreorders,
+                        )
                     }
                 },
                 enabled = canSubmit,
@@ -563,6 +636,8 @@ fun VendorEditProfileDialog(
         lng: Double,
         payoutVpa: String,
         isOpen: Boolean,
+        isPureVeg: Boolean,
+        acceptsPreorders: Boolean,
     ) -> Unit,
 ) {
     Dialog(
@@ -1019,7 +1094,16 @@ private fun compressBannerImageToBase64(context: Context, uri: Uri): String? = r
 fun MenuItemEditorDialog(
     initialItem: MenuItem? = null,
     onDismiss: () -> Unit,
-    onSave: (name: String, category: String, desc: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean) -> Unit,
+    onSave: (
+        name: String,
+        category: String,
+        desc: String,
+        priceRupees: Int,
+        stockQty: Int,
+        defaultDailyQty: Int,
+        isCombo: Boolean,
+        isAutoStock: Boolean,
+    ) -> Unit,
 ) {
     var name by remember(initialItem?.id) { mutableStateOf(initialItem?.name.orEmpty()) }
     var description by remember(initialItem?.id) { mutableStateOf(initialItem?.description.orEmpty()) }
@@ -1034,6 +1118,7 @@ fun MenuItemEditorDialog(
     }
     var category by remember(initialItem?.id) { mutableStateOf(initialItem?.category ?: "Kulhad Chai") }
     var isCombo by remember(initialItem?.id) { mutableStateOf(initialItem?.isCombo ?: false) }
+    var isAutoStock by remember(initialItem?.id) { mutableStateOf(initialItem?.isAutoStock ?: false) }
 
     val categories = listOf("Kulhad Chai", "Hot Samosa", "Snacks", "Combos", "Other")
     val priceRupees = priceText.toIntOrNull() ?: 0
@@ -1044,7 +1129,10 @@ fun MenuItemEditorDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (initialItem == null) "Save to Daily Master Menu" else "Edit Menu Item") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -1074,22 +1162,44 @@ fun MenuItemEditorDialog(
                         modifier = Modifier.weight(1f),
                     )
                     OutlinedTextField(
-                        value = stockText,
-                        onValueChange = { stockText = it.filter(Char::isDigit).take(4) },
+                        value = if (isAutoStock) "Auto" else stockText,
+                        onValueChange = { if (!isAutoStock) stockText = it.filter(Char::isDigit).take(4) },
+                        enabled = !isAutoStock,
                         label = { Text("Today Qty", maxLines = 1) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
                 }
-                OutlinedTextField(
-                    value = defaultDailyText,
-                    onValueChange = { defaultDailyText = it.filter(Char::isDigit).take(4) },
-                    label = { Text("Saved Daily Default Qty (for 1-Tap Open All)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                )
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto (Always Available)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Made fresh continuously — no stock count deduction",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = isAutoStock,
+                        onCheckedChange = { isAutoStock = it },
+                        modifier = Modifier.testTag("menu_item_auto_stock_switch"),
+                    )
+                }
+                if (!isAutoStock) {
+                    OutlinedTextField(
+                        value = defaultDailyText,
+                        onValueChange = { defaultDailyText = it.filter(Char::isDigit).take(4) },
+                        label = { Text("Saved Daily Default Qty (for 1-Tap Open All)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 OutlinedTextField(
                     value = description,
                     onValueChange = { description = it },
@@ -1104,7 +1214,7 @@ fun MenuItemEditorDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(name, category, description, priceRupees, stockQty, defaultDailyQty, isCombo) },
+                onClick = { onSave(name, category, description, priceRupees, stockQty, defaultDailyQty, isCombo, isAutoStock) },
                 enabled = name.trim().length >= 2 && priceRupees in 5..1000,
             ) { Text(if (initialItem == null) "Save Item" else "Save Changes", maxLines = 1, softWrap = false) }
         },

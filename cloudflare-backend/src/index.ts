@@ -598,10 +598,26 @@ app.post('/api/v1/auth/google', rateLimitMiddleware(25, 'auth_google'), async (c
     .bind(email, primaryRole, primaryRole)
     .first<DbUserRow>();
 
+  const confirmCreate = Boolean(body.confirmCreate);
+  const requestedName = String(body.fullName ?? '').trim().slice(0, 80);
+
   if (!user) {
+    const suggestedName = (info.name?.trim() || email.split('@')[0]).slice(0, 80);
+    if (!confirmCreate) {
+      return c.json(
+        {
+          requiresSignupConfirmation: true,
+          suggestedName,
+          email,
+          role: primaryRole,
+        },
+        200,
+      );
+    }
+
     const roles: AppRole[] = [primaryRole];
     const userId = `usr_${crypto.randomUUID().slice(0, 12)}`;
-    const fullName = (info.name?.trim() || email.split('@')[0]).slice(0, 80);
+    const fullName = (requestedName.length >= 2 ? requestedName : suggestedName).slice(0, 80);
     const now = Date.now();
     const randomPassHash = await hashPassword(generateOpaqueToken(24));
 
@@ -949,7 +965,7 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
   const vendorsStmt = selectedPincode
     ? c.env.DB.prepare(
         `SELECT v.*,
-                (SELECT COALESCE(SUM(m.stock_qty), 0) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_available = 1 AND m.is_available_today = 1) AS total_live_stock,
+                (SELECT COALESCE(SUM(CASE WHEN m.is_auto_stock = 1 THEN 99 ELSE m.stock_qty END), 0) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_available = 1 AND m.is_available_today = 1) AS total_live_stock,
                 (SELECT COUNT(*) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_combo = 1 AND m.is_available = 1 AND m.is_available_today = 1) AS combo_count
          FROM vendors v
          WHERE v.zone_id = ? AND v.pincode = ?
@@ -960,7 +976,7 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
       ).bind(zoneId, selectedPincode, now)
     : c.env.DB.prepare(
         `SELECT v.*,
-                (SELECT COALESCE(SUM(m.stock_qty), 0) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_available = 1 AND m.is_available_today = 1) AS total_live_stock,
+                (SELECT COALESCE(SUM(CASE WHEN m.is_auto_stock = 1 THEN 99 ELSE m.stock_qty END), 0) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_available = 1 AND m.is_available_today = 1) AS total_live_stock,
                 (SELECT COUNT(*) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_combo = 1 AND m.is_available = 1 AND m.is_available_today = 1) AS combo_count
          FROM vendors v
          WHERE v.zone_id = ?
@@ -1002,6 +1018,40 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
   });
   await c.env.CACHE_KV.put(kvKey, payload, { expirationTtl: 60 });
   return new Response(payload, { headers: { 'Content-Type': 'application/json', 'X-Cache': 'MISS' } });
+});
+
+// Global Food Item Search across nearby vendors in a zone (supports fuzzy substrings + Pure Veg filter)
+app.get('/api/v1/zones/:zoneId/search-items', rateLimitMiddleware(120, 'discovery'), async (c) => {
+  const zoneId = c.req.param('zoneId');
+  const q = String(c.req.query('q') ?? '').trim().slice(0, 60);
+  const pureVegOnly = c.req.query('pureVeg') === '1' || c.req.query('pureVeg') === 'true';
+  if (q.length < 1) {
+    return c.json({ query: q, results: [] });
+  }
+  const like = `%${q.toLowerCase()}%`;
+  const rows = await c.env.DB.prepare(
+    `SELECT m.id AS item_id, m.vendor_id, m.name AS item_name, m.category, m.price_paise,
+            m.stock_qty, m.is_auto_stock, m.is_combo,
+            v.name AS vendor_name, v.address AS vendor_address, v.pincode, v.locality_name,
+            v.lat, v.lng, v.is_open, v.is_pure_veg, v.accepts_preorders, v.rating, v.hygiene_score
+     FROM menu_items m
+     JOIN vendors v ON v.id = m.vendor_id
+     WHERE v.zone_id = ?
+       AND m.is_available = 1
+       AND m.is_available_today = 1
+       AND (m.is_auto_stock = 1 OR m.stock_qty > 0)
+       AND (LOWER(m.name) LIKE ? OR LOWER(m.category) LIKE ? OR LOWER(m.description) LIKE ? OR LOWER(v.name) LIKE ?)
+       ${pureVegOnly ? 'AND v.is_pure_veg = 1' : ''}
+     ORDER BY v.is_open DESC,
+              (CASE WHEN LOWER(m.name) LIKE ? THEN 0 ELSE 1 END) ASC,
+              v.rating DESC,
+              m.price_paise ASC
+     LIMIT 35`,
+  )
+    .bind(zoneId, like, like, like, like, `${q.toLowerCase()}%`)
+    .all();
+
+  return c.json({ query: q, results: rows.results ?? [] });
 });
 
 // Public Cacheable Vendor Food Banner Image
@@ -1254,40 +1304,43 @@ app.post('/api/v1/orders/:orderId/rate', authGuardMiddleware, async (c) => {
     throw new AppHttpError(409, 'ALREADY_RATED', 'Already Rated', 'You have already rated this order.');
   }
 
+  const freshnessScore = Math.max(0, Math.min(100, Math.round(Number(body.freshnessScore ?? 85))));
   const now = Date.now();
   const ratingId = `rtg_${crypto.randomUUID().slice(0, 12)}`;
   await c.env.DB.batch([
     c.env.DB.prepare(
-      `INSERT INTO order_ratings (id, order_id, vendor_id, customer_id, food_rating, hygiene_score, review_note, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(ratingId, order.id, order.vendor_id, auth.sub, foodRating, hygieneScore, reviewNote || null, now),
+      `INSERT INTO order_ratings (id, order_id, vendor_id, customer_id, food_rating, hygiene_score, freshness_score, review_note, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(ratingId, order.id, order.vendor_id, auth.sub, foodRating, hygieneScore, freshnessScore, reviewNote || null, now),
     c.env.DB.prepare(
-      `UPDATE orders SET food_rating = ?, hygiene_rating = ?, rated_at = ?, updated_at = ? WHERE id = ?`,
-    ).bind(foodRating, hygieneScore, now, now, order.id),
+      `UPDATE orders SET food_rating = ?, hygiene_rating = ?, freshness_rating = ?, rated_at = ?, updated_at = ? WHERE id = ?`,
+    ).bind(foodRating, hygieneScore, freshnessScore, now, now, order.id),
   ]);
 
   const agg = await c.env.DB.prepare(
     `SELECT ROUND(AVG(food_rating), 2) AS avg_rating,
             ROUND(AVG(hygiene_score)) AS avg_hygiene,
+            ROUND(AVG(freshness_score)) AS avg_freshness,
             COUNT(*) AS rating_count
      FROM order_ratings
      WHERE vendor_id = ?`,
   )
     .bind(order.vendor_id)
-    .first<{ avg_rating: number; avg_hygiene: number; rating_count: number }>();
+    .first<{ avg_rating: number; avg_hygiene: number; avg_freshness: number; rating_count: number }>();
 
   const newAvgRating = Number(agg?.avg_rating ?? foodRating);
   const newAvgHygiene = Math.max(0, Math.min(100, Math.round(Number(agg?.avg_hygiene ?? hygieneScore))));
+  const newAvgFreshness = Math.max(0, Math.min(100, Math.round(Number(agg?.avg_freshness ?? freshnessScore))));
   const newRatingCount = Number(agg?.rating_count ?? 1);
 
   const monthKey = getIstMonthKey(now);
   await c.env.DB.batch([
     c.env.DB.prepare(
-      `UPDATE vendors SET rating = ?, hygiene_score = ?, rating_count = ? WHERE id = ?`,
-    ).bind(newAvgRating, newAvgHygiene, newRatingCount, order.vendor_id),
+      `UPDATE vendors SET rating = ?, hygiene_score = ?, avg_freshness_score = ?, rating_count = ? WHERE id = ?`,
+    ).bind(newAvgRating, newAvgHygiene, newAvgFreshness, newRatingCount, order.vendor_id),
     c.env.DB.prepare(
-      `UPDATE monthly_vendor_scores SET hygiene_score = ? WHERE month_key = ? AND vendor_id = ?`,
-    ).bind(newAvgHygiene, monthKey, order.vendor_id),
+      `UPDATE monthly_vendor_scores SET hygiene_score = ?, freshness_sla_pct = ? WHERE month_key = ? AND vendor_id = ?`,
+    ).bind(newAvgHygiene, newAvgFreshness, monthKey, order.vendor_id),
   ]);
 
   c.executionCtx.waitUntil(
@@ -1304,8 +1357,10 @@ app.post('/api/v1/orders/:orderId/rate', authGuardMiddleware, async (c) => {
     vendorId: order.vendor_id,
     foodRating,
     hygieneScore,
+    freshnessScore,
     vendorAvgRating: newAvgRating,
     vendorAvgHygiene: newAvgHygiene,
+    vendorAvgFreshness: newAvgFreshness,
     vendorRatingCount: newRatingCount,
   });
 });
@@ -1396,7 +1451,31 @@ app.get('/api/v1/orders/me', authGuardMiddleware, async (c) => {
     .bind(auth.sub)
     .all();
 
-  const orders = ordersRes.results ?? [];
+  const rawOrders = (ordersRes.results ?? []) as Array<Record<string, unknown>>;
+  const orderIds = rawOrders.map((o) => String(o.id ?? '')).filter(Boolean);
+  const itemsByOrder = new Map<string, Array<Record<string, unknown>>>();
+
+  if (orderIds.length > 0) {
+    const placeholders = orderIds.map(() => '?').join(',');
+    const itemRows = await c.env.DB.prepare(
+      `SELECT order_id, menu_item_id, item_name, qty, unit_price_paise, line_total_paise
+       FROM order_items
+       WHERE order_id IN (${placeholders})`,
+    )
+      .bind(...orderIds)
+      .all<Record<string, unknown>>();
+    for (const row of itemRows.results ?? []) {
+      const oid = String(row.order_id ?? '');
+      const list = itemsByOrder.get(oid) ?? [];
+      list.push(row);
+      itemsByOrder.set(oid, list);
+    }
+  }
+
+  const orders = rawOrders.map((o) => ({
+    ...o,
+    items: itemsByOrder.get(String(o.id ?? '')) ?? [],
+  }));
   return c.json({ orders });
 });
 
@@ -1500,9 +1579,32 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
       .first<Record<string, unknown>>(),
   ]);
 
+  const queueRows = (queueRes.results ?? []) as Array<Record<string, unknown>>;
+  const queueItemsMap = new Map<string, Array<Record<string, unknown>>>();
+  if (queueRows.length > 0) {
+    const qIds = queueRows.map((o) => String(o.id));
+    const qPlaceholders = qIds.map(() => '?').join(',');
+    const qItemsRes = await c.env.DB.prepare(
+      `SELECT order_id, menu_item_id, item_name, qty, unit_price_paise, line_total_paise
+       FROM order_items WHERE order_id IN (${qPlaceholders})`,
+    )
+      .bind(...qIds)
+      .all();
+    for (const row of (qItemsRes.results ?? []) as Array<Record<string, unknown>>) {
+      const oid = String(row.order_id);
+      const list = queueItemsMap.get(oid) ?? [];
+      list.push(row);
+      queueItemsMap.set(oid, list);
+    }
+  }
+  const enrichedQueue = queueRows.map((o) => ({
+    ...o,
+    items: queueItemsMap.get(String(o.id)) ?? [],
+  }));
+
   return c.json({
     vendor,
-    queue: queueRes.results ?? [],
+    queue: enrichedQueue,
     menuItems: menuRes.results ?? [],
     todaySettlement: todayLedgerRes,
     pendingHoldPaise: Number(pendingHoldRes?.pending_hold_paise ?? 0),
@@ -1688,6 +1790,12 @@ app.post('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', 'O
     throw new AppHttpError(400, 'INVALID_ZONE', 'Invalid Delhi NCR Zone', 'Selected zone is not serviceable in Phase 1.');
   }
 
+  if (body.isPureVeg === undefined || body.isPureVeg === null) {
+    throw new AppHttpError(400, 'PURE_VEG_REQUIRED', 'Dietary Type Required', 'Select Pure Veg (Yes or No) before opening your Tapri counter.');
+  }
+  const isPureVeg = Boolean(body.isPureVeg) ? 1 : 0;
+  const acceptsPreorders = body.acceptsPreorders !== undefined ? (Boolean(body.acceptsPreorders) ? 1 : 0) : 1;
+
   const vendorId = `vnd_${crypto.randomUUID().slice(0, 12)}`;
   const now = Date.now();
   await c.env.DB.batch([
@@ -1698,8 +1806,8 @@ app.post('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', 'O
     ).bind(validatedPincode.pincode, zone.id, validatedPincode.localityName, validatedPincode.district, now),
     c.env.DB.prepare(
       `INSERT INTO vendors
-       (id, owner_user_id, owner_phone_hash, zone_id, pincode, locality_name, name, specialty, address, lat, lng, is_open, rating, hygiene_score, payout_vpa, kyc_status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 4.8, 95, ?, 'NOT_SUBMITTED', ?)`,
+       (id, owner_user_id, owner_phone_hash, zone_id, pincode, locality_name, name, specialty, address, lat, lng, is_open, is_pure_veg, accepts_preorders, rating, hygiene_score, avg_freshness_score, payout_vpa, kyc_status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 4.8, 95, 92, ?, 'NOT_SUBMITTED', ?)`,
     ).bind(
       vendorId,
       auth.sub,
@@ -1712,6 +1820,8 @@ app.post('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', 'O
       address.slice(0, 160),
       lat,
       lng,
+      isPureVeg,
+      acceptsPreorders,
       payoutVpa.slice(0, 80),
       now,
     ),
@@ -1810,6 +1920,25 @@ app.patch('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', '
     }
   }
 
+  const isPureVeg =
+    body.isPureVeg !== undefined && body.isPureVeg !== null
+      ? Boolean(body.isPureVeg)
+        ? 1
+        : 0
+      : (existing as Record<string, unknown>).is_pure_veg !== undefined && (existing as Record<string, unknown>).is_pure_veg !== null
+        ? Number((existing as Record<string, unknown>).is_pure_veg)
+        : null;
+  const acceptsPreorders =
+    body.acceptsPreorders !== undefined
+      ? Boolean(body.acceptsPreorders)
+        ? 1
+        : 0
+      : Number((existing as Record<string, unknown>).accepts_preorders ?? 1);
+
+  if (isOpen === 1 && isPureVeg === null) {
+    throw new AppHttpError(400, 'PURE_VEG_REQUIRED', 'Select Pure Veg (Yes/No)', 'Please select Pure Veg (Yes or No) before accepting orders.');
+  }
+
   const now = Date.now();
   await c.env.DB.batch([
     c.env.DB.prepare(
@@ -1819,7 +1948,7 @@ app.patch('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', '
     c.env.DB.prepare(
       `UPDATE vendors
        SET name = ?, specialty = ?, address = ?, zone_id = ?, pincode = ?, locality_name = ?,
-           lat = ?, lng = ?, payout_vpa = ?, is_open = ?
+           lat = ?, lng = ?, payout_vpa = ?, is_open = ?, is_pure_veg = ?, accepts_preorders = ?
        WHERE id = ? AND owner_user_id = ?`,
     ).bind(
       name.slice(0, 80),
@@ -1832,6 +1961,8 @@ app.patch('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', '
       lng,
       payoutVpa.slice(0, 80),
       isOpen,
+      isPureVeg,
+      acceptsPreorders,
       existing.id,
       auth.sub,
     ),
@@ -1854,23 +1985,40 @@ app.patch('/api/v1/vendor/profile', authGuardMiddleware, requireRole('VENDOR', '
     pincode: validatedPincode.pincode,
     localityName: validatedPincode.localityName,
     isOpen: isOpen === 1,
+    isPureVeg: isPureVeg === null ? null : isPureVeg === 1,
+    acceptsPreorders: acceptsPreorders === 1,
   });
 });
 
-// Fast 1-Tap Vendor Accepting Orders / Tea Break Switch (No profile validation overhead)
+// Fast 1-Tap Vendor Accepting Orders / Pre-Orders / Pure Veg Switch (No profile validation overhead)
 app.patch('/api/v1/vendor/status', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
   const auth = c.get('auth')!;
-  const body = (await c.req.json()) as { isOpen?: boolean };
-  const isOpen = body.isOpen ? 1 : 0;
+  const body = (await c.req.json()) as { isOpen?: boolean; acceptsPreorders?: boolean; isPureVeg?: boolean };
 
-  const existing = await c.env.DB.prepare(`SELECT id, zone_id, pincode FROM vendors WHERE owner_user_id = ? LIMIT 1`)
+  const existing = await c.env.DB.prepare(
+    `SELECT id, zone_id, pincode, is_open, accepts_preorders, is_pure_veg FROM vendors WHERE owner_user_id = ? LIMIT 1`,
+  )
     .bind(auth.sub)
-    .first<{ id: string; zone_id: string; pincode: string }>();
+    .first<{ id: string; zone_id: string; pincode: string; is_open: number; accepts_preorders: number; is_pure_veg: number | null }>();
   if (!existing) {
     throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first.');
   }
 
-  await c.env.DB.prepare(`UPDATE vendors SET is_open = ? WHERE id = ?`).bind(isOpen, existing.id).run();
+  const nextIsOpen = body.isOpen !== undefined ? (body.isOpen ? 1 : 0) : existing.is_open;
+  const nextAcceptsPreorders =
+    body.acceptsPreorders !== undefined ? (body.acceptsPreorders ? 1 : 0) : Number(existing.accepts_preorders ?? 1);
+  const nextIsPureVeg =
+    body.isPureVeg !== undefined ? (body.isPureVeg ? 1 : 0) : existing.is_pure_veg;
+
+  if (nextIsOpen === 1 && nextIsPureVeg === null) {
+    throw new AppHttpError(400, 'PURE_VEG_REQUIRED', 'Pure Veg Choice Required', 'Please select Pure Veg (Yes or No) before opening orders.');
+  }
+
+  await c.env.DB.prepare(
+    `UPDATE vendors SET is_open = ?, accepts_preorders = ?, is_pure_veg = ? WHERE id = ?`,
+  )
+    .bind(nextIsOpen, nextAcceptsPreorders, nextIsPureVeg, existing.id)
+    .run();
 
   c.executionCtx.waitUntil(
     Promise.all([
@@ -1879,7 +2027,13 @@ app.patch('/api/v1/vendor/status', authGuardMiddleware, requireRole('VENDOR', 'O
       existing.pincode ? c.env.CACHE_KV.delete(`vendors:${existing.zone_id}:${existing.pincode}`) : Promise.resolve(),
     ]),
   );
-  return c.json({ updated: true, vendorId: existing.id, isOpen: isOpen === 1 });
+  return c.json({
+    updated: true,
+    vendorId: existing.id,
+    isOpen: nextIsOpen === 1,
+    acceptsPreorders: nextAcceptsPreorders === 1,
+    isPureVeg: nextIsPureVeg === null ? null : nextIsPureVeg === 1,
+  });
 });
 
 // Upload Compressed Vendor Food Banner Image (stored in D1 vendor_banners, served via cacheable URL)
@@ -1950,14 +2104,15 @@ app.post('/api/v1/vendor/menu', authGuardMiddleware, requireRole('VENDOR', 'OPS_
     throw new AppHttpError(404, 'VENDOR_PROFILE_NOT_FOUND', 'No Tapri Linked', 'Create your Tapri profile first before adding menu items.');
   }
 
+  const isAutoStock = Boolean(body.isAutoStock) ? 1 : 0;
   const itemId = `itm_${crypto.randomUUID().slice(0, 12)}`;
   const now = Date.now();
   await c.env.DB.prepare(
     `INSERT INTO menu_items
-     (id, vendor_id, name, category, description, price_paise, stock_qty, default_daily_qty, is_available_today, is_combo, combo_savings_paise, is_available, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+     (id, vendor_id, name, category, description, price_paise, stock_qty, default_daily_qty, is_available_today, is_auto_stock, is_combo, combo_savings_paise, is_available, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
   )
-    .bind(itemId, vendor.id, name.slice(0, 80), category.slice(0, 40), description.slice(0, 160), pricePaise, stockQty, defaultDailyQty, isAvailableToday, isCombo, comboSavingsPaise, now)
+    .bind(itemId, vendor.id, name.slice(0, 80), category.slice(0, 40), description.slice(0, 160), pricePaise, stockQty, defaultDailyQty, isAvailableToday, isAutoStock, isCombo, comboSavingsPaise, now)
     .run();
 
   c.executionCtx.waitUntil(
@@ -2098,12 +2253,19 @@ app.patch('/api/v1/vendor/menu/:itemId', authGuardMiddleware, requireRole('VENDO
     throw new AppHttpError(400, 'INVALID_MENU_ITEM', 'Invalid Item', 'Enter an item name and price between ₹5 and ₹1,000.');
   }
 
+  const isAutoStock =
+    body.isAutoStock !== undefined
+      ? Boolean(body.isAutoStock)
+        ? 1
+        : 0
+      : Number((item as Record<string, unknown>).is_auto_stock ?? 0);
+
   await c.env.DB.prepare(
     `UPDATE menu_items
-     SET name = ?, category = ?, description = ?, price_paise = ?, stock_qty = ?, default_daily_qty = ?, is_available_today = ?, is_combo = ?, combo_savings_paise = ?, updated_at = ?
+     SET name = ?, category = ?, description = ?, price_paise = ?, stock_qty = ?, default_daily_qty = ?, is_available_today = ?, is_auto_stock = ?, is_combo = ?, combo_savings_paise = ?, updated_at = ?
      WHERE id = ?`,
   )
-    .bind(name.slice(0, 80), category.slice(0, 40), description.slice(0, 160), pricePaise, stockQty, defaultDailyQty, isAvailableToday, isCombo, comboSavingsPaise, Date.now(), itemId)
+    .bind(name.slice(0, 80), category.slice(0, 40), description.slice(0, 160), pricePaise, stockQty, defaultDailyQty, isAvailableToday, isAutoStock, isCombo, comboSavingsPaise, Date.now(), itemId)
     .run();
 
   c.executionCtx.waitUntil(
@@ -2113,7 +2275,7 @@ app.patch('/api/v1/vendor/menu/:itemId', authGuardMiddleware, requireRole('VENDO
       item.pincode ? c.env.CACHE_KV.delete(`vendors:${item.zone_id}:${item.pincode}`) : Promise.resolve(),
     ]),
   );
-  return c.json({ updated: true, itemId, name, pricePaise, stockQty });
+  return c.json({ updated: true, itemId, name, pricePaise, stockQty, isAutoStock: isAutoStock === 1 });
 });
 
 // Delete / Remove Menu Item cleanly (soft-removes if referenced in past orders)
@@ -2212,25 +2374,28 @@ app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireR
 app.patch('/api/v1/vendor/menu/:itemId/stock', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
   const auth = c.get('auth')!;
   const itemId = c.req.param('itemId');
-  const body = (await c.req.json()) as { delta?: number; setQty?: number };
+  const body = (await c.req.json()) as { delta?: number; setQty?: number; isAutoStock?: boolean };
   const item = await c.env.DB.prepare(
-    `SELECT m.id, m.vendor_id, m.stock_qty, v.owner_user_id, v.zone_id, v.pincode
+    `SELECT m.id, m.vendor_id, m.stock_qty, m.is_auto_stock, v.owner_user_id, v.zone_id, v.pincode
      FROM menu_items m JOIN vendors v ON v.id = m.vendor_id WHERE m.id = ?`,
   )
     .bind(itemId)
-    .first<{ id: string; vendor_id: string; stock_qty: number; owner_user_id: string; zone_id: string; pincode: string }>();
+    .first<{ id: string; vendor_id: string; stock_qty: number; is_auto_stock: number; owner_user_id: string; zone_id: string; pincode: string }>();
 
   if (!item || (item.owner_user_id !== auth.sub && !auth.roles.includes('OPS_ADMIN'))) {
     throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot edit this menu item.');
   }
 
+  const nextAuto = body.isAutoStock !== undefined ? (body.isAutoStock ? 1 : 0) : Number(item.is_auto_stock ?? 0);
   const nextQty =
     typeof body.setQty === 'number'
       ? Math.max(0, Math.floor(body.setQty))
-      : Math.max(0, item.stock_qty + Math.floor(Number(body.delta ?? 0)));
+      : typeof body.delta === 'number'
+        ? Math.max(0, item.stock_qty + Math.floor(Number(body.delta)))
+        : item.stock_qty;
 
-  await c.env.DB.prepare(`UPDATE menu_items SET stock_qty = ?, updated_at = ? WHERE id = ?`)
-    .bind(nextQty, Date.now(), itemId)
+  await c.env.DB.prepare(`UPDATE menu_items SET stock_qty = ?, is_auto_stock = ?, updated_at = ? WHERE id = ?`)
+    .bind(nextQty, nextAuto, Date.now(), itemId)
     .run();
 
   c.executionCtx.waitUntil(
@@ -2240,7 +2405,7 @@ app.patch('/api/v1/vendor/menu/:itemId/stock', authGuardMiddleware, requireRole(
       item.pincode ? c.env.CACHE_KV.delete(`vendors:${item.zone_id}:${item.pincode}`) : Promise.resolve(),
     ]),
   );
-  return c.json({ itemId, stockQty: nextQty });
+  return c.json({ itemId, stockQty: nextQty, isAutoStock: nextAuto === 1 });
 });
 
 // ---------------------------------------------------------------------------
@@ -2949,11 +3114,12 @@ app.post('/api/v1/support/chat', authGuardMiddleware, rateLimitMiddleware(15, 'a
   const systemPrompt = [
     'You are ChahSamosa Support Assistant for an Indian hyperlocal Chai & Samosa counter-pickup app.',
     'Be concise (max 4 sentences), warm, and practical in English or light Hinglish if user writes Hinglish.',
-    `User: ${auth.name} | ChahPass: ${hasActivePass ? 'ACTIVE (5% instant off on orders ≥ ₹25, max ₹15/order)' : 'Inactive (₹99/month via UPI)'} | ChahCoins: ${wallet?.chahcoins_balance ?? 0} (1 coin = ₹0.50) | Streak: ${wallet?.streak_count ?? 0}.`,
+    `User: ${auth.name} | ChahPass: ${hasActivePass ? 'ACTIVE (5% instant off on orders >= ₹25, max ₹15/order)' : 'Inactive (₹99/month via UPI)'} | ChahCoins: ${wallet?.chahcoins_balance ?? 0} (1 coin = ₹1.00) | Tapri Visits: ${wallet?.streak_count ?? 0}.`,
     latestOrder
       ? `Latest order: Token #${latestOrder.token_code} at ${latestOrder.vendor_name}, status=${latestOrder.status}, gross=₹${(Number(latestOrder.gross_paise) / 100).toFixed(2)}.`
       : 'Latest order: none yet.',
-    'Policy: Customers can cancel orders while in NEW status (before frying starts) for an automatic Razorpay UPI refund. ChahPass costs ₹99/month via Direct UPI (0% RBI PPI risk) and gives 5% instant off on orders ≥ ₹25 (cap ₹15) plus +10 bonus ChahCoins. Both ChahPass and non-ChahPass users earn 1% ChahCoins (1 coin = ₹0.50) and can redeem up to 20% of their remaining ChahCoins balance per order.',
+    'Pricing Policy: ChahPass costs ₹99/month via Direct UPI (0% RBI PPI risk) and gives 5% instant off on orders >= ₹25 (cap ₹15) + 5 bonus ChahCoins (₹5) + 1 ChahCoin (₹1) per ₹50 on orders >= ₹50. Non-ChahPass users get 1% instant off (up to 50p) on ₹25–₹49, 1 ChahCoin (₹1) per ₹50 on orders >= ₹50, and BOTH 50p instant + ChahCoins on orders >= ₹75. Orders < ₹25 still earn ChahSamrat monthly points. ChahCoins redeem up to 20% of remaining balance (15% order safety cap).',
+    'STRICT REFUND GUARDRAIL (CRITICAL): Automatic Razorpay UPI refunds apply ONLY when a customer cancels an order while it is still in NEW status (before the vendor begins preparation) and reflect in 3-5 business days (check Orders tab for Refund ID). NEVER promise, approve, or guarantee a refund for post-pickup, spilled chai, cold food, taste, or subjective complaints — politely explain that automatic refunds are only for pre-preparation NEW cancellations and any other dispute requires human Ops review with no guaranteed refund.',
   ].join('\n');
 
   const model = (c.env.DEFAULT_AI_MODEL || '@cf/meta/llama-3.1-8b-instruct-fast') as keyof AiModels;
