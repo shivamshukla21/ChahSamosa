@@ -2,7 +2,7 @@
     <string name="app_name">ChahSamosa</string>
     <string name="tagline">Hot Tapri Chai &amp; Samosa, Zero Queue</string>
     <string name="nav_discover">Discover</string>
-    <string name="nav_tokens">Tokens</string>
+    <string name="nav_tokens">Orders</string>
     <string name="nav_wallet">ChahPass</string>
     <string name="nav_profile">Profile</string>
     <string name="nav_vendor_queue">Queue</string>
