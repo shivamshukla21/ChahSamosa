@@ -108,8 +108,11 @@ import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import java.io.IOException
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 import retrofit2.Response
 
 class ChahSamosaRepository(
@@ -498,19 +501,28 @@ class ChahSamosaRepository(
         amountPaise: Int,
         purpose: String = "ORDER",
         vendorId: String? = null,
+        checkoutPayload: Map<String, Any>? = null,
+        idempotencyKey: String = UUID.randomUUID().toString(),
     ): ApiResult<RazorpayOrderResponseDto> = executeCall(
         call = {
             api.createRazorpayOrder(
-                UUID.randomUUID().toString(),
+                idempotencyKey,
                 RazorpayOrderRequestDto(
                     amountPaise = amountPaise,
                     purpose = purpose,
                     vendorId = vendorId,
+                    checkoutPayload = checkoutPayload,
                 ),
             )
         },
         mapper = { it },
     )
+
+    suspend fun getPendingPaymentRecoveryJson(): String? = sessionStore.getPendingPaymentRecoveryJson()
+
+    suspend fun savePendingPaymentRecoveryJson(json: String) = sessionStore.savePendingPaymentRecoveryJson(json)
+
+    suspend fun clearPendingPaymentRecoveryJson() = sessionStore.clearPendingPaymentRecoveryJson()
 
     suspend fun activateChahPass(
         razorpayOrderId: String,
@@ -1242,6 +1254,11 @@ class ChahSamosaRepository(
         },
     )
 
+    suspend fun dismissOpsTrace(execId: String): ApiResult<Unit> = executeCall(
+        call = { api.dismissOpsTrace(execId) },
+        mapper = {},
+    )
+
     suspend fun fetchOpsEodDashboard(): ApiResult<OpsEodDashboardData> = executeCall(
         call = { api.getOpsEodDashboard() },
         mapper = { dto ->
@@ -1382,6 +1399,8 @@ class ChahSamosaRepository(
         } else {
             parseError(resp)
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         mapException(e)
     }
@@ -1445,11 +1464,11 @@ class ChahSamosaRepository(
         minOrderPaiseForPoints = rules["min_order_paise_for_points"]?.toIntOrNull() ?: 2500,
         groupDeliveryEnabled = featureFlags.groupDeliveryEnabled,
         groupDeliveryMinPaise = featureFlags.groupDeliveryMinPaise,
-        chahPassDiscountBps = rules["chahpass_discount_bps"]?.toIntOrNull() ?: 500,
-        chahPassMaxDiscountPaise = rules["chahpass_max_discount_paise"]?.toIntOrNull() ?: 1500,
+        chahPassDiscountBps = rules["chahpass_discount_bps"]?.toIntOrNull() ?: 300,
+        chahPassMaxDiscountPaise = rules["chahpass_max_discount_paise"]?.toIntOrNull() ?: 1000,
         chahPassBonusCoins = rules["chahpass_bonus_coins"]?.toIntOrNull() ?: 5,
-        nonPassInstantDiscountBps = (rules["non_pass_instant_discount_bps"]?.toIntOrNull() ?: 100).coerceIn(0, 100),
-        nonPassInstantMaxPaise = (rules["non_pass_instant_max_paise"]?.toIntOrNull() ?: 50).coerceAtLeast(0),
+        nonPassInstantDiscountBps = (rules["non_pass_instant_discount_bps"]?.toIntOrNull() ?: 100).coerceIn(0, 300),
+        nonPassInstantMaxPaise = (rules["non_pass_instant_max_paise"]?.toIntOrNull() ?: 1000).coerceAtLeast(0),
         nonPassComboMinPaise = (rules["non_pass_combo_min_paise"]?.toIntOrNull() ?: 7500).coerceAtLeast(5000),
         chahCoinValuePaise = (rules["chahcoin_value_paise"]?.toIntOrNull() ?: 100).coerceAtLeast(10),
         chahCoinMinOrderPaise = (rules["chahcoin_min_order_paise"]?.toIntOrNull() ?: 5000).coerceAtLeast(1000),
@@ -1528,6 +1547,9 @@ class ChahSamosaRepository(
         kycStatus = kycStatus,
         bannerUpdatedAt = bannerUpdatedAt,
         ratingCount = ratingCount,
+        isPureVeg = isPureVeg,
+        acceptsPreorders = acceptsPreorders,
+        avgFreshnessScore = avgFreshnessScore,
         cachedAt = now,
     )
 
@@ -1556,6 +1578,9 @@ class ChahSamosaRepository(
         kycStatus = kycStatus,
         bannerUpdatedAt = bannerUpdatedAt,
         ratingCount = ratingCount,
+        isPureVeg = isPureVeg,
+        acceptsPreorders = acceptsPreorders,
+        avgFreshnessScore = avgFreshnessScore,
     )
 
     private fun MenuItemDto.toDomain() = MenuItem(
@@ -1611,6 +1636,43 @@ class ChahSamosaRepository(
         createdAt = createdAt,
     )
 
+    private fun serializeOrderItems(items: List<OrderItemLine>): String {
+        val arr = JSONArray()
+        for (line in items) {
+            arr.put(
+                JSONObject().apply {
+                    put("menuItemId", line.menuItemId)
+                    put("itemName", line.itemName)
+                    put("qty", line.qty)
+                    put("unitPricePaise", line.unitPricePaise)
+                    put("lineTotalPaise", line.lineTotalPaise)
+                },
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun deserializeOrderItems(raw: String): List<OrderItemLine> {
+        if (raw.isBlank() || raw == "[]") return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    add(
+                        OrderItemLine(
+                            menuItemId = obj.optString("menuItemId", ""),
+                            itemName = obj.optString("itemName", ""),
+                            qty = obj.optInt("qty", 1),
+                            unitPricePaise = obj.optInt("unitPricePaise", 0),
+                            lineTotalPaise = obj.optInt("lineTotalPaise", 0),
+                        ),
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
     private fun OrderToken.toEntity(userId: String) = CachedOrderEntity(
         id = id,
         userId = userId,
@@ -1624,14 +1686,19 @@ class ChahSamosaRepository(
         grossPaise = grossPaise,
         instantDiscountPaise = instantDiscountPaise,
         chahCoinsEarned = chahCoinsEarned,
+        chahCoinsRedeemed = chahCoinsRedeemed,
         commissionSlabBps = commissionSlabBps,
         vendorNetPayablePaise = vendorNetPayablePaise,
         receiptEmailed = receiptEmailed,
         vendorLat = vendorLat,
         vendorLng = vendorLng,
+        refundId = refundId,
         foodRating = foodRating,
         hygieneRating = hygieneRating,
+        freshnessRating = freshnessRating,
         ratedAt = ratedAt,
+        pickupSlotMinutes = pickupSlotMinutes,
+        itemsJson = serializeOrderItems(items),
         createdAt = createdAt,
     )
 
@@ -1647,14 +1714,19 @@ class ChahSamosaRepository(
         grossPaise = grossPaise,
         instantDiscountPaise = instantDiscountPaise,
         chahCoinsEarned = chahCoinsEarned,
+        chahCoinsRedeemed = chahCoinsRedeemed,
         commissionSlabBps = commissionSlabBps,
         vendorNetPayablePaise = vendorNetPayablePaise,
         receiptEmailed = receiptEmailed,
         vendorLat = vendorLat,
         vendorLng = vendorLng,
+        refundId = refundId,
         foodRating = foodRating,
         hygieneRating = hygieneRating,
+        freshnessRating = freshnessRating,
         ratedAt = ratedAt,
+        pickupSlotMinutes = pickupSlotMinutes,
+        items = deserializeOrderItems(itemsJson),
         createdAt = createdAt,
     )
 

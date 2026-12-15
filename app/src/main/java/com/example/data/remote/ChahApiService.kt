@@ -215,6 +215,9 @@ interface ChahApiService {
         @Query("severity") severity: String = "PROBLEMS",
     ): Response<OpsTracesResponseDto>
 
+    @DELETE("api/v1/ops/traces/{execId}")
+    suspend fun dismissOpsTrace(@Path("execId") execId: String): Response<ResponseBody>
+
     @GET("api/v1/ops/bypass-alerts")
     suspend fun getOpsBypassAlerts(): Response<OpsBypassResponseDto>
 

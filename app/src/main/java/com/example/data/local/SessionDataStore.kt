@@ -33,6 +33,7 @@ class SessionDataStore(private val context: Context) {
         val BOOTSTRAP_ETAG = stringPreferencesKey("bootstrap_etag")
         val BOOTSTRAP_JSON = stringPreferencesKey("bootstrap_json")
         val SUPPORT_CHAT_JSON = stringPreferencesKey("support_chat_json")
+        val PENDING_PAYMENT_RECOVERY_JSON = stringPreferencesKey("pending_payment_recovery_json")
     }
 
     val sessionFlow: Flow<UserSessionProfile?> = context.chahDataStore.data.map { prefs ->
@@ -165,6 +166,21 @@ class SessionDataStore(private val context: Context) {
         }
     }
 
+    suspend fun getPendingPaymentRecoveryJson(): String? =
+        context.chahDataStore.data.first()[Keys.PENDING_PAYMENT_RECOVERY_JSON]
+
+    suspend fun savePendingPaymentRecoveryJson(json: String) {
+        context.chahDataStore.edit { prefs ->
+            prefs[Keys.PENDING_PAYMENT_RECOVERY_JSON] = json
+        }
+    }
+
+    suspend fun clearPendingPaymentRecoveryJson() {
+        context.chahDataStore.edit { prefs ->
+            prefs.remove(Keys.PENDING_PAYMENT_RECOVERY_JSON)
+        }
+    }
+
     suspend fun clearSession() {
         context.chahDataStore.edit { prefs ->
             prefs.remove(Keys.ACCESS_TOKEN)
@@ -179,6 +195,7 @@ class SessionDataStore(private val context: Context) {
             prefs.remove(Keys.USER_ROLES)
             prefs.remove(Keys.ACTIVE_WORKSPACE)
             prefs.remove(Keys.SUPPORT_CHAT_JSON)
+            prefs.remove(Keys.PENDING_PAYMENT_RECOVERY_JSON)
         }
     }
 }

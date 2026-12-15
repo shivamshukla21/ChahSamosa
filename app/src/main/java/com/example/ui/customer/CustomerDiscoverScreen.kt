@@ -5,6 +5,14 @@ import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -75,6 +83,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.domain.model.AppRole
@@ -88,6 +97,7 @@ import com.example.ui.common.BackendStatusBanner
 import com.example.ui.common.CustomerTapriQrScannerDialog
 import com.example.ui.common.DualVerificationBanner
 import com.example.ui.common.EmptyStateCard
+import com.example.ui.common.LivePulseDot
 import com.example.ui.common.ProblemErrorCard
 import com.example.ui.common.PureVegBadge
 import com.example.ui.common.RotatingRefreshIconButton
@@ -548,7 +558,13 @@ fun CustomerDiscoverScreen(
                                 tint = Color(0xFF1B7A3E),
                             )
                         },
-                        label = { Text("Pure Veg") },
+                        label = {
+                            Text(
+                                text = if (state.pureVegOnly) "Pure Veg (${visibleVendors.size})" else "Pure Veg",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = Color(0xFFE8F5E9),
                             selectedLabelColor = Color(0xFF1B7A3E),
@@ -617,6 +633,7 @@ fun CustomerDiscoverScreen(
                     vendor = vendor,
                     bannerUrl = vendor.bannerUrl(configuredBaseUrl),
                     distanceLabel = distanceLabel,
+                    modifier = Modifier.animateItem(),
                     onDirections = { openTapriInGoogleMaps(context, vendor.lat, vendor.lng, vendor.name) },
                     onPreOrder = { onOpenVendor(vendor.id, "PREORDER") },
                     onWalkInPay = { onOpenVendor(vendor.id, "WALKIN_QR") },
@@ -641,12 +658,13 @@ private fun TapriVendorCard(
     vendor: TapriVendor,
     bannerUrl: String?,
     distanceLabel: String?,
+    modifier: Modifier = Modifier,
     onDirections: () -> Unit,
     onPreOrder: () -> Unit,
     onWalkInPay: () -> Unit,
 ) {
     Card(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .testTag("vendor_card_${vendor.id}"),
         shape = MaterialTheme.shapes.large,
@@ -668,43 +686,50 @@ private fun TapriVendorCard(
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
+                        .fillMaxWidth()
                         .padding(10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (!vendor.isOpen) {
                         Surface(color = Color(0xFF616161), shape = CircleShape) {
                             Text(
                                 text = "Closed",
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                             )
                         }
                     } else if (vendor.pincode.isNotBlank()) {
-                        Surface(color = Color(0xDD2B1810), shape = CircleShape) {
+                        Surface(
+                            color = Color(0xDD2B1810),
+                            shape = CircleShape,
+                            modifier = Modifier.weight(1f, fill = false),
+                        ) {
                             Text(
                                 text = "${vendor.pincode}${if (vendor.localityName.isNotBlank()) " • ${vendor.localityName}" else ""}",
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                 color = Color.White,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                             )
                         }
                     }
                     Surface(color = MaterialTheme.colorScheme.tertiary, shape = CircleShape) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
-                            Icon(Icons.Rounded.Verified, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                            Icon(Icons.Rounded.Verified, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
                             Text(
-                                "Hygiene ${vendor.hygieneScore}/100",
-                                style = MaterialTheme.typography.labelSmall,
+                                text = "Hyg ${vendor.hygieneScore}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                fontWeight = FontWeight.Bold,
                                 color = Color.White,
                                 maxLines = 1,
                                 softWrap = false,
@@ -768,21 +793,29 @@ private fun TapriVendorCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = when {
-                            !vendor.isOpen -> "Closed"
-                            vendor.totalLiveStock <= 0 -> "Not Available"
-                            else -> "${vendor.totalLiveStock} in stock"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = when {
-                            !vendor.isOpen || vendor.totalLiveStock <= 0 -> MaterialTheme.colorScheme.onSurfaceVariant
-                            else -> MaterialTheme.colorScheme.tertiary
-                        },
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (vendor.isOpen && vendor.totalLiveStock > 0) {
+                            LivePulseDot(color = MaterialTheme.colorScheme.tertiary, size = 6.dp)
+                        }
+                        Text(
+                            text = when {
+                                !vendor.isOpen -> "Closed"
+                                vendor.totalLiveStock <= 0 -> "Not Available"
+                                else -> "${vendor.totalLiveStock} in stock"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = when {
+                                !vendor.isOpen || vendor.totalLiveStock <= 0 -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.tertiary
+                            },
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
 
                 Row(
@@ -891,7 +924,13 @@ fun CustomerTapriMenuScreen(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(vendor.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        text = vendor.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                     if (vendor.isPureVeg == true) PureVegBadge()
                 }
                 Text(
@@ -1169,11 +1208,18 @@ fun CustomerTapriMenuScreen(
                                 ) {
                                     Icon(Icons.Rounded.Remove, contentDescription = "Decrease quantity")
                                 }
-                                Text(
-                                    text = "$qty",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    modifier = Modifier.padding(horizontal = 6.dp),
-                                )
+                                AnimatedContent(
+                                    targetState = qty,
+                                    transitionSpec = { fadeIn(tween(120)) togetherWith fadeOut(tween(100)) },
+                                    label = "cart_qty_anim",
+                                ) { count ->
+                                    Text(
+                                        text = "$count",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 6.dp),
+                                    )
+                                }
                                 IconButton(
                                     onClick = { onUpdateQty(item, 1) },
                                     enabled = canOrderItem && qty < maxAllowed,
@@ -1188,8 +1234,12 @@ fun CustomerTapriMenuScreen(
             }
         }
 
-        // Sticky Direct Razorpay UPI Checkout Dock (0% MDR • Route Split • ChahPass • ChahCoins)
-        if (state.cartItemCount > 0) {
+        // Sticky Direct Razorpay UPI Checkout Dock (smooth slide-up entrance when items added)
+        AnimatedVisibility(
+            visible = state.cartItemCount > 0,
+            enter = slideInVertically(initialOffsetY = { it }, animationSpec = tween(220)) + fadeIn(tween(180)),
+            exit = slideOutVertically(targetOffsetY = { it }, animationSpec = tween(180)) + fadeOut(tween(150)),
+        ) {
             Surface(
                 tonalElevation = 8.dp,
                 color = MaterialTheme.colorScheme.surface,
@@ -1220,7 +1270,7 @@ fun CustomerTapriMenuScreen(
                         }
                         if (state.wallet.isChahPassActive && state.chahPassDiscountPaise > 0) {
                             Text(
-                                text = "ChahPass 5% −${formatRupees(state.chahPassDiscountPaise)}",
+                                text = "ChahPass ${state.chahPassDiscountBps / 100}% −${formatRupees(state.chahPassDiscountPaise)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Bold,

@@ -299,17 +299,17 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const maxVisits = Number(ctx.rules.max_discounted_visits_per_vendor_day ?? '2');
       const discountEligible = (visitsRow?.cnt ?? 0) < maxVisits && String(vendor.bypass_flag_status) !== 'FLAGGED_BYPASS';
 
-      // 1. Instant Discount (V3.1 Zero-Loss Psychology Model):
-      //    - Active ChahPass member: 5% instant discount on orders >= ₹25 (capped at ₹15/order)
+      // 1. Instant Discount (Zero-Loss Balanced Model):
+      //    - Active ChahPass member: 3% instant discount on orders >= ₹25 (capped at ₹10/order)
       //    - Non-ChahPass customer:
-      //        * ₹25 to ₹49: 1% instant discount (up to 50p) so customer sees immediate savings
-      //        * ₹50 to ₹74: earns 1 full ChahCoin (₹1.00) immediately (no double-dip instant discount)
-      //        * >= ₹75: gets BOTH 50p instant discount AND ChahCoins (2% commission >= ₹1.50 covers both!)
+      //        * ₹25 to ₹49: 1% instant discount (up to ₹10 cap) so customer sees immediate savings
+      //        * ₹50 to ₹74: earns 1 full ChahCoin (₹1.00) immediately
+      //        * >= ₹75: gets BOTH 1% instant discount (up to ₹10 cap) AND ChahCoins
       const isChahPassActive = Number(walletRow?.chahpass_expires_at ?? 0) > now;
-      const chahPassBps = Number(ctx.rules.chahpass_discount_bps ?? '500');
-      const chahPassMaxPaise = Number(ctx.rules.chahpass_max_discount_paise ?? '1500');
-      const nonPassBps = Math.max(0, Math.min(100, Number(ctx.rules.non_pass_instant_discount_bps ?? '100')));
-      const nonPassMaxPaise = Math.max(0, Number(ctx.rules.non_pass_instant_max_paise ?? '50'));
+      const chahPassBps = Number(ctx.rules.chahpass_discount_bps ?? '300');
+      const chahPassMaxPaise = Number(ctx.rules.chahpass_max_discount_paise ?? '1000');
+      const nonPassBps = Math.max(0, Math.min(300, Number(ctx.rules.non_pass_instant_discount_bps ?? '100')));
+      const nonPassMaxPaise = Math.max(0, Number(ctx.rules.non_pass_instant_max_paise ?? '1000'));
       const coinMinOrderPaise = Math.max(2500, Number(ctx.rules.chahcoin_min_order_paise ?? '5000'));
       const nonPassComboMinPaise = Math.max(coinMinOrderPaise, Number(ctx.rules.non_pass_combo_min_paise ?? '7500'));
 
@@ -415,18 +415,21 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const razorpayOrderId = String(ctx.payload.razorpayOrderId ?? '').trim();
       const razorpayPaymentId = String(ctx.payload.razorpayPaymentId ?? '').trim();
       const razorpaySignature = String(ctx.payload.razorpaySignature ?? '').trim();
+      const serverVerifiedPayment = Boolean(ctx.payload.serverVerifiedPayment);
 
-      if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+      if (!razorpayOrderId || !razorpayPaymentId || (!serverVerifiedPayment && !razorpaySignature)) {
         throw new AppHttpError(400, 'MISSING_RAZORPAY_PROOF', 'Payment Verification Required', 'Complete Razorpay UPI Checkout first.');
       }
-      const secret = ctx.env.RAZORPAY_KEY_SECRET;
-      if (!secret) {
-        throw new AppHttpError(503, 'RAZORPAY_NOT_CONFIGURED', 'Payment Gateway Unconfigured', 'Configure RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.');
-      }
+      if (!serverVerifiedPayment) {
+        const secret = ctx.env.RAZORPAY_KEY_SECRET;
+        if (!secret) {
+          throw new AppHttpError(503, 'RAZORPAY_NOT_CONFIGURED', 'Payment Gateway Unconfigured', 'Configure RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.');
+        }
 
-      const expected = await hmacSha256Hex(secret, `${razorpayOrderId}|${razorpayPaymentId}`);
-      if (!constantTimeEqual(expected, razorpaySignature)) {
-        throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Payment Verification Failed', 'HMAC-SHA256 payment signature mismatch.');
+        const expected = await hmacSha256Hex(secret, `${razorpayOrderId}|${razorpayPaymentId}`);
+        if (!constantTimeEqual(expected, razorpaySignature)) {
+          throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Payment Verification Failed', 'HMAC-SHA256 payment signature mismatch.');
+        }
       }
 
       // Prevent payment proof replay across orders
@@ -838,7 +841,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const stmts: D1PreparedStatement[] = [
         ctx.env.DB.prepare(`UPDATE orders SET status = 'CANCELLED', payment_status = 'REFUNDED', refund_id = ?, updated_at = ? WHERE id = ?`)
           .bind(refundId, now, orderId),
-        ctx.env.DB.prepare(`UPDATE vendor_settlement_ledger SET settlement_status = 'VOIDED' WHERE order_id = ? AND settlement_status = 'PENDING'`)
+        ctx.env.DB.prepare(`UPDATE vendor_settlement_ledger SET settlement_status = 'VOIDED' WHERE order_id = ?`)
           .bind(orderId),
       ];
       const redeemedCoins = Number(order.chahcoins_redeemed ?? 0);
@@ -904,18 +907,21 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const rzpPaymentId = String(ctx.payload.razorpayPaymentId ?? '').trim();
       const rzpSignature = String(ctx.payload.razorpaySignature ?? '').trim();
       const isOpsManualGrant = Boolean(ctx.payload.opsManualGrant) && ctx.roles.includes('OPS_ADMIN');
+      const serverVerifiedPayment = Boolean(ctx.payload.serverVerifiedPayment);
 
       if (!isOpsManualGrant) {
-        if (!rzpOrderId || !rzpPaymentId || !rzpSignature) {
+        if (!rzpOrderId || !rzpPaymentId || (!serverVerifiedPayment && !rzpSignature)) {
           throw new AppHttpError(400, 'MISSING_RAZORPAY_PROOF', 'Payment Required', 'Complete ₹99 Razorpay UPI checkout to activate ChahPass.');
         }
-        const secret = ctx.env.RAZORPAY_KEY_SECRET;
-        if (!secret) {
-          throw new AppHttpError(503, 'RAZORPAY_UNCONFIGURED', 'Payment Gateway Unconfigured', 'Set RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.');
-        }
-        const expected = await hmacSha256Hex(secret, `${rzpOrderId}|${rzpPaymentId}`);
-        if (!constantTimeEqual(expected, rzpSignature)) {
-          throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Verification Failed', 'Razorpay HMAC-SHA256 payment signature mismatch.');
+        if (!serverVerifiedPayment) {
+          const secret = ctx.env.RAZORPAY_KEY_SECRET;
+          if (!secret) {
+            throw new AppHttpError(503, 'RAZORPAY_UNCONFIGURED', 'Payment Gateway Unconfigured', 'Set RAZORPAY_KEY_SECRET in Cloudflare Worker Secrets.');
+          }
+          const expected = await hmacSha256Hex(secret, `${rzpOrderId}|${rzpPaymentId}`);
+          if (!constantTimeEqual(expected, rzpSignature)) {
+            throw new AppHttpError(400, 'INVALID_RAZORPAY_SIGNATURE', 'Verification Failed', 'Razorpay HMAC-SHA256 payment signature mismatch.');
+          }
         }
         const replay = await ctx.env.DB.prepare(`SELECT id FROM wallet_ledger_entries WHERE idempotency_key = ? LIMIT 1`)
           .bind(`chahpass_rzp_${rzpPaymentId}`)
@@ -1119,9 +1125,17 @@ function classifySeverity(
   failureError: unknown,
   ctxState: Record<string, unknown>,
 ): TriggerSeverity {
+  if (triggerCode === 'TRG_EOD_SETTLEMENT') {
+    if (state !== 'PROCESSED') return 'CRITICAL';
+    const eod = ctxState.eodSummary as { status?: string; failedApiCount?: number } | undefined;
+    if (!eod || eod.status === 'FAILED' || eod.status === 'PARTIAL' || eod.status === 'LOCKED' || (eod.failedApiCount ?? 0) > 0) {
+      return 'CRITICAL';
+    }
+    return 'INFO';
+  }
   if (state === 'FAILED' || state === 'ROLLED_BACK') {
     if (failureError instanceof AppHttpError && failureError.status >= 400 && failureError.status < 500) {
-      if (triggerCode === 'TRG_ORDER_CANCEL_REFUND' || triggerCode === 'TRG_EOD_SETTLEMENT') {
+      if (triggerCode === 'TRG_ORDER_CANCEL_REFUND') {
         return 'CRITICAL';
       }
       return 'WARNING';
@@ -1130,11 +1144,6 @@ function classifySeverity(
   }
   if (state === 'WAITING' || state === 'TO_BE_PROCESSED') {
     return 'WARNING';
-  }
-  if (triggerCode === 'TRG_EOD_SETTLEMENT') {
-    const eod = ctxState.eodSummary as { status?: string; failedApiCount?: number } | undefined;
-    if (eod?.status === 'FAILED' || (eod?.failedApiCount ?? 0) > 0) return 'CRITICAL';
-    if (eod?.status === 'PARTIAL') return 'WARNING';
   }
   if (totalMs >= 1500) return 'WARNING';
   return 'INFO';
@@ -1179,19 +1188,21 @@ export async function executeTriggerPipeline(ctx: PipelineContext): Promise<{
   // 1. Trigger PAUSED check (Ops Pause/Resume feature)
   if (!def.isActive) {
     const now = Date.now();
+    const pausedSeverity: TriggerSeverity = ctx.triggerCode === 'TRG_EOD_SETTLEMENT' ? 'CRITICAL' : 'WARNING';
     if (QUEUEABLE_WHEN_PAUSED.has(ctx.triggerCode) || ctx.allowDeferredRetry) {
       await ctx.env.DB.prepare(
         `INSERT OR REPLACE INTO trigger_execution_logs
          (exec_id, idempotency_key, trigger_code, user_id, status, execution_state, severity,
           entity_lock_key, payload_json, retry_count, max_retries, next_retry_at, step_traces_json,
           total_ms, error_message, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'TO_BE_PROCESSED', 'TO_BE_PROCESSED', 'WARNING', ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, 'TO_BE_PROCESSED', 'TO_BE_PROCESSED', ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`,
       )
         .bind(
           ctx.execId,
           ctx.idempotencyKey,
           ctx.triggerCode,
           ctx.userId,
+          pausedSeverity,
           entityLockKey,
           JSON.stringify(ctx.payload),
           retryCount,
@@ -1208,7 +1219,7 @@ export async function executeTriggerPipeline(ctx: PipelineContext): Promise<{
         execId: ctx.execId,
         status: 'TO_BE_PROCESSED',
         executionState: 'TO_BE_PROCESSED',
-        severity: 'WARNING',
+        severity: pausedSeverity,
         totalMs: now - startedAt,
         traces: [],
         result: { queued: true, reason: 'Trigger paused by Ops; will auto-run on resume.' },
@@ -1221,13 +1232,14 @@ export async function executeTriggerPipeline(ctx: PipelineContext): Promise<{
          (exec_id, idempotency_key, trigger_code, user_id, status, execution_state, severity,
           entity_lock_key, payload_json, retry_count, max_retries, next_retry_at, step_traces_json,
           total_ms, error_message, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'WAITING', 'WAITING', 'WARNING', ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, 'WAITING', 'WAITING', ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`,
       )
         .bind(
           ctx.execId,
           ctx.idempotencyKey,
           ctx.triggerCode,
           ctx.userId,
+          pausedSeverity,
           entityLockKey,
           JSON.stringify(ctx.payload),
           retryCount,
@@ -1259,18 +1271,20 @@ export async function executeTriggerPipeline(ctx: PipelineContext): Promise<{
     if (!acquired) {
       const now = Date.now();
       const nextRetryAt = now + 30_000;
+      const lockSeverity: TriggerSeverity = ctx.triggerCode === 'TRG_EOD_SETTLEMENT' ? 'CRITICAL' : 'WARNING';
       await ctx.env.DB.prepare(
         `INSERT OR REPLACE INTO trigger_execution_logs
          (exec_id, idempotency_key, trigger_code, user_id, status, execution_state, severity,
           entity_lock_key, payload_json, retry_count, max_retries, next_retry_at, step_traces_json,
           total_ms, error_message, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'WAITING', 'WAITING', 'WARNING', ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, 'WAITING', 'WAITING', ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?)`,
       )
         .bind(
           ctx.execId,
           ctx.idempotencyKey,
           ctx.triggerCode,
           ctx.userId,
+          lockSeverity,
           entityLockKey,
           JSON.stringify(ctx.payload),
           retryCount,
@@ -1288,7 +1302,7 @@ export async function executeTriggerPipeline(ctx: PipelineContext): Promise<{
           execId: ctx.execId,
           status: 'WAITING',
           executionState: 'WAITING',
-          severity: 'WARNING',
+          severity: lockSeverity,
           totalMs: now - startedAt,
           traces: [],
           result: { queued: true, state: 'WAITING', nextRetryAt },

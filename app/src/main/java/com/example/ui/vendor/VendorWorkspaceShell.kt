@@ -2,6 +2,8 @@ package com.example.ui.vendor
 
 import android.annotation.SuppressLint
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -47,10 +49,17 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Whatshot
+import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Gavel
+import androidx.compose.material.icons.rounded.LocalCafe
 import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.TrendingUp
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -85,6 +94,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -102,6 +112,7 @@ import com.example.domain.model.UserSessionProfile
 import com.example.domain.model.VendorDashboardData
 import com.example.domain.model.formatRupees
 import com.example.ui.common.AccountVerificationCard
+import com.example.ui.common.CollapsibleSectionCard
 import com.example.ui.common.DualVerificationBanner
 import com.example.ui.common.EmptyStateCard
 import com.example.ui.common.LegalComplianceCard
@@ -154,7 +165,7 @@ fun VendorWorkspaceShell(
     }
 
     LaunchedEffect(currentTab, state.dashboard?.vendor?.id) {
-        if (state.dashboard != null && (currentTab == VendorTab.SETTLEMENTS || currentTab == VendorTab.HUB)) {
+        if (state.dashboard != null && currentTab == VendorTab.SETTLEMENTS) {
             vendorViewModel.loadHistory(forceRefresh = false)
         }
     }
@@ -370,85 +381,92 @@ fun VendorWorkspaceShell(
                         }
                     } else {
                         val dashboard = state.dashboard!!
-                        when (currentTab) {
-                            VendorTab.QUEUE -> VendorQueueTab(
-                                dashboard = dashboard,
-                                isMutating = state.isMutating,
-                                soundboxEnabled = soundboxEnabled,
-                                soundboxLanguage = soundboxLanguage,
-                                onToggleAcceptingOrders = vendorViewModel::toggleAcceptingOrders,
-                                onUpdatePreferences = vendorViewModel::updatePreferences,
-                                onSelectSoundboxLanguage = { soundboxLanguage = it },
-                                onTestSoundbox = {
-                                    soundbox.announceOrderPayment(
-                                        amountPaise = 4500,
-                                        tokenCode = "A24",
-                                        language = soundboxLanguage,
-                                    )
-                                },
-                                onQuickRestock = { itemId, delta -> vendorViewModel.updateStock(itemId, delta = delta) },
-                                onMarkSoldOut = { itemId -> vendorViewModel.updateStock(itemId, setQty = 0) },
-                                onAdvanceStatus = vendorViewModel::advanceOrderStatus,
-                            )
-                            VendorTab.BATCH -> VendorBatchAndStockTab(
-                                dashboard = dashboard,
-                                isMutating = state.isMutating,
-                                onUpdateStock = { itemId, delta, setQty, isAutoStock ->
-                                    vendorViewModel.updateStock(itemId, delta = delta, setQty = setQty, isAutoStock = isAutoStock)
-                                },
-                                onAnnounceBatch = vendorViewModel::announceFreshBatch,
-                                onDailyToggleMenu = vendorViewModel::dailyToggleMenu,
-                                onAddMenuItem = { name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs, isAuto ->
-                                    vendorViewModel.addMenuItem(name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true, isAuto)
-                                },
-                                onUpdateMenuItem = { id, name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs, isAuto ->
-                                    vendorViewModel.updateMenuItem(id, name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true, isAuto)
-                                },
-                                onDeleteMenuItem = vendorViewModel::deleteMenuItem,
-                            )
-                            VendorTab.SETTLEMENTS -> VendorSettlementTab(
-                                dashboard = dashboard,
-                                state = state,
-                                onOpenKyc = { currentTab = VendorTab.HUB },
-                                onSelectHistoryDate = { date -> vendorViewModel.loadHistory(date = date, forceRefresh = true) },
-                                onRefreshHistory = { vendorViewModel.loadHistory(date = state.historyData?.selectedDate, forceRefresh = true) },
-                            )
-                            VendorTab.HUB -> VendorGrowthHubTab(
-                                session = session,
-                                sessionUiState = sessionUiState,
-                                zones = zones,
-                                state = state,
-                                dashboard = dashboard,
-                                configuredBaseUrl = vendorViewModel.configuredBaseUrl,
-                                soundboxEnabled = soundboxEnabled,
-                                soundboxLanguage = soundboxLanguage,
-                                onToggleSoundbox = { soundboxEnabled = it },
-                                onSelectSoundboxLanguage = { soundboxLanguage = it },
-                                onTestSoundbox = {
-                                    soundbox.announceOrderPayment(
-                                        amountPaise = 4500,
-                                        tokenCode = "A24",
-                                        language = soundboxLanguage,
-                                    )
-                                },
-                                onRefreshIncome = { vendorViewModel.loadHistory(forceRefresh = true) },
-                                onOpenDateHistory = { date ->
-                                    vendorViewModel.loadHistory(date = date, forceRefresh = true)
-                                    currentTab = VendorTab.SETTLEMENTS
-                                },
-                                onUploadFoodBanner = vendorViewModel::uploadFoodBanner,
-                                onSendContactOtp = onSendContactOtp,
-                                onVerifyAndLinkContact = onVerifyAndLinkContact,
-                                onValidatePincode = vendorViewModel::validatePincode,
-                                onClearPincodeValidation = vendorViewModel::clearPincodeValidation,
-                                onUpdateProfile = vendorViewModel::updateTapriProfile,
-                                onVerifyPan = vendorViewModel::verifyPan,
-                                onSendAadhaarOtp = vendorViewModel::sendAadhaarOtp,
-                                onVerifyAadhaarOtp = vendorViewModel::verifyAadhaarOtp,
-                                onSaveKycPayout = vendorViewModel::saveKycPayout,
-                                onLogout = onLogout,
-                                onDeleteAccount = onDeleteAccount,
-                            )
+                        Crossfade(
+                            targetState = currentTab,
+                            animationSpec = tween(durationMillis = 180),
+                            label = "vendor_tab_crossfade",
+                            modifier = Modifier.weight(1f),
+                        ) { activeTab ->
+                            when (activeTab) {
+                                VendorTab.QUEUE -> VendorQueueTab(
+                                    dashboard = dashboard,
+                                    isMutating = state.isMutating,
+                                    soundboxEnabled = soundboxEnabled,
+                                    soundboxLanguage = soundboxLanguage,
+                                    onToggleAcceptingOrders = vendorViewModel::toggleAcceptingOrders,
+                                    onUpdatePreferences = vendorViewModel::updatePreferences,
+                                    onSelectSoundboxLanguage = { soundboxLanguage = it },
+                                    onTestSoundbox = {
+                                        soundbox.announceOrderPayment(
+                                            amountPaise = 4500,
+                                            tokenCode = "A24",
+                                            language = soundboxLanguage,
+                                        )
+                                    },
+                                    onQuickRestock = { itemId, delta -> vendorViewModel.updateStock(itemId, delta = delta) },
+                                    onMarkSoldOut = { itemId -> vendorViewModel.updateStock(itemId, setQty = 0) },
+                                    onAdvanceStatus = vendorViewModel::advanceOrderStatus,
+                                )
+                                VendorTab.BATCH -> VendorBatchAndStockTab(
+                                    dashboard = dashboard,
+                                    isMutating = state.isMutating,
+                                    onUpdateStock = { itemId, delta, setQty, isAutoStock ->
+                                        vendorViewModel.updateStock(itemId, delta = delta, setQty = setQty, isAutoStock = isAutoStock)
+                                    },
+                                    onAnnounceBatch = vendorViewModel::announceFreshBatch,
+                                    onDailyToggleMenu = vendorViewModel::dailyToggleMenu,
+                                    onAddMenuItem = { name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs, isAuto ->
+                                        vendorViewModel.addMenuItem(name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true, isAuto)
+                                    },
+                                    onUpdateMenuItem = { id, name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs, isAuto ->
+                                        vendorViewModel.updateMenuItem(id, name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true, isAuto)
+                                    },
+                                    onDeleteMenuItem = vendorViewModel::deleteMenuItem,
+                                )
+                                VendorTab.SETTLEMENTS -> VendorSettlementTab(
+                                    dashboard = dashboard,
+                                    state = state,
+                                    onOpenKyc = { currentTab = VendorTab.HUB },
+                                    onSelectHistoryDate = { date -> vendorViewModel.loadHistory(date = date, forceRefresh = true) },
+                                    onRefreshHistory = { vendorViewModel.loadHistory(date = state.historyData?.selectedDate, forceRefresh = true) },
+                                )
+                                VendorTab.HUB -> VendorGrowthHubTab(
+                                    session = session,
+                                    sessionUiState = sessionUiState,
+                                    zones = zones,
+                                    state = state,
+                                    dashboard = dashboard,
+                                    configuredBaseUrl = vendorViewModel.configuredBaseUrl,
+                                    soundboxEnabled = soundboxEnabled,
+                                    soundboxLanguage = soundboxLanguage,
+                                    onToggleSoundbox = { soundboxEnabled = it },
+                                    onSelectSoundboxLanguage = { soundboxLanguage = it },
+                                    onTestSoundbox = {
+                                        soundbox.announceOrderPayment(
+                                            amountPaise = 4500,
+                                            tokenCode = "A24",
+                                            language = soundboxLanguage,
+                                        )
+                                    },
+                                    onRefreshIncome = { vendorViewModel.loadHistory(forceRefresh = true) },
+                                    onOpenDateHistory = { date ->
+                                        vendorViewModel.loadHistory(date = date, forceRefresh = true)
+                                        currentTab = VendorTab.SETTLEMENTS
+                                    },
+                                    onUploadFoodBanner = vendorViewModel::uploadFoodBanner,
+                                    onSendContactOtp = onSendContactOtp,
+                                    onVerifyAndLinkContact = onVerifyAndLinkContact,
+                                    onValidatePincode = vendorViewModel::validatePincode,
+                                    onClearPincodeValidation = vendorViewModel::clearPincodeValidation,
+                                    onUpdateProfile = vendorViewModel::updateTapriProfile,
+                                    onVerifyPan = vendorViewModel::verifyPan,
+                                    onSendAadhaarOtp = vendorViewModel::sendAadhaarOtp,
+                                    onVerifyAadhaarOtp = vendorViewModel::verifyAadhaarOtp,
+                                    onSaveKycPayout = vendorViewModel::saveKycPayout,
+                                    onLogout = onLogout,
+                                    onDeleteAccount = onDeleteAccount,
+                                )
+                            }
                         }
                     }
                 }
@@ -552,23 +570,19 @@ private fun VendorQueueTab(
                             tint = if (isOpen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
                         )
                         Column {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = if (isOpen) "Accepting Orders (OPEN)" else "Counter CLOSED",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isOpen) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onErrorContainer,
-                                )
-                                if (vendor.isPureVeg == true) {
-                                    PureVegBadge()
-                                }
-                            }
+                            Text(
+                                text = if (isOpen) "Accepting Orders (OPEN)" else "Counter CLOSED",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = if (isOpen) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                            )
                             Text(
                                 text = if (isOpen) "Customers can order live from Discover & QR" else "Customers see Closed — buttons are disabled",
                                 style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                                 color = if (isOpen) MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
                             )
                         }
@@ -1385,60 +1399,56 @@ private fun VendorGrowthHubTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // 1. Account Identity + Dual Verification (Mobile SMS OTP & Editable Email OTP)
-        item {
-            AccountVerificationCard(
-                session = session,
-                isBusy = sessionUiState.profileVerifyBusy,
-                statusMessage = sessionUiState.profileVerifyStatus,
-                errorMessage = sessionUiState.profileVerifyError,
-                onSendContactOtp = onSendContactOtp,
-                onVerifyAndLinkContact = onVerifyAndLinkContact,
-            )
+        // 1. Account Identity + Dual Verification (expanded only when verification is pending)
+        item(key = "hub_section_verification") {
+            CollapsibleSectionCard(
+                title = "Account Verification",
+                subtitle = if (session.isDualVerified) "Mobile & Email verified" else "Verify mobile & email to unlock payouts",
+                icon = Icons.Rounded.VerifiedUser,
+                badgeText = if (session.isDualVerified) "VERIFIED" else "PENDING",
+                badgeColor = if (session.isDualVerified) Color(0xFF1B7A3E) else Color(0xFFE65100),
+                initiallyExpanded = !session.isDualVerified,
+                modifier = Modifier.testTag("vendor_hub_section_verification"),
+            ) {
+                AccountVerificationCard(
+                    session = session,
+                    isBusy = sessionUiState.profileVerifyBusy,
+                    statusMessage = sessionUiState.profileVerifyStatus,
+                    errorMessage = sessionUiState.profileVerifyError,
+                    onSendContactOtp = onSendContactOtp,
+                    onVerifyAndLinkContact = onVerifyAndLinkContact,
+                )
+            }
         }
 
-        // 2. Tapri Profile, Pincode & Compulsory Google Maps Pin Card + Edit Button
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth().testTag("vendor_profile_summary_card"),
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        // 2. Tapri Profile, Pincode & Google Maps Pin
+        item(key = "hub_section_profile") {
+            CollapsibleSectionCard(
+                title = vendor.name,
+                subtitle = "${vendor.localityName.ifBlank { vendor.zoneId }} • ${if (vendor.acceptsPreorders) "Walk-In + Pre-Order" else "Walk-In Only"}",
+                icon = Icons.Rounded.Storefront,
+                badgeText = if (vendor.isOpen) "OPEN" else "CLOSED",
+                badgeColor = if (vendor.isOpen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                initiallyExpanded = false,
+                modifier = Modifier.testTag("vendor_hub_section_profile"),
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().testTag("vendor_profile_summary_card"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(vendor.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                if (vendor.isPureVeg == true) {
-                                    PureVegBadge()
-                                }
-                            }
-                            Text(vendor.specialty, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text(
-                                text = if (vendor.acceptsPreorders) "Mode: Walk-In + Pre-Order" else "Mode: Walk-In Only",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                        Surface(
-                            color = if (vendor.isOpen) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.errorContainer,
-                            shape = CircleShape,
-                        ) {
-                            Text(
-                                text = if (vendor.isOpen) "OPEN" else "CLOSED",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = if (vendor.isOpen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            )
+                        Text(
+                            text = vendor.specialty,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (vendor.isPureVeg == true) {
+                            PureVegBadge()
                         }
                     }
 
@@ -1478,93 +1488,145 @@ private fun VendorGrowthHubTab(
             }
         }
 
-        // 2A. Profile Income Section (Lifetime Total + Last 30 Days Daily EOD Income)
-        item {
-            VendorProfileIncomeSection(
-                historyData = state.historyData,
-                isLoading = state.historyLoading,
-                onRefresh = onRefreshIncome,
-                onOpenDateHistory = onOpenDateHistory,
-            )
-        }
-
-        // 2B. Tapri Food Banner Upload Card (Zero-Permission Photo Picker)
-        item {
-            VendorFoodBannerCard(
-                bannerUrl = vendor.bannerUrl(configuredBaseUrl),
-                vendorName = vendor.name,
-                isUploading = state.bannerUploading,
-                onUploadBanner = onUploadFoodBanner,
-            )
-        }
-
-        // 3. Free Voice Soundbox (₹0/month Built-In Spoken UPI Token Alerts — Hindi / Indian English)
-        item {
-            VendorVoiceSoundboxCard(
-                enabled = soundboxEnabled,
-                language = soundboxLanguage,
-                onToggleEnabled = onToggleSoundbox,
-                onSelectLanguage = onSelectSoundboxLanguage,
-                onTestSoundbox = onTestSoundbox,
-            )
-        }
-
-        // 4. Automated PAN + Aadhaar e-KYC Card + Razorpay Route Linked Account
-        item {
-            VendorAutomatedKycCard(
-                kyc = dashboard.kyc,
-                initialRazorpayAccountId = vendor.razorpayAccountId,
-                isBusy = state.kycBusy,
-                aadhaarOtpSent = state.kycAadhaarOtpSent,
-                message = state.kycMessage,
-                error = state.kycError,
-                onVerifyPan = onVerifyPan,
-                onSendAadhaarOtp = onSendAadhaarOtp,
-                onVerifyAadhaarOtp = onVerifyAadhaarOtp,
-                onSavePayout = onSaveKycPayout,
-            )
-        }
-
-        // 5. Scannable ISO Tapri Counter QR (Customers Scan This at Your Counter! Tap to Zoom!)
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth().testTag("vendor_counter_qr_card"),
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+        // 3. Scannable ISO Tapri Counter QR
+        item(key = "hub_section_qr") {
+            CollapsibleSectionCard(
+                title = "Tapri Counter QR",
+                subtitle = "Scan-to-order QR for walk-in customers",
+                icon = Icons.Rounded.QrCode2,
+                initiallyExpanded = false,
+                modifier = Modifier.testTag("vendor_hub_section_qr"),
             ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                Surface(
+                    modifier = Modifier.fillMaxWidth().testTag("vendor_counter_qr_card"),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
                 ) {
-                    Text("Your Tapri Counter QR (Tap to Enlarge)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(
-                        "Walk-in customers scan this ISO QR with ChahSamosa to pay via UPI with ChahPass 5% off & get instant spoken Voice Soundbox confirmation at just 2% repeat fee!",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    TokenQrMatrix(
-                        payload = "CHAH_TAPRI:${vendor.id}",
-                        size = 168.dp,
-                        zoomTitle = vendor.name,
-                        zoomSubtitle = "Scan with ChahSamosa App to Order & Pay",
-                    )
-                    Text(
-                        text = "ID: CHAH_TAPRI:${vendor.id}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
-                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text("Tap QR to Enlarge & Print", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Walk-in customers scan this ISO QR with ChahSamosa to pay via UPI with ChahPass instant discounts & get spoken Voice Soundbox confirmation at just 2% repeat fee.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TokenQrMatrix(
+                            payload = "CHAH_TAPRI:${vendor.id}",
+                            size = 168.dp,
+                            zoomTitle = vendor.name,
+                            zoomSubtitle = "Scan with ChahSamosa App to Order & Pay",
+                        )
+                        Text(
+                            text = "ID: CHAH_TAPRI:${vendor.id}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                        )
+                    }
                 }
             }
         }
 
-        // 6. Free Branded Cups Milestone
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        // 4. Tapri Food Banner Upload Card (Zero-Permission Photo Picker)
+        item(key = "hub_section_banner") {
+            CollapsibleSectionCard(
+                title = "Tapri Food Banner",
+                subtitle = if (!vendor.bannerUrl(configuredBaseUrl).isNullOrBlank()) "Live cover photo set" else "Upload a tapri photo for Discover",
+                icon = Icons.Rounded.PhotoCamera,
+                initiallyExpanded = false,
+                modifier = Modifier.testTag("vendor_hub_section_banner"),
             ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Free Branded Kulhads / Paper Cups", style = MaterialTheme.typography.titleMedium)
+                VendorFoodBannerCard(
+                    bannerUrl = vendor.bannerUrl(configuredBaseUrl),
+                    vendorName = vendor.name,
+                    isUploading = state.bannerUploading,
+                    onUploadBanner = onUploadFoodBanner,
+                )
+            }
+        }
+
+        // 5. Profile Income Section (Lazy loaded ONLY when expanded to save server hits!)
+        item(key = "hub_section_income") {
+            CollapsibleSectionCard(
+                title = "Lifetime & 30-Day Income",
+                subtitle = state.historyData?.let { "Lifetime net: ${formatRupees(it.lifetimeIncome.totalNetPaise)}" } ?: "Tap to load lifetime & 30-day ledger",
+                icon = Icons.Rounded.TrendingUp,
+                initiallyExpanded = false,
+                onExpand = {
+                    if (state.historyData == null && !state.historyLoading) {
+                        onRefreshIncome()
+                    }
+                },
+                modifier = Modifier.testTag("vendor_hub_section_income"),
+            ) {
+                VendorProfileIncomeSection(
+                    historyData = state.historyData,
+                    isLoading = state.historyLoading,
+                    onRefresh = onRefreshIncome,
+                    onOpenDateHistory = onOpenDateHistory,
+                )
+            }
+        }
+
+        // 6. Free Voice Soundbox
+        item(key = "hub_section_soundbox") {
+            CollapsibleSectionCard(
+                title = "Free Voice Soundbox",
+                subtitle = if (soundboxEnabled) "Active (${soundboxLanguage.shortLabel})" else "Muted",
+                icon = if (soundboxEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                badgeText = if (soundboxEnabled) "ON" else "OFF",
+                badgeColor = if (soundboxEnabled) Color(0xFF1B7A3E) else MaterialTheme.colorScheme.onSurfaceVariant,
+                initiallyExpanded = false,
+                modifier = Modifier.testTag("vendor_hub_section_soundbox"),
+            ) {
+                VendorVoiceSoundboxCard(
+                    enabled = soundboxEnabled,
+                    language = soundboxLanguage,
+                    onToggleEnabled = onToggleSoundbox,
+                    onSelectLanguage = onSelectSoundboxLanguage,
+                    onTestSoundbox = onTestSoundbox,
+                )
+            }
+        }
+
+        // 7. Automated PAN + Aadhaar e-KYC & Bank Payout Setup
+        item(key = "hub_section_kyc") {
+            val kycDone = dashboard.kyc.kycStatus == "VERIFIED"
+            CollapsibleSectionCard(
+                title = "PAN, Aadhaar e-KYC & Bank Payout",
+                subtitle = if (kycDone) "Verified for automatic EOD transfers" else "Status: ${dashboard.kyc.kycStatus}",
+                icon = Icons.Rounded.Badge,
+                badgeText = dashboard.kyc.kycStatus,
+                badgeColor = if (kycDone) Color(0xFF1B7A3E) else Color(0xFFE65100),
+                initiallyExpanded = false,
+                modifier = Modifier.testTag("vendor_hub_section_kyc"),
+            ) {
+                VendorAutomatedKycCard(
+                    kyc = dashboard.kyc,
+                    initialRazorpayAccountId = vendor.razorpayAccountId,
+                    isBusy = state.kycBusy,
+                    aadhaarOtpSent = state.kycAadhaarOtpSent,
+                    message = state.kycMessage,
+                    error = state.kycError,
+                    onVerifyPan = onVerifyPan,
+                    onSendAadhaarOtp = onSendAadhaarOtp,
+                    onVerifyAadhaarOtp = onVerifyAadhaarOtp,
+                    onSavePayout = onSaveKycPayout,
+                )
+            }
+        }
+
+        // 8. Free Branded Cups Milestone
+        item(key = "hub_section_cups") {
+            CollapsibleSectionCard(
+                title = "Free Branded Kulhads / Cups",
+                subtitle = "${vendor.freeCupCredits} free cups earned • ${vendor.tapriProTier}",
+                icon = Icons.Rounded.LocalCafe,
+                initiallyExpanded = false,
+                modifier = Modifier.testTag("vendor_hub_section_cups"),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         "Credits Earned: ${vendor.freeCupCredits} free cups • Tier: ${vendor.tapriProTier}",
                         style = MaterialTheme.typography.titleSmall,
@@ -1575,12 +1637,20 @@ private fun VendorGrowthHubTab(
             }
         }
 
-        // 7. Play Store & Razorpay Mandatory Legal Policies + Account Deletion
-        item {
-            LegalComplianceCard(
-                isDeletingAccount = sessionUiState.isAuthBusy,
-                onDeleteAccount = onDeleteAccount,
-            )
+        // 9. Play Store & Razorpay Mandatory Legal Policies + Account Deletion
+        item(key = "hub_section_legal") {
+            CollapsibleSectionCard(
+                title = "Legal Policies & Account Deletion",
+                subtitle = "Privacy, Terms, Refund Policy & Delete Account",
+                icon = Icons.Rounded.Gavel,
+                initiallyExpanded = false,
+                modifier = Modifier.testTag("vendor_hub_section_legal"),
+            ) {
+                LegalComplianceCard(
+                    isDeletingAccount = sessionUiState.isAuthBusy,
+                    onDeleteAccount = onDeleteAccount,
+                )
+            }
         }
 
         item {

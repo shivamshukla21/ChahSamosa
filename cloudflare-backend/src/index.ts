@@ -27,7 +27,7 @@ import {
 } from './middleware';
 import { isValidNcrCoordinate, validateNcrPincode } from './ncrPincodes';
 import { executeTriggerPipeline, loadDynamicRules, replayTriggerExecution } from './pipeline';
-import { createRazorpayOrderWithRoute } from './razorpay';
+import { createRazorpayOrderWithRoute, fetchPaidRazorpayPaymentForOrder } from './razorpay';
 import { AppHttpError, type AppRole, type AuthClaims, type Env } from './types';
 
 export { VendorTokenBoardDO };
@@ -1181,6 +1181,33 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
     routeTransfer,
   });
 
+  // Save checkout intent before native Razorpay opens so if the user closes the app or presses Back
+  // right after UPI payment succeeds, webhook or /orders/me automatically recovers the paid order!
+  const checkoutIntent = (body.checkoutPayload && typeof body.checkoutPayload === 'object')
+    ? (body.checkoutPayload as Record<string, unknown>)
+    : null;
+  if (checkoutIntent || purpose === 'CHAHPASS') {
+    const now = Date.now();
+    await c.env.DB.prepare(
+      `INSERT OR REPLACE INTO pending_razorpay_checkouts
+       (razorpay_order_id, user_id, purpose, vendor_id, amount_paise, idempotency_key, payload_json, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`,
+    )
+      .bind(
+        order.razorpayOrderId,
+        auth.sub,
+        purpose,
+        vendorId || null,
+        amountPaise,
+        c.get('idempotencyKey')!,
+        JSON.stringify(checkoutIntent ?? { targetUserId: auth.sub }),
+        now,
+        now,
+      )
+      .run()
+      .catch(() => null);
+  }
+
   return c.json({
     razorpayOrderId: order.razorpayOrderId,
     amountPaise,
@@ -1195,6 +1222,8 @@ app.post('/api/v1/chahpass/activate', authGuardMiddleware, requireIdempotencyKey
   const auth = c.get('auth')!;
   await requireDualVerifiedUser(c.env, auth.sub);
   const body = (await c.req.json()) as Record<string, unknown>;
+  const rzpOrderId = String(body.razorpayOrderId ?? '').trim();
+  const rzpPaymentId = String(body.razorpayPaymentId ?? '').trim();
   const rules = await loadDynamicRules(c.env);
   const execResult = await executeTriggerPipeline({
     env: c.env,
@@ -1207,8 +1236,8 @@ app.post('/api/v1/chahpass/activate', authGuardMiddleware, requireIdempotencyKey
     userName: auth.name,
     roles: auth.roles,
     payload: {
-      razorpayOrderId: String(body.razorpayOrderId ?? '').trim(),
-      razorpayPaymentId: String(body.razorpayPaymentId ?? '').trim(),
+      razorpayOrderId: rzpOrderId,
+      razorpayPaymentId: rzpPaymentId,
       razorpaySignature: String(body.razorpaySignature ?? '').trim(),
       targetUserId: auth.sub,
     },
@@ -1216,11 +1245,20 @@ app.post('/api/v1/chahpass/activate', authGuardMiddleware, requireIdempotencyKey
     state: {},
   });
 
+  if (rzpOrderId) {
+    await c.env.DB.prepare(
+      `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', updated_at = ? WHERE razorpay_order_id = ?`,
+    )
+      .bind(Date.now(), rzpOrderId)
+      .run()
+      .catch(() => null);
+  }
+
   return c.json({
     activated: true,
     execId: execResult.execId,
     chahPassExpiresAt: Number(execResult.result.chahPassExpiresAt ?? 0),
-    bonusChahCoins: Number(execResult.result.bonusChahCoins ?? 25),
+    bonusChahCoins: Number(execResult.result.bonusChahCoins ?? 5),
   });
 });
 
@@ -1365,6 +1403,161 @@ app.post('/api/v1/orders/:orderId/rate', authGuardMiddleware, async (c) => {
   });
 });
 
+async function recoverPendingCheckoutForRazorpayOrder(
+  env: Env,
+  executionCtx: ExecutionContext,
+  razorpayOrderId: string,
+  razorpayPaymentId: string,
+  customerVpa?: string | null,
+): Promise<boolean> {
+  const pending = await env.DB.prepare(
+    `SELECT * FROM pending_razorpay_checkouts WHERE razorpay_order_id = ? AND status = 'PENDING' LIMIT 1`,
+  )
+    .bind(razorpayOrderId)
+    .first<{
+      razorpay_order_id: string;
+      user_id: string;
+      purpose: string;
+      vendor_id: string | null;
+      idempotency_key: string;
+      payload_json: string;
+    }>()
+    .catch(() => null);
+
+  if (!pending) return false;
+
+  const existingOrder = await env.DB.prepare(
+    `SELECT id FROM orders WHERE razorpay_order_id = ? OR razorpay_payment_id = ? LIMIT 1`,
+  )
+    .bind(razorpayOrderId, razorpayPaymentId)
+    .first<{ id: string }>();
+
+  if (existingOrder) {
+    await env.DB.prepare(
+      `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', recovered_order_id = ?, updated_at = ? WHERE razorpay_order_id = ?`,
+    )
+      .bind(existingOrder.id, Date.now(), razorpayOrderId)
+      .run()
+      .catch(() => null);
+    return true;
+  }
+
+  const user = await env.DB.prepare(`SELECT id, full_name, email, roles_json FROM users WHERE id = ? LIMIT 1`)
+    .bind(pending.user_id)
+    .first<{ id: string; full_name: string; email: string | null; roles_json: string }>();
+  if (!user) return false;
+
+  const savedPayload = JSON.parse(pending.payload_json || '{}') as Record<string, unknown>;
+  const rules = await loadDynamicRules(env);
+  const roles = normalizeStrictSingleRole(user.roles_json);
+
+  try {
+    if (pending.purpose === 'CHAHPASS') {
+      await executeTriggerPipeline({
+        env,
+        executionCtx,
+        execId: `exec_rec_${crypto.randomUUID().slice(0, 10)}`,
+        triggerCode: 'TRG_CHAHPASS_ACTIVATE',
+        idempotencyKey: `rec_pass_${razorpayOrderId}`,
+        userId: user.id,
+        userEmail: user.email ?? '',
+        userName: user.full_name,
+        roles,
+        payload: {
+          ...savedPayload,
+          razorpayOrderId,
+          razorpayPaymentId,
+          serverVerifiedPayment: true,
+          targetUserId: user.id,
+        },
+        rules,
+        state: {},
+      });
+      await env.DB.prepare(
+        `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', updated_at = ? WHERE razorpay_order_id = ?`,
+      )
+        .bind(Date.now(), razorpayOrderId)
+        .run()
+        .catch(() => null);
+      return true;
+    }
+
+    const res = await executeTriggerPipeline({
+      env,
+      executionCtx,
+      execId: `exec_rec_${crypto.randomUUID().slice(0, 10)}`,
+      triggerCode: 'TRG_WALKIN_ORDER_PAY',
+      idempotencyKey: pending.idempotency_key || `rec_ord_${razorpayOrderId}`,
+      userId: user.id,
+      userEmail: user.email ?? '',
+      userName: user.full_name,
+      roles,
+      payload: {
+        ...savedPayload,
+        paymentMethod: 'RAZORPAY',
+        razorpayOrderId,
+        razorpayPaymentId,
+        customerVpa: customerVpa ?? undefined,
+        serverVerifiedPayment: true,
+      },
+      rules,
+      state: {},
+    });
+
+    await env.DB.prepare(
+      `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', recovered_order_id = ?, updated_at = ? WHERE razorpay_order_id = ?`,
+    )
+      .bind(String(res.result.orderId ?? ''), Date.now(), razorpayOrderId)
+      .run()
+      .catch(() => null);
+    return true;
+  } catch (err) {
+    // If order already created concurrently by client, mark completed
+    const after = await env.DB.prepare(
+      `SELECT id FROM orders WHERE razorpay_order_id = ? OR razorpay_payment_id = ? LIMIT 1`,
+    )
+      .bind(razorpayOrderId, razorpayPaymentId)
+      .first<{ id: string }>();
+    if (after) {
+      await env.DB.prepare(
+        `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', recovered_order_id = ?, updated_at = ? WHERE razorpay_order_id = ?`,
+      )
+        .bind(after.id, Date.now(), razorpayOrderId)
+        .run()
+        .catch(() => null);
+      return true;
+    }
+    console.error('Pending checkout recovery error:', razorpayOrderId, err);
+    return false;
+  }
+}
+
+async function reconcilePendingCheckoutsForUser(
+  env: Env,
+  executionCtx: ExecutionContext,
+  userId: string,
+): Promise<void> {
+  const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+  const pendingRows = await env.DB.prepare(
+    `SELECT razorpay_order_id FROM pending_razorpay_checkouts
+     WHERE user_id = ? AND status = 'PENDING' AND created_at >= ?
+     ORDER BY created_at DESC LIMIT 3`,
+  )
+    .bind(userId, twoHoursAgo)
+    .all<{ razorpay_order_id: string }>()
+    .catch(() => ({ results: [] as Array<{ razorpay_order_id: string }> }));
+
+  const rows = pendingRows.results ?? [];
+  if (rows.length === 0) return;
+
+  for (const row of rows) {
+    const paid = await fetchPaidRazorpayPaymentForOrder(env, row.razorpay_order_id).catch(() => null);
+    if (paid) {
+      await recoverPendingCheckoutForRazorpayOrder(env, executionCtx, row.razorpay_order_id, paid.id, paid.vpa);
+    }
+  }
+}
+
 app.post('/api/v1/webhooks/razorpay', async (c) => {
   const rawBody = await c.req.text();
   const signature = c.req.header('X-Razorpay-Signature') ?? '';
@@ -1377,16 +1570,31 @@ app.post('/api/v1/webhooks/razorpay', async (c) => {
     throw new AppHttpError(400, 'INVALID_WEBHOOK_SIGNATURE', 'Invalid Signature', 'Razorpay webhook signature mismatch.');
   }
 
-  const event = JSON.parse(rawBody) as { event?: string; payload?: { payment?: { entity?: { id?: string; order_id?: string; vpa?: string } } } };
-  if (event.event === 'payment.captured') {
+  const event = JSON.parse(rawBody) as {
+    event?: string;
+    payload?: { payment?: { entity?: { id?: string; order_id?: string; vpa?: string } } };
+  };
+  if (event.event === 'payment.captured' || event.event === 'order.paid') {
     const entity = event.payload?.payment?.entity;
     if (entity?.order_id && entity?.id) {
-      await c.env.DB.prepare(
+      const updateRes = await c.env.DB.prepare(
         `UPDATE orders SET payment_status = 'PAID', razorpay_payment_id = ?, customer_vpa = COALESCE(customer_vpa, ?), updated_at = ?
          WHERE razorpay_order_id = ?`,
       )
         .bind(entity.id, entity.vpa ?? null, Date.now(), entity.order_id)
         .run();
+
+      if (!updateRes.meta.changes || updateRes.meta.changes === 0) {
+        // Customer closed app or pressed Back right after UPI succeeded — auto-create order server-side!
+        await recoverPendingCheckoutForRazorpayOrder(c.env, c.executionCtx, entity.order_id, entity.id, entity.vpa);
+      } else {
+        await c.env.DB.prepare(
+          `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', updated_at = ? WHERE razorpay_order_id = ?`,
+        )
+          .bind(Date.now(), entity.order_id)
+          .run()
+          .catch(() => null);
+      }
     }
   }
   return c.json({ received: true });
@@ -1403,13 +1611,44 @@ app.post('/api/v1/triggers/execute', authGuardMiddleware, rateLimitMiddleware(40
     throw new AppHttpError(400, 'MISSING_TRIGGER_CODE', 'Bad Request', 'triggerCode is required.');
   }
 
-  // Idempotency replay guard for checkout orders
+  // Idempotency / webhook-recovery replay guard for checkout orders
   if (triggerCode === 'TRG_WALKIN_ORDER_PAY') {
-    const existing = await c.env.DB.prepare(`SELECT id, token_code, status, gross_paise FROM orders WHERE idempotency_key = ? AND customer_id = ?`)
-      .bind(idempotencyKey, auth.sub)
-      .first();
+    const rzpPayId = String(body.payload?.razorpayPaymentId ?? '').trim();
+    const rzpOrdId = String(body.payload?.razorpayOrderId ?? '').trim();
+    const existing = await c.env.DB.prepare(
+      `SELECT id, token_code, status, gross_paise, instant_discount_paise, chahcoins_earned, chahcoins_redeemed
+       FROM orders
+       WHERE customer_id = ? AND (idempotency_key = ? OR (razorpay_payment_id IS NOT NULL AND razorpay_payment_id = ?) OR (razorpay_order_id IS NOT NULL AND razorpay_order_id = ?))
+       LIMIT 1`,
+    )
+      .bind(auth.sub, idempotencyKey, rzpPayId || '__none__', rzpOrdId || '__none__')
+      .first<Record<string, unknown>>();
     if (existing) {
-      return c.json({ idempotentReplay: true, order: existing });
+      if (rzpOrdId) {
+        await c.env.DB.prepare(
+          `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', recovered_order_id = ?, updated_at = ? WHERE razorpay_order_id = ?`,
+        )
+          .bind(String(existing.id), Date.now(), rzpOrdId)
+          .run()
+          .catch(() => null);
+      }
+      return c.json({
+        execId: `exec_idemp_${String(existing.id).slice(-8)}`,
+        status: 'SUCCESS',
+        totalMs: 1,
+        traces: [],
+        idempotentReplay: true,
+        result: {
+          orderId: existing.id,
+          tokenCode: existing.token_code,
+          status: existing.status,
+          grossPaise: existing.gross_paise,
+          instantDiscountPaise: existing.instant_discount_paise,
+          chahCoinsEarned: existing.chahcoins_earned,
+          chahCoinsRedeemed: existing.chahcoins_redeemed,
+        },
+        order: existing,
+      });
     }
   }
 
@@ -1429,6 +1668,18 @@ app.post('/api/v1/triggers/execute', authGuardMiddleware, rateLimitMiddleware(40
     state: {},
   });
 
+  if (triggerCode === 'TRG_WALKIN_ORDER_PAY') {
+    const rzpOrdId = String(body.payload?.razorpayOrderId ?? '').trim();
+    if (rzpOrdId) {
+      await c.env.DB.prepare(
+        `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', recovered_order_id = ?, updated_at = ? WHERE razorpay_order_id = ?`,
+      )
+        .bind(String(execution.result.orderId ?? ''), Date.now(), rzpOrdId)
+        .run()
+        .catch(() => null);
+    }
+  }
+
   return c.json(execution, 200);
 });
 
@@ -1437,6 +1688,9 @@ app.post('/api/v1/triggers/execute', authGuardMiddleware, rateLimitMiddleware(40
 // ---------------------------------------------------------------------------
 app.get('/api/v1/orders/me', authGuardMiddleware, async (c) => {
   const auth = c.get('auth')!;
+  // Auto-reconcile any paid Razorpay checkout if user pressed Back or killed app mid-confirmation
+  await reconcilePendingCheckoutsForUser(c.env, c.executionCtx, auth.sub);
+
   const ordersRes = await c.env.DB.prepare(
     `SELECT o.*,
             v.name AS vendor_name,
@@ -1503,7 +1757,7 @@ app.get('/api/v1/leaderboard/:zoneId', rateLimitMiddleware(60, 'leaderboard'), a
       `SELECT user_id, display_name, verified_orders, streak_days, points
        FROM monthly_customer_scores
        WHERE month_key = ? AND zone_id = ?
-       ORDER BY points DESC LIMIT 20`,
+       ORDER BY points DESC LIMIT 5`,
     )
       .bind(monthKey, zoneId)
       .all(),
@@ -1511,7 +1765,7 @@ app.get('/api/v1/leaderboard/:zoneId', rateLimitMiddleware(60, 'leaderboard'), a
       `SELECT vendor_id, vendor_name, verified_orders, hygiene_score, freshness_sla_pct, score
        FROM monthly_vendor_scores
        WHERE month_key = ? AND zone_id = ?
-       ORDER BY score DESC LIMIT 15`,
+       ORDER BY score DESC LIMIT 5`,
     )
       .bind(monthKey, zoneId)
       .all(),
@@ -1552,20 +1806,27 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
       .bind(vendorId)
       .all(),
     c.env.DB.prepare(
-      `SELECT COALESCE(SUM(gross_paise), 0) AS gross_paise,
-              COALESCE(SUM(commission_paise), 0) AS commission_paise,
-              COALESCE(SUM(gst_paise), 0) AS gst_paise,
-              COALESCE(SUM(CASE WHEN entry_type = 'REFERRAL_BONUS' THEN net_delta_paise ELSE 0 END), 0) AS bonus_paise,
-              COALESCE(SUM(net_delta_paise), 0) AS net_payable_paise
-       FROM vendor_settlement_ledger
-       WHERE vendor_id = ? AND settlement_date = ?`,
+      `SELECT COALESCE(SUM(l.gross_paise), 0) AS gross_paise,
+              COALESCE(SUM(l.commission_paise), 0) AS commission_paise,
+              COALESCE(SUM(l.gst_paise), 0) AS gst_paise,
+              COALESCE(SUM(CASE WHEN l.entry_type = 'REFERRAL_BONUS' THEN l.net_delta_paise ELSE 0 END), 0) AS bonus_paise,
+              COALESCE(SUM(l.net_delta_paise), 0) AS net_payable_paise
+       FROM vendor_settlement_ledger l
+       LEFT JOIN orders o ON o.id = l.order_id
+       WHERE l.vendor_id = ?
+         AND l.settlement_date = ?
+         AND l.settlement_status != 'VOIDED'
+         AND (l.order_id IS NULL OR o.status != 'CANCELLED')`,
     )
       .bind(vendorId, todayIst)
       .first(),
     c.env.DB.prepare(
-      `SELECT COALESCE(SUM(net_delta_paise), 0) AS pending_hold_paise
-       FROM vendor_settlement_ledger
-       WHERE vendor_id = ? AND settlement_status = 'PENDING'`,
+      `SELECT COALESCE(SUM(l.net_delta_paise), 0) AS pending_hold_paise
+       FROM vendor_settlement_ledger l
+       LEFT JOIN orders o ON o.id = l.order_id
+       WHERE l.vendor_id = ?
+         AND l.settlement_status = 'PENDING'
+         AND (l.order_id IS NULL OR o.status != 'CANCELLED')`,
     )
       .bind(vendorId)
       .first<{ pending_hold_paise: number }>(),
@@ -1648,29 +1909,31 @@ app.get('/api/v1/vendor/history', authGuardMiddleware, requireRole('VENDOR', 'OP
       .bind(vendor.id, selectedDate)
       .all<Record<string, unknown>>(),
     c.env.DB.prepare(
-      `SELECT settlement_date,
-              COUNT(CASE WHEN entry_type = 'ORDER_PAYABLE' AND settlement_status != 'VOIDED' THEN 1 END) AS order_count,
-              COALESCE(SUM(CASE WHEN settlement_status != 'VOIDED' THEN gross_paise ELSE 0 END), 0) AS gross_paise,
-              COALESCE(SUM(CASE WHEN settlement_status != 'VOIDED' THEN commission_paise + gst_paise ELSE 0 END), 0) AS fees_paise,
-              COALESCE(SUM(CASE WHEN settlement_status != 'VOIDED' THEN net_delta_paise ELSE 0 END), 0) AS net_paise,
-              COALESCE(SUM(CASE WHEN settlement_status = 'SETTLED' THEN net_delta_paise ELSE 0 END), 0) AS settled_paise,
-              COALESCE(SUM(CASE WHEN settlement_status = 'PENDING' THEN net_delta_paise ELSE 0 END), 0) AS pending_paise
-       FROM vendor_settlement_ledger
-       WHERE vendor_id = ? AND settlement_date >= ?
-       GROUP BY settlement_date
-       ORDER BY settlement_date DESC
+      `SELECT l.settlement_date,
+              COUNT(CASE WHEN l.entry_type = 'ORDER_PAYABLE' AND l.settlement_status != 'VOIDED' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN 1 END) AS order_count,
+              COALESCE(SUM(CASE WHEN l.settlement_status != 'VOIDED' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN l.gross_paise ELSE 0 END), 0) AS gross_paise,
+              COALESCE(SUM(CASE WHEN l.settlement_status != 'VOIDED' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN l.commission_paise + l.gst_paise ELSE 0 END), 0) AS fees_paise,
+              COALESCE(SUM(CASE WHEN l.settlement_status != 'VOIDED' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN l.net_delta_paise ELSE 0 END), 0) AS net_paise,
+              COALESCE(SUM(CASE WHEN l.settlement_status = 'SETTLED' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN l.net_delta_paise ELSE 0 END), 0) AS settled_paise,
+              COALESCE(SUM(CASE WHEN l.settlement_status = 'PENDING' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN l.net_delta_paise ELSE 0 END), 0) AS pending_paise
+       FROM vendor_settlement_ledger l
+       LEFT JOIN orders o ON o.id = l.order_id
+       WHERE l.vendor_id = ? AND l.settlement_date >= ?
+       GROUP BY l.settlement_date
+       ORDER BY l.settlement_date DESC
        LIMIT 31`,
     )
       .bind(vendor.id, thirtyDaysAgoKey)
       .all<Record<string, unknown>>(),
     c.env.DB.prepare(
-      `SELECT COUNT(CASE WHEN entry_type = 'ORDER_PAYABLE' AND settlement_status != 'VOIDED' THEN 1 END) AS total_orders,
-              COALESCE(SUM(CASE WHEN settlement_status != 'VOIDED' THEN gross_paise ELSE 0 END), 0) AS total_gross_paise,
-              COALESCE(SUM(CASE WHEN settlement_status != 'VOIDED' THEN net_delta_paise ELSE 0 END), 0) AS total_net_paise,
-              COALESCE(SUM(CASE WHEN settlement_status = 'SETTLED' THEN net_delta_paise ELSE 0 END), 0) AS total_settled_paise,
-              COALESCE(SUM(CASE WHEN settlement_status = 'PENDING' THEN net_delta_paise ELSE 0 END), 0) AS total_pending_paise
-       FROM vendor_settlement_ledger
-       WHERE vendor_id = ?`,
+      `SELECT COUNT(CASE WHEN l.entry_type = 'ORDER_PAYABLE' AND l.settlement_status != 'VOIDED' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN 1 END) AS total_orders,
+              COALESCE(SUM(CASE WHEN l.settlement_status != 'VOIDED' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN l.gross_paise ELSE 0 END), 0) AS total_gross_paise,
+              COALESCE(SUM(CASE WHEN l.settlement_status != 'VOIDED' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN l.net_delta_paise ELSE 0 END), 0) AS total_net_paise,
+              COALESCE(SUM(CASE WHEN l.settlement_status = 'SETTLED' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN l.net_delta_paise ELSE 0 END), 0) AS total_settled_paise,
+              COALESCE(SUM(CASE WHEN l.settlement_status = 'PENDING' AND (l.order_id IS NULL OR o.status != 'CANCELLED') THEN l.net_delta_paise ELSE 0 END), 0) AS total_pending_paise
+       FROM vendor_settlement_ledger l
+       LEFT JOIN orders o ON o.id = l.order_id
+       WHERE l.vendor_id = ?`,
     )
       .bind(vendor.id)
       .first<Record<string, unknown>>(),
@@ -2784,19 +3047,19 @@ app.patch('/api/v1/ops/rules', authGuardMiddleware, requireRole('OPS_ADMIN'), as
   return c.json({ updated: true });
 });
 
-// Optimized Severity-Filtered Traces (default: PROBLEMS = CRITICAL + WARNING + non-PROCESSED)
+// Optimized Severity-Filtered Traces (default: PROBLEMS = CRITICAL + WARNING + non-PROCESSED, excluding dismissed)
 app.get('/api/v1/ops/traces', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
   const severityFilter = (c.req.query('severity') ?? 'PROBLEMS').toUpperCase();
-  let whereSql = '';
+  let whereSql = `WHERE COALESCE(is_dismissed, 0) = 0`;
   const bindings: unknown[] = [];
 
   if (severityFilter === 'PROBLEMS') {
-    whereSql = `WHERE severity IN ('CRITICAL', 'WARNING') OR execution_state IN ('WAITING', 'TO_BE_PROCESSED', 'UNDER_PROCESSING', 'FAILED', 'ROLLED_BACK')`;
+    whereSql += ` AND (severity IN ('CRITICAL', 'WARNING') OR execution_state IN ('WAITING', 'TO_BE_PROCESSED', 'UNDER_PROCESSING', 'FAILED', 'ROLLED_BACK'))`;
   } else if (['CRITICAL', 'WARNING', 'INFO'].includes(severityFilter)) {
-    whereSql = `WHERE severity = ?`;
+    whereSql += ` AND severity = ?`;
     bindings.push(severityFilter);
   } else if (['WAITING', 'TO_BE_PROCESSED', 'UNDER_PROCESSING', 'PROCESSED', 'ROLLED_BACK', 'FAILED'].includes(severityFilter)) {
-    whereSql = `WHERE execution_state = ?`;
+    whereSql += ` AND execution_state = ?`;
     bindings.push(severityFilter);
   }
 
@@ -2818,7 +3081,7 @@ app.get('/api/v1/ops/traces', authGuardMiddleware, requireRole('OPS_ADMIN'), asy
               SUM(CASE WHEN severity = 'INFO' THEN 1 ELSE 0 END) AS info_count,
               SUM(CASE WHEN execution_state IN ('WAITING', 'TO_BE_PROCESSED') THEN 1 ELSE 0 END) AS queued_count
        FROM trigger_execution_logs
-       WHERE created_at >= ?`,
+       WHERE created_at >= ? AND COALESCE(is_dismissed, 0) = 0`,
     )
       .bind(Date.now() - 24 * 60 * 60 * 1000)
       .first<Record<string, unknown>>(),
@@ -2834,6 +3097,27 @@ app.get('/api/v1/ops/traces', authGuardMiddleware, requireRole('OPS_ADMIN'), asy
     },
     traces: rows.results ?? [],
   });
+});
+
+// Dismiss / Clear an individual resolved trace card from the Ops Traces feed
+app.delete('/api/v1/ops/traces/:execId', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const execId = c.req.param('execId');
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `UPDATE trigger_execution_logs SET is_dismissed = 1, updated_at = ? WHERE exec_id = ?`,
+  )
+    .bind(now, execId)
+    .run();
+  await recordOpsAuditLog(
+    c.env,
+    auth,
+    'TRACE_DISMISS',
+    execId,
+    'INFO',
+    `Dismissed resolved trace ${execId} from active Traces view`,
+  );
+  return c.json({ dismissed: true, execId });
 });
 
 app.get('/api/v1/ops/bypass-alerts', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
@@ -2865,12 +3149,14 @@ app.get('/api/v1/ops/eod', authGuardMiddleware, requireRole('OPS_ADMIN'), async 
               SUM(l.net_delta_paise) AS pending_net_paise,
               MIN(l.settlement_date) AS oldest_date,
               MAX(l.settlement_date) AS latest_date
-       FROM vendor_settlement_ledger l
-       JOIN vendors v ON v.id = l.vendor_id
-       WHERE l.settlement_status = 'PENDING'
-       GROUP BY l.vendor_id
-       HAVING pending_net_paise > 0
-       ORDER BY pending_net_paise DESC`,
+        FROM vendor_settlement_ledger l
+        JOIN vendors v ON v.id = l.vendor_id
+        LEFT JOIN orders o ON o.id = l.order_id
+        WHERE l.settlement_status = 'PENDING'
+          AND (l.order_id IS NULL OR o.status != 'CANCELLED')
+        GROUP BY l.vendor_id
+        HAVING pending_net_paise > 0
+        ORDER BY pending_net_paise DESC`,
     ).all<Record<string, unknown>>(),
     c.env.DB.prepare(
       `SELECT id, name, pincode, kyc_status, payout_vpa, razorpay_account_id, is_open, daily_order_count
@@ -3097,29 +3383,84 @@ app.post('/api/v1/support/chat', authGuardMiddleware, rateLimitMiddleware(15, 'a
     throw new AppHttpError(400, 'EMPTY_MESSAGE', 'Bad Request', 'Message cannot be empty.');
   }
 
-  const [wallet, latestOrder] = await Promise.all([
+  // Extract any specific order token mentioned by the customer (e.g. #D12, D12, order N11)
+  const mentionedTokens = Array.from(
+    new Set(
+      Array.from(userMessage.matchAll(/(?:#|\border\s+|\btoken\s+)?\b([A-Za-z]\d{1,3})\b/gi)).map((m) =>
+        m[1].toUpperCase(),
+      ),
+    ),
+  );
+
+  const [wallet, recentOrdersRes] = await Promise.all([
     c.env.DB.prepare(`SELECT chahcoins_balance, streak_count, chahpass_expires_at FROM wallets WHERE user_id = ?`)
       .bind(auth.sub)
       .first<{ chahcoins_balance: number; streak_count: number; chahpass_expires_at: number }>(),
     c.env.DB.prepare(
-      `SELECT o.id, o.token_code, o.status, o.gross_paise, o.payment_method, v.name AS vendor_name
+      `SELECT o.id, o.token_code, o.status, o.payment_status, o.refund_id, o.gross_paise,
+              o.instant_discount_paise, o.chahcoins_earned, o.chahcoins_redeemed,
+              o.payment_method, o.created_at, v.name AS vendor_name
        FROM orders o JOIN vendors v ON v.id = o.vendor_id
-       WHERE o.customer_id = ? ORDER BY o.created_at DESC LIMIT 1`,
+       WHERE o.customer_id = ?
+       ORDER BY o.created_at DESC LIMIT 8`,
     )
       .bind(auth.sub)
-      .first<Record<string, unknown>>(),
+      .all<Record<string, unknown>>(),
   ]);
+
+  const recentOrders = (recentOrdersRes.results ?? []) as Array<Record<string, unknown>>;
+
+  // If the customer mentioned a token not in the latest 8 orders, fetch that exact order too
+  const loadedCodes = new Set(recentOrders.map((o) => String(o.token_code ?? '').toUpperCase()));
+  const missingTokens = mentionedTokens.filter((code) => !loadedCodes.has(code));
+  if (missingTokens.length > 0) {
+    const placeholders = missingTokens.map(() => '?').join(',');
+    const extraRes = await c.env.DB.prepare(
+      `SELECT o.id, o.token_code, o.status, o.payment_status, o.refund_id, o.gross_paise,
+              o.instant_discount_paise, o.chahcoins_earned, o.chahcoins_redeemed,
+              o.payment_method, o.created_at, v.name AS vendor_name
+       FROM orders o JOIN vendors v ON v.id = o.vendor_id
+       WHERE o.customer_id = ? AND UPPER(o.token_code) IN (${placeholders})
+       ORDER BY o.created_at DESC LIMIT 5`,
+    )
+      .bind(auth.sub, ...missingTokens)
+      .all<Record<string, unknown>>();
+    for (const row of extraRes.results ?? []) {
+      recentOrders.push(row);
+    }
+  }
+
+  const formatOrderLine = (o: Record<string, unknown>): string => {
+    const gross = Number(o.gross_paise ?? 0);
+    const disc = Number(o.instant_discount_paise ?? 0);
+    const paid = Math.max(0, gross - disc);
+    const refund = o.refund_id ? `refund_id=${String(o.refund_id)} (REFUND INITIATED)` : 'refund_id=none';
+    return `- Token #${String(o.token_code)} | Tapri: ${String(o.vendor_name)} | status=${String(o.status)} | payment_status=${String(o.payment_status)} | ${refund} | paid=₹${(paid / 100).toFixed(2)} (gross ₹${(gross / 100).toFixed(2)})`;
+  };
+
+  const matchedOrders = mentionedTokens.length > 0
+    ? recentOrders.filter((o) => mentionedTokens.includes(String(o.token_code ?? '').toUpperCase()))
+    : [];
+
+  const ordersContextBlock = recentOrders.length > 0
+    ? [
+        matchedOrders.length > 0
+          ? `EXACT ORDER(S) MENTIONED BY USER (ANSWER STRICTLY ABOUT THESE):\n${matchedOrders.map(formatOrderLine).join('\n')}`
+          : '',
+        `Customer's Recent Orders (newest first):\n${recentOrders.map(formatOrderLine).join('\n')}`,
+      ].filter(Boolean).join('\n')
+    : 'Customer has no orders yet.';
 
   const hasActivePass = Number(wallet?.chahpass_expires_at ?? 0) > Date.now();
   const systemPrompt = [
     'You are ChahSamosa Support Assistant for an Indian hyperlocal Chai & Samosa counter-pickup app.',
-    'Be concise (max 4 sentences), warm, and practical in English or light Hinglish if user writes Hinglish.',
-    `User: ${auth.name} | ChahPass: ${hasActivePass ? 'ACTIVE (5% instant off on orders >= ₹25, max ₹15/order)' : 'Inactive (₹99/month via UPI)'} | ChahCoins: ${wallet?.chahcoins_balance ?? 0} (1 coin = ₹1.00) | Tapri Visits: ${wallet?.streak_count ?? 0}.`,
-    latestOrder
-      ? `Latest order: Token #${latestOrder.token_code} at ${latestOrder.vendor_name}, status=${latestOrder.status}, gross=₹${(Number(latestOrder.gross_paise) / 100).toFixed(2)}.`
-      : 'Latest order: none yet.',
-    'Pricing Policy: ChahPass costs ₹99/month via Direct UPI (0% RBI PPI risk) and gives 5% instant off on orders >= ₹25 (cap ₹15) + 5 bonus ChahCoins (₹5) + 1 ChahCoin (₹1) per ₹50 on orders >= ₹50. Non-ChahPass users get 1% instant off (up to 50p) on ₹25–₹49, 1 ChahCoin (₹1) per ₹50 on orders >= ₹50, and BOTH 50p instant + ChahCoins on orders >= ₹75. Orders < ₹25 still earn ChahSamrat monthly points. ChahCoins redeem up to 20% of remaining balance (15% order safety cap).',
-    'STRICT REFUND GUARDRAIL (CRITICAL): Automatic Razorpay UPI refunds apply ONLY when a customer cancels an order while it is still in NEW status (before the vendor begins preparation) and reflect in 3-5 business days (check Orders tab for Refund ID). NEVER promise, approve, or guarantee a refund for post-pickup, spilled chai, cold food, taste, or subjective complaints — politely explain that automatic refunds are only for pre-preparation NEW cancellations and any other dispute requires human Ops review with no guaranteed refund.',
+    'Be concise (max 4 sentences), warm, accurate, and practical in English or light Hinglish if user writes Hinglish.',
+    `User: ${auth.name} | ChahPass: ${hasActivePass ? 'ACTIVE (3% instant off on orders >= ₹25, cap ₹10/order)' : 'Inactive (₹99/month via UPI)'} | ChahCoins: ${wallet?.chahcoins_balance ?? 0} (1 coin = ₹1.00) | Tapri Visits: ${wallet?.streak_count ?? 0}.`,
+    ordersContextBlock,
+    'CRITICAL ORDER ACCURACY RULE: Always match the EXACT order token number the user mentions (e.g., if user asks about #D12, ONLY read #D12 status/payment_status/refund_id — NEVER confuse it with another order like #N11). If the user asks about a token NOT in the list above, clearly say you cannot find that order number under their account.',
+    'If an order has status=CANCELLED and payment_status=REFUNDED or has a refund_id, confirm clearly that the refund has ALREADY been initiated (quote the exact refund_id if present) and reflects in their UPI/bank account within 3-5 business days.',
+    'Pricing Policy: ChahPass costs ₹99/month via Direct UPI (0% RBI PPI risk) and gives 3% instant off on orders >= ₹25 (cap ₹10) + 5 bonus ChahCoins (₹5) + 1 ChahCoin (₹1) per ₹50 on orders >= ₹50. Non-ChahPass users get 0.5% instant off (cap 50p) on ₹25–₹49, 1 ChahCoin (₹1) per ₹50 on orders >= ₹50, and BOTH 0.5% instant (cap 50p) + ChahCoins on orders >= ₹75. Orders < ₹25 still earn ChahSamrat monthly points (Top 5 win monthly ChahCoins). ChahCoins redeem up to 20% of remaining balance (15% order safety cap).',
+    'STRICT REFUND GUARDRAIL (CRITICAL): Automatic Razorpay UPI refunds apply ONLY when an order is cancelled while still in NEW status (before vendor starts prep). NEVER promise or guarantee a refund for post-pickup, spilled chai, cold food, taste, or subjective complaints — politely explain automatic refunds apply only to pre-prep NEW cancellations and other disputes require human Ops review with no guaranteed refund.',
   ].join('\n');
 
   const model = (c.env.DEFAULT_AI_MODEL || '@cf/meta/llama-3.1-8b-instruct-fast') as keyof AiModels;
@@ -3128,7 +3469,7 @@ app.post('/api/v1/support/chat', authGuardMiddleware, rateLimitMiddleware(15, 'a
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userMessage },
     ],
-    max_tokens: 220,
+    max_tokens: 240,
   })) as { response?: string };
 
   return c.json({

@@ -38,13 +38,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.domain.model.UserSessionProfile
 import com.example.ui.theme.JetBrainsMonoFontFamily
+
+private val UnverifiedAmberText = Color(0xFFE65100)
+private val UnverifiedAmberBg = Color(0xFFFFF3E0)
+private val VerifiedGreen = Color(0xFF1B7A3E)
 
 @Composable
 fun AccountVerificationCard(
@@ -68,8 +74,8 @@ fun AccountVerificationCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(
             width = 1.dp,
-            color = if (session.isDualVerified) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)
-            else MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f),
+            color = if (session.isDualVerified) VerifiedGreen.copy(alpha = 0.45f)
+            else UnverifiedAmberText.copy(alpha = 0.55f),
         ),
     ) {
         Column(
@@ -81,29 +87,35 @@ fun AccountVerificationCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text(
                         text = "Account Identity & Verification",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = "ID: ${session.userId} • ${session.activeWorkspace.label}",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = JetBrainsMonoFontFamily,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Surface(
                     shape = MaterialTheme.shapes.small,
-                    color = if (session.isDualVerified) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f)
-                    else MaterialTheme.colorScheme.secondaryContainer,
+                    color = if (session.isDualVerified) VerifiedGreen.copy(alpha = 0.14f)
+                    else UnverifiedAmberBg,
                 ) {
                     Text(
-                        text = if (session.isDualVerified) "VERIFIED" else "ACTION NEEDED",
-                        style = MaterialTheme.typography.labelSmall,
+                        text = if (session.isDualVerified) "VERIFIED" else "PENDING",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                         fontWeight = FontWeight.Bold,
-                        color = if (session.isDualVerified) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSecondaryContainer,
+                        color = if (session.isDualVerified) VerifiedGreen else UnverifiedAmberText,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
@@ -125,7 +137,7 @@ fun AccountVerificationCard(
                     Icon(
                         imageVector = Icons.Rounded.PhoneAndroid,
                         contentDescription = null,
-                        tint = if (session.phoneVerified) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
+                        tint = if (session.phoneVerified) VerifiedGreen else UnverifiedAmberText,
                     )
                     Column {
                         Text(
@@ -140,13 +152,13 @@ fun AccountVerificationCard(
                             Icon(
                                 imageVector = if (session.phoneVerified) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
                                 contentDescription = null,
-                                tint = if (session.phoneVerified) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
+                                tint = if (session.phoneVerified) VerifiedGreen else UnverifiedAmberText,
                                 modifier = Modifier.size(14.dp),
                             )
                             Text(
-                                text = if (session.phoneVerified) "Mobile OTP Verified" else "Required before services",
+                                text = if (session.phoneVerified) "Mobile OTP Verified" else "Unverified • Verify via OTP",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (session.phoneVerified) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
+                                color = if (session.phoneVerified) VerifiedGreen else UnverifiedAmberText,
                             )
                         }
                     }
@@ -181,7 +193,7 @@ fun AccountVerificationCard(
                     Icon(
                         imageVector = Icons.Rounded.Email,
                         contentDescription = null,
-                        tint = if (session.emailVerified) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
+                        tint = if (session.emailVerified) VerifiedGreen else UnverifiedAmberText,
                     )
                     Column {
                         Text(
@@ -196,13 +208,13 @@ fun AccountVerificationCard(
                             Icon(
                                 imageVector = if (session.emailVerified) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
                                 contentDescription = null,
-                                tint = if (session.emailVerified) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
+                                tint = if (session.emailVerified) VerifiedGreen else UnverifiedAmberText,
                                 modifier = Modifier.size(14.dp),
                             )
                             Text(
-                                text = if (session.emailVerified) "Email OTP Verified" else "Required before services",
+                                text = if (session.emailVerified) "Email OTP Verified" else "Unverified • Verify via OTP",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (session.emailVerified) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
+                                color = if (session.emailVerified) VerifiedGreen else UnverifiedAmberText,
                             )
                         }
                     }

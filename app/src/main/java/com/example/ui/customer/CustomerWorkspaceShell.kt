@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -147,7 +149,11 @@ fun CustomerWorkspaceShell(
         }
     }
 
-    BackHandler(enabled = state.activeVendor != null || currentTab != CustomerTab.DISCOVER) {
+    BackHandler(enabled = state.checkoutLoading || state.activeVendor != null || currentTab != CustomerTab.DISCOVER) {
+        if (state.checkoutLoading) {
+            // Keep screen stable while confirmed UPI payment is finalizing
+            return@BackHandler
+        }
         if (state.activeVendor != null) {
             customerViewModel.closeVendorMenu()
         } else {
@@ -222,74 +228,83 @@ fun CustomerWorkspaceShell(
                     }
                 }
 
-                when {
-                    state.activeVendor != null -> CustomerTapriMenuScreen(
-                        session = session,
-                        vendor = state.activeVendor!!,
-                        state = state,
-                        bootstrap = bootstrap,
-                        configuredBaseUrl = configuredBaseUrl,
-                        onBack = customerViewModel::closeVendorMenu,
-                        onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
-                        onUpdateQty = customerViewModel::updateCartItem,
-                        onSelectOrderMode = customerViewModel::setOrderMode,
-                        onSelectPickupSlot = customerViewModel::setPickupSlotMinutes,
-                        onToggleRedeemChahCoins = customerViewModel::setRedeemChahCoins,
-                        onPlaceOrder = customerViewModel::placeOrder,
-                    )
-                    currentTab == CustomerTab.DISCOVER -> CustomerDiscoverScreen(
-                        session = session,
-                        selectedZoneId = selectedZoneId,
-                        bootstrap = bootstrap,
-                        state = state,
-                        isBackendConfigured = isBackendConfigured,
-                        configuredBaseUrl = configuredBaseUrl,
-                        onSelectZone = onSelectZone,
-                        onSelectPincode = customerViewModel::selectPincode,
-                        onSelectCategory = customerViewModel::selectCategory,
-                        onSearchQueryChange = customerViewModel::onSearchQueryChange,
-                        onTogglePureVeg = customerViewModel::togglePureVegOnly,
-                        onToggleNearest = customerViewModel::toggleSortByNearest,
-                        onUpdateCustomerLocation = customerViewModel::updateCustomerLocation,
-                        onOpenVendor = { id, mode -> customerViewModel.openVendorMenu(id, mode) },
-                        onScanRegisteredVendorQr = customerViewModel::openVendorFromRegisteredQr,
-                        onRepeatOrder = customerViewModel::repeatOrder,
-                        onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
-                        onRefresh = { customerViewModel.refreshDiscovery(selectedZoneId, forceRefresh = true) },
-                        onSwitchWorkspace = onSwitchWorkspace,
-                    )
-                    currentTab == CustomerTab.TOKENS -> CustomerTokensScreen(
-                        state = state,
-                        onRefresh = { customerViewModel.refreshOrders(forceRefresh = true) },
-                        onRepeatOrder = customerViewModel::repeatOrder,
-                        onCancelOrder = customerViewModel::cancelOrder,
-                        onRateOrder = { orderId, food, hygiene, freshness ->
-                            customerViewModel.rateOrder(orderId, food, hygiene, freshness)
-                        },
-                    )
-                    currentTab == CustomerTab.WALLET -> CustomerWalletAndRankScreen(
-                        state = state,
-                        isDualVerified = session.isDualVerified,
-                        onRefresh = {
-                            customerViewModel.refreshWallet(forceRefresh = true)
-                            customerViewModel.refreshLeaderboard(selectedZoneId, forceRefresh = true)
-                        },
-                        onActivateChahPass = customerViewModel::startChahPassPurchase,
-                    )
-                    currentTab == CustomerTab.PROFILE -> CustomerProfileAndAiScreen(
-                        session = session,
-                        customerState = state,
-                        sessionUiState = sessionUiState,
-                        onLoadSessions = onLoadSessions,
-                        onRevokeSession = onRevokeSession,
-                        onSendChat = customerViewModel::sendSupportMessage,
-                        onClearAllChat = customerViewModel::clearAllSupportChat,
-                        onSendContactOtp = onSendContactOtp,
-                        onVerifyAndLinkContact = onVerifyAndLinkContact,
-                        onSwitchWorkspace = onSwitchWorkspace,
-                        onLogout = onLogout,
-                        onDeleteAccount = onDeleteAccount,
-                    )
+                val screenKey = if (state.activeVendor != null) "MENU_${state.activeVendor!!.id}" else currentTab.name
+                Crossfade(
+                    targetState = screenKey,
+                    animationSpec = tween(durationMillis = 180),
+                    label = "customer_tab_crossfade",
+                    modifier = Modifier.weight(1f),
+                ) { targetKey ->
+                    val menuVendor = state.activeVendor
+                    when {
+                        targetKey.startsWith("MENU_") && menuVendor != null -> CustomerTapriMenuScreen(
+                            session = session,
+                            vendor = menuVendor,
+                            state = state,
+                            bootstrap = bootstrap,
+                            configuredBaseUrl = configuredBaseUrl,
+                            onBack = customerViewModel::closeVendorMenu,
+                            onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
+                            onUpdateQty = customerViewModel::updateCartItem,
+                            onSelectOrderMode = customerViewModel::setOrderMode,
+                            onSelectPickupSlot = customerViewModel::setPickupSlotMinutes,
+                            onToggleRedeemChahCoins = customerViewModel::setRedeemChahCoins,
+                            onPlaceOrder = customerViewModel::placeOrder,
+                        )
+                        targetKey == CustomerTab.DISCOVER.name -> CustomerDiscoverScreen(
+                            session = session,
+                            selectedZoneId = selectedZoneId,
+                            bootstrap = bootstrap,
+                            state = state,
+                            isBackendConfigured = isBackendConfigured,
+                            configuredBaseUrl = configuredBaseUrl,
+                            onSelectZone = onSelectZone,
+                            onSelectPincode = customerViewModel::selectPincode,
+                            onSelectCategory = customerViewModel::selectCategory,
+                            onSearchQueryChange = customerViewModel::onSearchQueryChange,
+                            onTogglePureVeg = customerViewModel::togglePureVegOnly,
+                            onToggleNearest = customerViewModel::toggleSortByNearest,
+                            onUpdateCustomerLocation = customerViewModel::updateCustomerLocation,
+                            onOpenVendor = { id, mode -> customerViewModel.openVendorMenu(id, mode) },
+                            onScanRegisteredVendorQr = customerViewModel::openVendorFromRegisteredQr,
+                            onRepeatOrder = customerViewModel::repeatOrder,
+                            onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
+                            onRefresh = { customerViewModel.refreshDiscovery(selectedZoneId, forceRefresh = true) },
+                            onSwitchWorkspace = onSwitchWorkspace,
+                        )
+                        targetKey == CustomerTab.TOKENS.name -> CustomerTokensScreen(
+                            state = state,
+                            onRefresh = { customerViewModel.refreshOrders(forceRefresh = true) },
+                            onRepeatOrder = customerViewModel::repeatOrder,
+                            onCancelOrder = customerViewModel::cancelOrder,
+                            onRateOrder = { orderId, food, hygiene, freshness ->
+                                customerViewModel.rateOrder(orderId, food, hygiene, freshness)
+                            },
+                        )
+                        targetKey == CustomerTab.WALLET.name -> CustomerWalletAndRankScreen(
+                            state = state,
+                            isDualVerified = session.isDualVerified,
+                            onRefresh = {
+                                customerViewModel.refreshWallet(forceRefresh = true)
+                                customerViewModel.refreshLeaderboard(selectedZoneId, forceRefresh = true)
+                            },
+                            onActivateChahPass = customerViewModel::startChahPassPurchase,
+                        )
+                        else -> CustomerProfileAndAiScreen(
+                            session = session,
+                            customerState = state,
+                            sessionUiState = sessionUiState,
+                            onLoadSessions = onLoadSessions,
+                            onRevokeSession = onRevokeSession,
+                            onSendChat = customerViewModel::sendSupportMessage,
+                            onClearAllChat = customerViewModel::clearAllSupportChat,
+                            onSendContactOtp = onSendContactOtp,
+                            onVerifyAndLinkContact = onVerifyAndLinkContact,
+                            onSwitchWorkspace = onSwitchWorkspace,
+                            onLogout = onLogout,
+                            onDeleteAccount = onDeleteAccount,
+                        )
+                    }
                 }
             }
         }

@@ -38,6 +38,9 @@ data class CachedVendorEntity(
     val kycStatus: String,
     val bannerUpdatedAt: Long = 0L,
     val ratingCount: Int = 0,
+    val isPureVeg: Boolean? = null,
+    val acceptsPreorders: Boolean = true,
+    val avgFreshnessScore: Int = 85,
     val cachedAt: Long,
 )
 
@@ -55,14 +58,19 @@ data class CachedOrderEntity(
     val grossPaise: Int,
     val instantDiscountPaise: Int,
     val chahCoinsEarned: Int,
+    val chahCoinsRedeemed: Int = 0,
     val commissionSlabBps: Int,
     val vendorNetPayablePaise: Int,
     val receiptEmailed: Boolean,
     val vendorLat: Double,
     val vendorLng: Double,
+    val refundId: String? = null,
     val foodRating: Int? = null,
     val hygieneRating: Int? = null,
+    val freshnessRating: Int? = null,
     val ratedAt: Long? = null,
+    val pickupSlotMinutes: Int = 0,
+    val itemsJson: String = "[]",
     val createdAt: Long,
 )
 
@@ -110,7 +118,7 @@ interface ChahCacheDao {
 
 @Database(
     entities = [CachedVendorEntity::class, CachedOrderEntity::class, CachedWalletEntity::class],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class ChahSamosaDatabase : RoomDatabase() {

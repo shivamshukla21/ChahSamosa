@@ -23,12 +23,16 @@ import com.example.ui.common.AppToastBus
 import com.example.ui.common.calculateDistanceMeters
 import java.util.UUID
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class PendingRazorpayLaunch(
     val purpose: String, // "ORDER" or "CHAHPASS"
@@ -43,6 +47,7 @@ data class PendingRazorpayLaunch(
     val redeemChahCoins: Boolean = false,
     val userLat: Double? = null,
     val userLng: Double? = null,
+    val idempotencyKey: String = UUID.randomUUID().toString(),
 )
 
 data class CustomerUiState(
@@ -90,12 +95,12 @@ data class CustomerUiState(
     val leaderboardMonth: String = "",
     val topCustomers: List<LeaderboardEntry> = emptyList(),
     val topVendors: List<VendorLeaderboardEntry> = emptyList(),
-    // Dynamic V3.1 pricing rules synced from /bootstrap (1 ChahCoin = ₹1.00, >= ₹50)
-    val chahPassDiscountBps: Int = 500,
-    val chahPassMaxDiscountPaise: Int = 1500,
+    // Dynamic pricing rules synced from /bootstrap (1 ChahCoin = ₹1.00, >= ₹50)
+    val chahPassDiscountBps: Int = 300,
+    val chahPassMaxDiscountPaise: Int = 1000,
     val chahPassBonusCoins: Int = 5,
     val nonPassInstantDiscountBps: Int = 100,
-    val nonPassInstantMaxPaise: Int = 50,
+    val nonPassInstantMaxPaise: Int = 1000,
     val nonPassComboMinPaise: Int = 7500,
     val chahCoinValuePaise: Int = 100,
     val chahCoinMinOrderPaise: Int = 5000,
@@ -261,6 +266,7 @@ class CustomerViewModel(
             }
             refreshOrders(forceRefresh = userChanged)
             refreshWallet(forceRefresh = userChanged)
+            recoverPendingPaymentIfAny()
             viewModelScope.launch {
                 val savedChat = repository.loadSavedSupportChat()
                 if (savedChat.isNotEmpty()) {
@@ -538,6 +544,14 @@ class CustomerViewModel(
         if (_uiState.value.reorderingOrderId != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(reorderingOrderId = order.id) }
+            // Resolve real order items if local cache snapshot did not have them populated yet
+            var resolvedItems = order.items
+            if (resolvedItems.isEmpty() && currentUserId.isNotBlank()) {
+                val freshOrders = repository.fetchMyOrders(currentUserId)
+                if (freshOrders is ApiResult.Success) {
+                    resolvedItems = freshOrders.data.firstOrNull { it.id == order.id }?.items.orEmpty()
+                }
+            }
             when (val res = repository.fetchVendorMenu(order.vendorId)) {
                 is ApiResult.Success -> {
                     val (vendor, items) = res.data
@@ -550,7 +564,7 @@ class CustomerViewModel(
                     val menuById = items.associateBy { it.id }
                     val menuByName = items.associateBy { it.name.trim().lowercase() }
                     val restoredCart = linkedMapOf<String, CartLine>()
-                    for (line in order.items) {
+                    for (line in resolvedItems) {
                         val matched = menuById[line.menuItemId] ?: menuByName[line.itemName.trim().lowercase()]
                         if (matched != null && matched.isAvailable && matched.isAvailableToday) {
                             val maxAllowed = if (matched.isAutoStock) 25 else matched.stockQty
@@ -632,6 +646,19 @@ class CustomerViewModel(
         val payablePaise = state.netPayablePaise
         val itemsPayload = state.cart.values.map { it.item.id to it.quantity }
         val slotMins = if (state.orderMode == "PREORDER") state.pickupSlotMinutes else 0
+        val resolvedLat = userLat ?: state.userLat
+        val resolvedLng = userLng ?: state.userLng
+        val checkoutKey = UUID.randomUUID().toString()
+        val serverCheckoutIntent: Map<String, Any> = buildMap {
+            put("vendorId", vendor.id)
+            put("orderMode", state.orderMode)
+            put("paymentMethod", "RAZORPAY")
+            put("redeemChahCoins", state.redeemChahCoins)
+            put("pickupSlotMinutes", slotMins)
+            put("items", itemsPayload.map { mapOf("menuItemId" to it.first, "qty" to it.second) })
+            if (resolvedLat != null) put("userLat", resolvedLat)
+            if (resolvedLng != null) put("userLng", resolvedLng)
+        }
 
         viewModelScope.launch {
             _uiState.update { it.copy(checkoutLoading = true, checkoutError = null) }
@@ -640,6 +667,8 @@ class CustomerViewModel(
                     amountPaise = payablePaise,
                     purpose = "ORDER",
                     vendorId = vendor.id,
+                    checkoutPayload = serverCheckoutIntent,
+                    idempotencyKey = checkoutKey,
                 )
             ) {
                 is ApiResult.Error -> {
@@ -659,8 +688,9 @@ class CustomerViewModel(
                             pickupSlotMinutes = slotMins,
                             items = itemsPayload,
                             redeemChahCoins = state.redeemChahCoins,
-                            userLat = userLat ?: state.userLat,
-                            userLng = userLng ?: state.userLng,
+                            userLat = resolvedLat,
+                            userLng = resolvedLng,
+                            idempotencyKey = checkoutKey,
                         ),
                     )
                 }
@@ -672,18 +702,27 @@ class CustomerViewModel(
      * Step 1 of ChahPass ₹99/month Membership activation via native Razorpay UPI Checkout.
      */
     fun startChahPassPurchase() {
+        val checkoutKey = UUID.randomUUID().toString()
         viewModelScope.launch {
             _uiState.update { it.copy(walletLoading = true, walletError = null, walletActionMessage = null) }
-            when (val orderRes = repository.createRazorpayOrder(amountPaise = 9900, purpose = "CHAHPASS")) {
+            when (
+                val orderRes = repository.createRazorpayOrder(
+                    amountPaise = 9900,
+                    purpose = "CHAHPASS",
+                    idempotencyKey = checkoutKey,
+                )
+            ) {
                 is ApiResult.Error -> _uiState.update { it.copy(walletLoading = false, walletError = orderRes) }
                 is ApiResult.Success -> _uiState.update {
+                    val pct = _uiState.value.chahPassDiscountBps / 100
                     it.copy(
                         pendingRazorpayLaunch = PendingRazorpayLaunch(
                             purpose = "CHAHPASS",
                             keyId = orderRes.data.keyId,
                             razorpayOrderId = orderRes.data.razorpayOrderId,
                             amountPaise = orderRes.data.amountPaise,
-                            description = "ChahPass 30-Day Membership (5% Instant Off + ${_uiState.value.chahPassBonusCoins} ChahCoins)",
+                            description = "ChahPass 30-Day Membership (${pct}% Instant Off + ${_uiState.value.chahPassBonusCoins} ChahCoins)",
+                            idempotencyKey = checkoutKey,
                         ),
                     )
                 }
@@ -695,65 +734,163 @@ class CustomerViewModel(
         _uiState.update { it.copy(pendingRazorpayLaunch = null) }
     }
 
+    private fun serializePendingRecovery(launch: PendingRazorpayLaunch, proof: RazorpayPaymentProof): String {
+        val itemsArr = JSONArray()
+        for ((id, qty) in launch.items) {
+            itemsArr.put(JSONObject().put("id", id).put("qty", qty))
+        }
+        return JSONObject().apply {
+            put("purpose", launch.purpose)
+            put("vendorId", launch.vendorId.orEmpty())
+            put("orderMode", launch.orderMode)
+            put("pickupSlotMinutes", launch.pickupSlotMinutes)
+            put("redeemChahCoins", launch.redeemChahCoins)
+            if (launch.userLat != null) put("userLat", launch.userLat)
+            if (launch.userLng != null) put("userLng", launch.userLng)
+            put("idempotencyKey", launch.idempotencyKey)
+            put("items", itemsArr)
+            put("razorpayOrderId", proof.razorpayOrderId)
+            put("razorpayPaymentId", proof.razorpayPaymentId)
+            put("razorpaySignature", proof.razorpaySignature)
+        }.toString()
+    }
+
+    fun recoverPendingPaymentIfAny() {
+        viewModelScope.launch {
+            val raw = repository.getPendingPaymentRecoveryJson() ?: return@launch
+            if (raw.isBlank()) return@launch
+            val parsed = runCatching {
+                val obj = JSONObject(raw)
+                val itemsArr = obj.optJSONArray("items") ?: JSONArray()
+                val items = buildList {
+                    for (i in 0 until itemsArr.length()) {
+                        val itemObj = itemsArr.optJSONObject(i) ?: continue
+                        val id = itemObj.optString("id", "")
+                        val qty = itemObj.optInt("qty", 0)
+                        if (id.isNotBlank() && qty > 0) add(id to qty)
+                    }
+                }
+                val launch = PendingRazorpayLaunch(
+                    purpose = obj.optString("purpose", "ORDER"),
+                    keyId = "",
+                    razorpayOrderId = obj.optString("razorpayOrderId", ""),
+                    amountPaise = 0,
+                    description = "",
+                    vendorId = obj.optString("vendorId", "").takeIf { it.isNotBlank() },
+                    orderMode = obj.optString("orderMode", "PREORDER"),
+                    pickupSlotMinutes = obj.optInt("pickupSlotMinutes", 0),
+                    items = items,
+                    redeemChahCoins = obj.optBoolean("redeemChahCoins", false),
+                    userLat = if (obj.has("userLat")) obj.optDouble("userLat") else null,
+                    userLng = if (obj.has("userLng")) obj.optDouble("userLng") else null,
+                    idempotencyKey = obj.optString("idempotencyKey", UUID.randomUUID().toString()),
+                )
+                val proof = RazorpayPaymentProof(
+                    razorpayOrderId = obj.optString("razorpayOrderId", ""),
+                    razorpayPaymentId = obj.optString("razorpayPaymentId", ""),
+                    razorpaySignature = obj.optString("razorpaySignature", ""),
+                )
+                launch to proof
+            }.getOrNull() ?: run {
+                repository.clearPendingPaymentRecoveryJson()
+                return@launch
+            }
+            onRazorpayPaymentSuccess(parsed.first, parsed.second)
+        }
+    }
+
     fun onRazorpayPaymentSuccess(launch: PendingRazorpayLaunch, proof: RazorpayPaymentProof) {
         viewModelScope.launch {
-            if (launch.purpose == "CHAHPASS") {
-                when (
-                    val res = repository.activateChahPass(
-                        razorpayOrderId = proof.razorpayOrderId,
-                        razorpayPaymentId = proof.razorpayPaymentId,
-                        razorpaySignature = proof.razorpaySignature,
-                    )
-                ) {
-                    is ApiResult.Success -> {
-                        _uiState.update {
-                            it.copy(
-                                walletLoading = false,
-                                walletActionMessage = "ChahPass activated for 30 days! +${res.data.bonusChahCoins} bonus ChahCoins credited.",
-                            )
+            // Execute inside NonCancellable so pressing Back or navigating away NEVER drops a confirmed UPI payment!
+            withContext(NonCancellable) {
+                repository.savePendingPaymentRecoveryJson(serializePendingRecovery(launch, proof))
+                if (launch.purpose == "CHAHPASS") {
+                    when (
+                        val res = repository.activateChahPass(
+                            razorpayOrderId = proof.razorpayOrderId,
+                            razorpayPaymentId = proof.razorpayPaymentId,
+                            razorpaySignature = proof.razorpaySignature,
+                        )
+                    ) {
+                        is ApiResult.Success -> {
+                            repository.clearPendingPaymentRecoveryJson()
+                            _uiState.update {
+                                it.copy(
+                                    walletLoading = false,
+                                    walletActionMessage = "ChahPass activated for 30 days! +${res.data.bonusChahCoins} bonus ChahCoins credited.",
+                                )
+                            }
+                            refreshWallet(forceRefresh = true)
                         }
-                        refreshWallet(forceRefresh = true)
-                    }
-                    is ApiResult.Error -> _uiState.update { it.copy(walletLoading = false, walletError = res) }
-                }
-            } else {
-                val vendorId = launch.vendorId ?: return@launch
-                when (
-                    val res = repository.executeCheckoutTrigger(
-                        vendorId = vendorId,
-                        orderMode = launch.orderMode,
-                        paymentMethod = "RAZORPAY",
-                        items = launch.items,
-                        userLat = launch.userLat,
-                        userLng = launch.userLng,
-                        redeemChahCoins = launch.redeemChahCoins,
-                        pickupSlotMinutes = launch.pickupSlotMinutes,
-                        razorpayOrderId = proof.razorpayOrderId,
-                        razorpayPaymentId = proof.razorpayPaymentId,
-                        razorpaySignature = proof.razorpaySignature,
-                    )
-                ) {
-                    is ApiResult.Success -> {
-                        val tokenCode = res.data.result?.tokenCode
-                        menuCache.remove(vendorId)
-                        _uiState.update {
-                            it.copy(
-                                checkoutLoading = false,
-                                cart = emptyMap(),
-                                redeemChahCoins = false,
-                                activeVendor = null,
-                                lastCreatedTokenCode = tokenCode,
-                            )
+                        is ApiResult.Error -> {
+                            if (res.code == "DUPLICATE_PAYMENT_PROOF") {
+                                repository.clearPendingPaymentRecoveryJson()
+                                _uiState.update { it.copy(walletLoading = false) }
+                                refreshWallet(forceRefresh = true)
+                            } else {
+                                _uiState.update { it.copy(walletLoading = false, walletError = res) }
+                            }
                         }
-                        AppToastBus.showSuccess(tokenCode?.let { "Order #$it confirmed! Tracking counter live." } ?: "Order confirmed!")
-                        repository.webSocketClient.connect(vendorId, "CUSTOMER")
-                        refreshOrders(forceRefresh = true)
-                        refreshWallet(forceRefresh = true)
-                        refreshDiscovery(currentZoneId, forceRefresh = true)
                     }
-                    is ApiResult.Error -> {
-                        AppToastBus.showError(res.detail)
-                        _uiState.update { it.copy(checkoutLoading = false, checkoutError = null) }
+                } else {
+                    val vendorId = launch.vendorId ?: run {
+                        repository.clearPendingPaymentRecoveryJson()
+                        return@withContext
+                    }
+                    when (
+                        val res = repository.executeCheckoutTrigger(
+                            vendorId = vendorId,
+                            orderMode = launch.orderMode,
+                            paymentMethod = "RAZORPAY",
+                            items = launch.items,
+                            userLat = launch.userLat,
+                            userLng = launch.userLng,
+                            redeemChahCoins = launch.redeemChahCoins,
+                            pickupSlotMinutes = launch.pickupSlotMinutes,
+                            razorpayOrderId = proof.razorpayOrderId,
+                            razorpayPaymentId = proof.razorpayPaymentId,
+                            razorpaySignature = proof.razorpaySignature,
+                            idempotencyKey = launch.idempotencyKey,
+                        )
+                    ) {
+                        is ApiResult.Success -> {
+                            repository.clearPendingPaymentRecoveryJson()
+                            val tokenCode = res.data.result?.tokenCode
+                            menuCache.remove(vendorId)
+                            _uiState.update {
+                                it.copy(
+                                    checkoutLoading = false,
+                                    cart = emptyMap(),
+                                    redeemChahCoins = false,
+                                    activeVendor = null,
+                                    lastCreatedTokenCode = tokenCode,
+                                )
+                            }
+                            AppToastBus.showSuccess(tokenCode?.let { "Order #$it confirmed! Tracking counter live." } ?: "Order confirmed!")
+                            repository.webSocketClient.connect(vendorId, "CUSTOMER")
+                            refreshOrders(forceRefresh = true)
+                            refreshWallet(forceRefresh = true)
+                            refreshDiscovery(currentZoneId, forceRefresh = true)
+                        }
+                        is ApiResult.Error -> {
+                            if (res.code == "DUPLICATE_PAYMENT_PROOF") {
+                                repository.clearPendingPaymentRecoveryJson()
+                                _uiState.update {
+                                    it.copy(
+                                        checkoutLoading = false,
+                                        cart = emptyMap(),
+                                        redeemChahCoins = false,
+                                        activeVendor = null,
+                                    )
+                                }
+                                AppToastBus.showSuccess("Order confirmed! Loading your live pickup token.")
+                                refreshOrders(forceRefresh = true)
+                                refreshWallet(forceRefresh = true)
+                            } else {
+                                AppToastBus.showError(res.detail)
+                                _uiState.update { it.copy(checkoutLoading = false, checkoutError = null) }
+                            }
+                        }
                     }
                 }
             }
@@ -989,11 +1126,11 @@ class CustomerViewModel(
     }
 
     companion object {
-        private const val DISCOVERY_TTL_MS = 45_000L
-        private const val ORDERS_TTL_MS = 30_000L
-        private const val WALLET_TTL_MS = 45_000L
-        private const val LEADERBOARD_TTL_MS = 120_000L
-        private const val MENU_TTL_MS = 30_000L
+        private const val DISCOVERY_TTL_MS = 120_000L
+        private const val ORDERS_TTL_MS = 120_000L
+        private const val WALLET_TTL_MS = 120_000L
+        private const val LEADERBOARD_TTL_MS = 180_000L
+        private const val MENU_TTL_MS = 120_000L
     }
 
     class Factory(private val repository: ChahSamosaRepository) : ViewModelProvider.Factory {

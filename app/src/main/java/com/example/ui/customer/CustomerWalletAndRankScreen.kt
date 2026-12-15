@@ -140,11 +140,13 @@ fun CustomerWalletAndRankScreen(
                         style = TokenDisplayStyle,
                         color = Color.White,
                     )
+                    val passPct = state.chahPassDiscountBps / 100
+                    val nonPassPctLabel = if (state.nonPassInstantDiscountBps % 100 == 0) "${state.nonPassInstantDiscountBps / 100}%" else "${state.nonPassInstantDiscountBps / 100.0}%"
                     Text(
                         text = if (passActive && expiryLabel != null) {
-                            "Active until $expiryLabel • 5% instant OFF on ≥ ₹25 (cap ₹15) + 1 ChahCoin (${formatRupees(state.chahCoinValuePaise)}) per ₹50 + redeem up to 20% of coin balance."
+                            "Active until $expiryLabel • $passPct% instant OFF on ≥ ₹25 (cap ${formatRupees(state.chahPassMaxDiscountPaise)}) + 1 ChahCoin (${formatRupees(state.chahCoinValuePaise)}) per ₹50 + redeem up to ${state.chahCoinsRedeemBalancePct}% of coin balance."
                         } else {
-                            "Get 5% instant OFF on orders ≥ ₹25 (cap ₹15) + ${state.chahPassBonusCoins} instant ChahCoins (${formatRupees(state.chahPassBonusCoins * state.chahCoinValuePaise)})! Non-pass orders earn 50p off on ₹25–₹49, 1 ChahCoin on ₹50–₹74, and BOTH on ≥ ₹75."
+                            "Get $passPct% instant OFF on orders ≥ ₹25 (cap ${formatRupees(state.chahPassMaxDiscountPaise)}) + ${state.chahPassBonusCoins} instant ChahCoins (${formatRupees(state.chahPassBonusCoins * state.chahCoinValuePaise)})! Non-pass orders earn $nonPassPctLabel off (cap ${formatRupees(state.nonPassInstantMaxPaise)}) on ₹25–₹49, 1 ChahCoin on ₹50–₹74, and BOTH on ≥ ₹75."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFFFDF7F0),
@@ -237,7 +239,7 @@ fun CustomerWalletAndRankScreen(
                     )
                 }
                 Text(
-                    "Every paid order (even < ₹25) earns ChahSamrat points • Monthly Top 10 win ChahCoins (#1: 50, #2: 30, #3: 20, #4–10: 10)",
+                    "Every paid order (even < ₹25) earns ChahSamrat points • Monthly Top 5 win ChahCoins (#1: 50, #2: 30, #3: 20, #4–5: 10)",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

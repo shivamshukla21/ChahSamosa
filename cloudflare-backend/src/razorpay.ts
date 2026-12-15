@@ -176,6 +176,46 @@ export async function ensureRazorpayPaymentCaptured(
   return payment;
 }
 
+export interface RazorpayOrderPaymentLookup {
+  id: string;
+  amount: number;
+  status: string;
+  vpa?: string;
+}
+
+/**
+ * Queries Razorpay directly for payments made against a Razorpay Order ID.
+ * Used by server-side checkout recovery so if a customer closes the app or presses Back
+ * right after UPI payment succeeds, their order is still automatically created and shown!
+ */
+export async function fetchPaidRazorpayPaymentForOrder(
+  env: Env,
+  razorpayOrderId: string,
+): Promise<RazorpayOrderPaymentLookup | null> {
+  if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET || !razorpayOrderId.trim()) {
+    return null;
+  }
+  const { authHeader } = requireRazorpayAuthHeader(env);
+  const resp = await fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(razorpayOrderId)}/payments`, {
+    method: 'GET',
+    headers: { Authorization: authHeader },
+  });
+  if (!resp.ok) return null;
+  const data = (await resp.json().catch(() => null)) as {
+    items?: Array<{ id?: string; amount?: number; status?: string; vpa?: string }>;
+  } | null;
+  const paid = (data?.items ?? []).find(
+    (item) => item.id && (item.status === 'captured' || item.status === 'authorized'),
+  );
+  if (!paid?.id) return null;
+  return {
+    id: paid.id,
+    amount: Number(paid.amount ?? 0),
+    status: String(paid.status ?? ''),
+    vpa: paid.vpa,
+  };
+}
+
 /**
  * Triggers a capture-safe real Razorpay refund when a paid order is cancelled before serving.
  * Handles uncaptured ('authorized') payments, already-refunded payments, and exact remaining paise.

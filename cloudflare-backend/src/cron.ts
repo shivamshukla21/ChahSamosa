@@ -90,6 +90,7 @@ async function pruneOldLogs(env: Env, now: number): Promise<void> {
     ).bind(thirtyDaysAgo),
     env.DB.prepare(`DELETE FROM ops_audit_logs WHERE created_at < ?`).bind(ninetyDaysAgo),
     env.DB.prepare(`DELETE FROM eod_run_logs WHERE created_at < ?`).bind(ninetyDaysAgo),
+    env.DB.prepare(`DELETE FROM pending_razorpay_checkouts WHERE created_at < ?`).bind(sevenDaysAgo),
   ]).catch(() => null);
 }
 
@@ -123,11 +124,11 @@ async function runMonthEndLeaderboardRewards(env: Env, now: number): Promise<voi
   const top1Coins = Number(rules.monthly_chahsamrat_top1_coins ?? '50');
   const top2Coins = Number(rules.monthly_chahsamrat_top2_coins ?? '30');
   const top3Coins = Number(rules.monthly_chahsamrat_top3_coins ?? '20');
-  const top10Coins = Number(rules.monthly_chahsamrat_top10_coins ?? '10');
+  const top5Coins = Number(rules.monthly_chahsamrat_top5_coins ?? rules.monthly_chahsamrat_top10_coins ?? '10');
 
   const topCustomers = await env.DB.prepare(
     `SELECT user_id, zone_id, points FROM monthly_customer_scores
-     WHERE month_key = ? AND points > 0 ORDER BY points DESC LIMIT 10`,
+     WHERE month_key = ? AND points > 0 ORDER BY points DESC LIMIT 5`,
   )
     .bind(prevMonthKey)
     .all<{ user_id: string; zone_id: string; points: number }>();
@@ -135,7 +136,7 @@ async function runMonthEndLeaderboardRewards(env: Env, now: number): Promise<voi
   const winners = topCustomers.results ?? [];
   for (let i = 0; i < winners.length; i++) {
     const winner = winners[i];
-    const rewardCoins = i === 0 ? top1Coins : i === 1 ? top2Coins : i === 2 ? top3Coins : top10Coins;
+    const rewardCoins = i === 0 ? top1Coins : i === 1 ? top2Coins : i === 2 ? top3Coins : top5Coins;
     if (rewardCoins <= 0) continue;
     await env.DB.prepare(`UPDATE wallets SET chahcoins_balance = chahcoins_balance + ?, updated_at = ? WHERE user_id = ?`)
       .bind(rewardCoins, now, winner.user_id)

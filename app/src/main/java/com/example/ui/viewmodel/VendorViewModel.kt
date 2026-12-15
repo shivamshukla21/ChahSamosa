@@ -116,10 +116,13 @@ class VendorViewModel(
         val key = date.orEmpty()
         if (
             !forceRefresh &&
-            key == historyFetchedDate &&
+            (key == historyFetchedDate || key.isEmpty()) &&
             _uiState.value.historyData != null &&
             (now - historyFetchedAtMs) < DASHBOARD_TTL_MS
         ) {
+            return
+        }
+        if (historyJob?.isActive == true && !forceRefresh && (key == historyFetchedDate || key.isEmpty())) {
             return
         }
         historyJob?.cancel()
@@ -664,7 +667,7 @@ class VendorViewModel(
     }
 
     companion object {
-        private const val DASHBOARD_TTL_MS = 45_000L
+        private const val DASHBOARD_TTL_MS = 90_000L
     }
 
     class Factory(private val repository: ChahSamosaRepository) : ViewModelProvider.Factory {

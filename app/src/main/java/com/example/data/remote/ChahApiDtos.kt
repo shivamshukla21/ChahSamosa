@@ -309,6 +309,7 @@ data class RazorpayOrderRequestDto(
     val amountPaise: Int,
     val purpose: String = "ORDER",
     val vendorId: String? = null,
+    val checkoutPayload: Map<String, Any>? = null,
 )
 
 @JsonClass(generateAdapter = true)

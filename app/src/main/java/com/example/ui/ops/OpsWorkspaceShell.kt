@@ -2,6 +2,8 @@ package com.example.ui.ops
 
 import android.annotation.SuppressLint
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.History
@@ -252,38 +255,45 @@ fun OpsWorkspaceShell(
                         }
                     }
 
-                    when (currentTab) {
-                        OpsTab.PIPELINES -> OpsPipelinesTab(
-                            state = state,
-                            onSelectTrigger = opsViewModel::selectTrigger,
-                            onToggleTriggerActive = opsViewModel::toggleTriggerActive,
-                            onRunTriggerManually = opsViewModel::runTriggerManually,
-                            onToggleStep = opsViewModel::toggleStepEnabled,
-                            onMoveStep = opsViewModel::moveStep,
-                            onCommit = opsViewModel::commitActivePipeline,
-                        )
-                        OpsTab.EOD -> OpsEodAndAuditTab(
-                            state = state,
-                            onRunEodNow = opsViewModel::runEodNow,
-                            onManualSettleVendor = opsViewModel::manualSettleVendor,
-                            onUpdateVendorRouteAndKyc = opsViewModel::updateVendorRouteAndKyc,
-                        )
-                        OpsTab.RULES -> OpsRulesAndBypassTab(
-                            state = state,
-                            onUpdateRule = opsViewModel::updateRule,
-                            onLogout = onLogout,
-                        )
-                        OpsTab.TRACES -> OpsTracesTab(
-                            state = state,
-                            onSelectFilter = opsViewModel::setTraceFilter,
-                            onReplayTrace = opsViewModel::replayTrace,
-                        )
-                        OpsTab.PROFILE -> OpsProfileTab(
-                            session = session,
-                            state = state,
-                            onRefresh = { opsViewModel.refreshAll(forceRefresh = true) },
-                            onLogout = onLogout,
-                        )
+                    Crossfade(
+                        targetState = currentTab,
+                        animationSpec = tween(durationMillis = 180),
+                        label = "ops_tab_crossfade",
+                        modifier = Modifier.weight(1f),
+                    ) { activeTab ->
+                        when (activeTab) {
+                            OpsTab.PIPELINES -> OpsPipelinesTab(
+                                state = state,
+                                onSelectTrigger = opsViewModel::selectTrigger,
+                                onToggleTriggerActive = opsViewModel::toggleTriggerActive,
+                                onRunTriggerManually = opsViewModel::runTriggerManually,
+                                onToggleStep = opsViewModel::toggleStepEnabled,
+                                onMoveStep = opsViewModel::moveStep,
+                                onCommit = opsViewModel::commitActivePipeline,
+                            )
+                            OpsTab.EOD -> OpsEodAndAuditTab(
+                                state = state,
+                                onRunEodNow = opsViewModel::runEodNow,
+                                onManualSettleVendor = opsViewModel::manualSettleVendor,
+                                onUpdateVendorRouteAndKyc = opsViewModel::updateVendorRouteAndKyc,
+                            )
+                            OpsTab.RULES -> OpsRulesAndBypassTab(
+                                state = state,
+                                onUpdateRule = opsViewModel::updateRule,
+                            )
+                            OpsTab.TRACES -> OpsTracesTab(
+                                state = state,
+                                onSelectFilter = opsViewModel::setTraceFilter,
+                                onReplayTrace = opsViewModel::replayTrace,
+                                onDismissTrace = opsViewModel::dismissTrace,
+                            )
+                            OpsTab.PROFILE -> OpsProfileTab(
+                                session = session,
+                                state = state,
+                                onRefresh = { opsViewModel.refreshAll(forceRefresh = true) },
+                                onLogout = onLogout,
+                            )
+                        }
                     }
                 }
             }
@@ -530,7 +540,6 @@ private fun OpsPipelinesTab(
 private fun OpsRulesAndBypassTab(
     state: OpsUiState,
     onUpdateRule: (ruleKey: String, newValue: String) -> Unit,
-    onLogout: () -> Unit,
 ) {
     val safeBypassAlerts = remember(state.bypassAlerts) { state.bypassAlerts.distinctBy { it.vendorId } }
     val safeRules = remember(state.rules) { state.rules.distinctBy { it.ruleKey } }
@@ -660,14 +669,6 @@ private fun OpsRulesAndBypassTab(
                 }
             }
         }
-
-        item(key = "rules_logout") {
-            OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth().height(48.dp)) {
-                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Sign Out", maxLines = 1, softWrap = false)
-            }
-        }
     }
 
     editingRule?.let { rule ->
@@ -726,6 +727,7 @@ private fun OpsTracesTab(
     state: OpsUiState,
     onSelectFilter: (String) -> Unit,
     onReplayTrace: (String) -> Unit,
+    onDismissTrace: (String) -> Unit,
 ) {
     val summary = state.tracesSummary24h
     val timeFmt = remember { SimpleDateFormat("dd MMM, hh:mm:ss a", Locale.getDefault()) }
@@ -902,6 +904,18 @@ private fun OpsTracesTab(
                                         fontFamily = JetBrainsMonoFontFamily,
                                         color = sevColor,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onDismissTrace(trace.execId) },
+                                    enabled = !state.isSaving,
+                                    modifier = Modifier.testTag("ops_dismiss_trace_${trace.execId}"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Dismiss trace",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
                                     )
                                 }
                             }

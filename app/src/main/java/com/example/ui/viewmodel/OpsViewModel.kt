@@ -244,6 +244,35 @@ class OpsViewModel(
         }
     }
 
+    fun dismissTrace(execId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSaving = true, error = null) }
+            when (val res = repository.dismissOpsTrace(execId)) {
+                is ApiResult.Success -> {
+                    _uiState.update { state ->
+                        val removed = state.traces.firstOrNull { it.execId == execId }
+                        val sum = state.tracesSummary24h
+                        val nextSummary = if (removed != null) {
+                            sum.copy(
+                                criticalCount = if (removed.severity == "CRITICAL") (sum.criticalCount - 1).coerceAtLeast(0) else sum.criticalCount,
+                                warningCount = if (removed.severity == "WARNING") (sum.warningCount - 1).coerceAtLeast(0) else sum.warningCount,
+                                infoCount = if (removed.severity == "INFO") (sum.infoCount - 1).coerceAtLeast(0) else sum.infoCount,
+                                queuedCount = if (removed.executionState in listOf("WAITING", "TO_BE_PROCESSED")) (sum.queuedCount - 1).coerceAtLeast(0) else sum.queuedCount,
+                            )
+                        } else sum
+                        state.copy(
+                            isSaving = false,
+                            traces = state.traces.filterNot { it.execId == execId },
+                            tracesSummary24h = nextSummary,
+                            bannerMessage = "Trace cleared from active feed.",
+                        )
+                    }
+                }
+                is ApiResult.Error -> _uiState.update { it.copy(isSaving = false, error = res) }
+            }
+        }
+    }
+
     fun runEodNow(vendorId: String? = null) {
         viewModelScope.launch {
             _uiState.update { it.copy(isEodBusy = true, error = null) }

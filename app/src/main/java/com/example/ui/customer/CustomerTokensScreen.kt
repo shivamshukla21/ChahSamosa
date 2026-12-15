@@ -93,15 +93,6 @@ fun CustomerTokensScreen(
     val readyTokens = activeTokens.filter { it.status == "READY" }
     val pastOrders = state.orders.filter { it.status !in listOf("NEW", "FRYING", "PREPARING", "READY") }
 
-    // Lightweight 10s live status sync only while an active order is on counter
-    LaunchedEffect(activeTokens.isNotEmpty()) {
-        if (activeTokens.isEmpty()) return@LaunchedEffect
-        while (true) {
-            delay(10_000L)
-            onRefresh()
-        }
-    }
-
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -175,25 +166,7 @@ fun CustomerTokensScreen(
 
         if (activeTokens.isNotEmpty()) {
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Live Counter Pickup", style = MaterialTheme.typography.titleMedium)
-                    Surface(
-                        color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(8.dp),
-                    ) {
-                        Text(
-                            text = "Auto-sync 10s",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-                }
+                Text("Live Counter Pickup", style = MaterialTheme.typography.titleMedium)
             }
             items(activeTokens, key = { it.id }) { order ->
                 DigitalPickupTokenCard(

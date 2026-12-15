@@ -77,7 +77,9 @@ export async function runVendorEodSettlement(
            FROM vendor_settlement_ledger l
            JOIN vendors v ON v.id = l.vendor_id
            JOIN users u ON u.id = v.owner_user_id
+           LEFT JOIN orders o ON o.id = l.order_id
            WHERE l.settlement_status = 'PENDING'
+             AND (l.order_id IS NULL OR o.status != 'CANCELLED')
              AND l.settlement_date <= ?
              AND l.vendor_id = ?
            GROUP BY l.vendor_id
@@ -99,7 +101,9 @@ export async function runVendorEodSettlement(
            FROM vendor_settlement_ledger l
            JOIN vendors v ON v.id = l.vendor_id
            JOIN users u ON u.id = v.owner_user_id
+           LEFT JOIN orders o ON o.id = l.order_id
            WHERE l.settlement_status = 'PENDING'
+             AND (l.order_id IS NULL OR o.status != 'CANCELLED')
              AND l.settlement_date <= ?
            GROUP BY l.vendor_id
            HAVING net_payout_paise > 0`,
