@@ -29,6 +29,10 @@ export interface RazorpayOrderCreateParams {
   };
 }
 
+export function isValidRazorpayRouteAccountId(accountId?: string | null): boolean {
+  return /^acc_[A-Za-z0-9]{14}$/.test(String(accountId ?? '').trim());
+}
+
 export async function createRazorpayOrderWithRoute(
   env: Env,
   params: RazorpayOrderCreateParams,
@@ -42,15 +46,16 @@ export async function createRazorpayOrderWithRoute(
   };
 
   let routeSplitAttached = false;
+  const routeAccId = params.routeTransfer?.vendorAccountId?.trim() ?? '';
   if (
     params.routeTransfer &&
-    params.routeTransfer.vendorAccountId.startsWith('acc_') &&
+    isValidRazorpayRouteAccountId(routeAccId) &&
     params.routeTransfer.vendorTransferPaise > 0 &&
     params.routeTransfer.vendorTransferPaise <= params.amountPaise
   ) {
     bodyPayload.transfers = [
       {
-        account: params.routeTransfer.vendorAccountId,
+        account: routeAccId,
         amount: params.routeTransfer.vendorTransferPaise,
         currency: 'INR',
         on_hold: params.routeTransfer.onHold ? 1 : 0,
@@ -104,7 +109,8 @@ export async function executeRazorpayRouteTransfer(
   amountPaise: number,
   notes: Record<string, string>,
 ): Promise<{ transferId: string } | null> {
-  if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET || !vendorAccountId.startsWith('acc_') || amountPaise <= 0) {
+  const cleanAccId = vendorAccountId.trim();
+  if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET || !isValidRazorpayRouteAccountId(cleanAccId) || amountPaise <= 0) {
     return null;
   }
   const { authHeader } = requireRazorpayAuthHeader(env);

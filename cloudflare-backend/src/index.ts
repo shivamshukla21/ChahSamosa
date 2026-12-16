@@ -39,6 +39,7 @@ import {
   ensureUserReferralCode,
   getReferralOverviewForUser,
 } from './referrals';
+import { isValidRazorpayRouteAccountId } from './razorpay';
 import { AppHttpError, type AppRole, type AuthClaims, type Env } from './types';
 
 export { VendorTokenBoardDO };
@@ -1184,7 +1185,8 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
         .first<{ cnt: number }>(),
     ]);
 
-    if (vendorRow?.razorpay_account_id?.startsWith('acc_') && vendorRow.kyc_status === 'VERIFIED') {
+    const cleanRouteAcc = vendorRow?.razorpay_account_id?.trim() ?? '';
+    if (isValidRazorpayRouteAccountId(cleanRouteAcc) && vendorRow?.kyc_status === 'VERIFIED') {
       const now = Date.now();
       const bps =
         Number(vendorRow.zero_commission_until ?? 0) > now
@@ -1197,7 +1199,7 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
       const transferPaise = Math.max(0, amountPaise - commission - gst);
       if (transferPaise > 0) {
         routeTransfer = {
-          vendorAccountId: vendorRow.razorpay_account_id,
+          vendorAccountId: cleanRouteAcc,
           vendorTransferPaise: transferPaise,
           vendorId: vendorRow.id,
           onHold: false,
@@ -3147,8 +3149,13 @@ app.patch('/api/v1/vendor/kyc/payout', authGuardMiddleware, requireRole('VENDOR'
   if (!payoutVpa.includes('@') || payoutVpa.length < 5) {
     throw new AppHttpError(400, 'INVALID_VPA', 'Invalid UPI VPA', 'Enter a valid UPI ID (e.g., mytapri@okaxis).');
   }
-  if (razorpayAccountId && !razorpayAccountId.startsWith('acc_')) {
-    throw new AppHttpError(400, 'INVALID_ROUTE_ACCOUNT', 'Invalid Route Account ID', 'Razorpay Route Linked Account ID must start with acc_.');
+  if (razorpayAccountId && !isValidRazorpayRouteAccountId(razorpayAccountId)) {
+    throw new AppHttpError(
+      400,
+      'INVALID_ROUTE_ACCOUNT',
+      'Invalid Route Account ID',
+      'Razorpay Route Linked Account ID must be 18 characters (e.g. acc_12345678901234).',
+    );
   }
   const bankIfsc = bankIfscRaw ? validateIfsc(bankIfscRaw) : null;
   const bankLast4 = bankAccountNumber.length >= 4 ? bankAccountNumber.slice(-4) : null;
@@ -3461,7 +3468,7 @@ app.get('/api/v1/ops/eod', authGuardMiddleware, requireRole('OPS_ADMIN'), async 
     const acc = String(row.razorpay_account_id ?? '').trim();
     let blocker = 'READY_FOR_AUTO_ROUTE';
     if (kyc !== 'VERIFIED') blocker = `KYC_${kyc}`;
-    else if (!acc.startsWith('acc_')) blocker = 'MISSING_RAZORPAY_ROUTE_ACC';
+    else if (!isValidRazorpayRouteAccountId(acc)) blocker = 'MISSING_RAZORPAY_ROUTE_ACC';
     return { ...row, blocker };
   });
 
@@ -3622,21 +3629,27 @@ app.patch('/api/v1/ops/vendors/:vendorId/route-account', authGuardMiddleware, re
   const accId = typeof body.razorpayAccountId === 'string' ? body.razorpayAccountId.trim() : undefined;
   const kycStatus = typeof body.kycStatus === 'string' ? body.kycStatus.trim().toUpperCase() : undefined;
 
-  if (accId && !accId.startsWith('acc_')) {
-    throw new AppHttpError(400, 'INVALID_ROUTE_ACC', 'Invalid Route Account ID', 'Razorpay Route Linked Account ID must start with acc_.');
+  if (accId && !isValidRazorpayRouteAccountId(accId)) {
+    throw new AppHttpError(
+      400,
+      'INVALID_ROUTE_ACC',
+      'Invalid Route Account ID',
+      'Razorpay Route Linked Account ID must be 18 characters (e.g. acc_12345678901234).',
+    );
   }
-  if (kycStatus && !['NOT_SUBMITTED', 'PENDING_REVIEW', 'VERIFIED', 'REJECTED'].includes(kycStatus)) {
+  const allowedKycStatuses = new Set(['NOT_SUBMITTED', 'PENDING', 'PENDING_REVIEW', 'PARTIAL', 'VERIFIED', 'REJECTED']);
+  if (kycStatus && !allowedKycStatuses.has(kycStatus)) {
     throw new AppHttpError(400, 'INVALID_KYC_STATUS', 'Invalid KYC Status', 'Invalid kycStatus value.');
   }
 
   const now = Date.now();
   await c.env.DB.prepare(
     `UPDATE vendors
-     SET razorpay_account_id = COALESCE(?, razorpay_account_id),
+     SET razorpay_account_id = CASE WHEN ? = '' THEN NULL ELSE COALESCE(?, razorpay_account_id) END,
          kyc_status = COALESCE(?, kyc_status)
      WHERE id = ?`,
   )
-    .bind(accId ?? null, kycStatus ?? null, vendorId)
+    .bind(accId ?? null, accId || null, kycStatus ?? null, vendorId)
     .run();
 
   if (kycStatus) {

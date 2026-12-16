@@ -1,5 +1,5 @@
 import { getIstDateKey } from './crypto';
-import { executeRazorpayRouteTransfer } from './razorpay';
+import { executeRazorpayRouteTransfer, isValidRazorpayRouteAccountId } from './razorpay';
 import type { Env, EodRunSummary, EodVendorOutcome } from './types';
 
 export interface RunEodOptions {
@@ -147,7 +147,7 @@ export async function runVendorEodSettlement(
       }
 
       const linkedAccountId = (row.razorpay_account_id ?? '').trim();
-      if (!linkedAccountId.startsWith('acc_')) {
+      if (!isValidRazorpayRouteAccountId(linkedAccountId)) {
         skippedNoRouteCount++;
         outcomes.push({
           vendorId: row.vendor_id,
@@ -155,7 +155,7 @@ export async function runVendorEodSettlement(
           netPayoutPaise: row.net_payout_paise,
           orderCount: row.order_count,
           outcome: 'SKIPPED_NO_ROUTE',
-          reason: 'Missing Razorpay Route linked account ID (acc_...)',
+          reason: 'Missing or invalid 18-char Razorpay Route linked account ID (acc_...)',
         });
         continue;
       }
