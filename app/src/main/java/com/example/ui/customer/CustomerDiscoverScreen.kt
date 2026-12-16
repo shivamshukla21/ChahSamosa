@@ -97,6 +97,7 @@ import com.example.ui.common.BackendStatusBanner
 import com.example.ui.common.CustomerTapriQrScannerDialog
 import com.example.ui.common.DualVerificationBanner
 import com.example.ui.common.EmptyStateCard
+import com.example.ui.common.ChahShimmerCardSkeleton
 import com.example.ui.common.LivePulseDot
 import com.example.ui.common.ProblemErrorCard
 import com.example.ui.common.PureVegBadge
@@ -307,7 +308,14 @@ fun CustomerDiscoverScreen(
             OutlinedTextField(
                 value = state.searchQuery,
                 onValueChange = onSearchQueryChange,
-                placeholder = { Text("Search samosa, chai, paratha, maggi...") },
+                placeholder = {
+                    Text(
+                        text = "Search chai, samosa, maggi...",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = "Search food items") },
                 trailingIcon = {
                     when {
@@ -609,10 +617,8 @@ fun CustomerDiscoverScreen(
         }
 
         if (state.isLoadingDiscovery && visibleVendors.isEmpty()) {
-            item {
-                Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
-                }
+            items(3, key = { "discover_shimmer_$it" }) {
+                ChahShimmerCardSkeleton()
             }
         } else if (visibleVendors.isEmpty()) {
             item {

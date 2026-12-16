@@ -85,6 +85,11 @@ interface ChahApiService {
         @Body body: RazorpayOrderRequestDto,
     ): Response<RazorpayOrderResponseDto>
 
+    @POST("api/v1/payments/upi/verify-status")
+    suspend fun verifyUpiPaymentStatus(
+        @Body body: UpiVerifyStatusRequestDto,
+    ): Response<UpiVerifyStatusResponseDto>
+
     @POST("api/v1/chahpass/activate")
     suspend fun activateChahPass(
         @Header("X-Idempotency-Key") idempotencyKey: String,
@@ -93,6 +98,9 @@ interface ChahApiService {
 
     @POST("api/v1/orders/{orderId}/cancel")
     suspend fun cancelOrder(@Path("orderId") orderId: String): Response<OrderCancelResponseDto>
+
+    @POST("api/v1/orders/{orderId}/email-receipt")
+    suspend fun emailOrderReceipt(@Path("orderId") orderId: String): Response<EmailReceiptResponseDto>
 
     @POST("api/v1/orders/{orderId}/rate")
     suspend fun rateOrder(
@@ -111,6 +119,12 @@ interface ChahApiService {
 
     @GET("api/v1/wallet/me")
     suspend fun getMyWallet(): Response<WalletMeResponseDto>
+
+    @GET("api/v1/referrals/me")
+    suspend fun getMyReferrals(): Response<ReferralOverviewResponseDto>
+
+    @POST("api/v1/referrals/apply")
+    suspend fun applyReferralCode(@Body body: ApplyReferralRequestDto): Response<ApplyReferralResponseDto>
 
     @GET("api/v1/leaderboard/{zoneId}")
     suspend fun getLeaderboard(@Path("zoneId") zoneId: String): Response<LeaderboardResponseDto>

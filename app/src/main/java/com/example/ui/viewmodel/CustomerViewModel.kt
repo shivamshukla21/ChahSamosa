@@ -14,6 +14,7 @@ import com.example.domain.model.LeaderboardEntry
 import com.example.domain.model.MenuItem
 import com.example.domain.model.OrderToken
 import com.example.domain.model.PincodeMicroDivision
+import com.example.domain.model.ReferralOverview
 import com.example.domain.model.SupportChatMessage
 import com.example.domain.model.TapriVendor
 import com.example.domain.model.VendorLeaderboardEntry
@@ -40,6 +41,8 @@ data class PendingRazorpayLaunch(
     val razorpayOrderId: String,
     val amountPaise: Int,
     val description: String,
+    val paymentProvider: String = "RAZORPAY_UPI_INTENT",
+    val upiIntentUri: String? = null,
     val vendorId: String? = null,
     val orderMode: String = "PREORDER",
     val pickupSlotMinutes: Int = 10,
@@ -84,14 +87,19 @@ data class CustomerUiState(
     val cancellingOrderId: String? = null,
     val ratingOrderId: String? = null,
     val reorderingOrderId: String? = null,
+    val emailingOrderId: String? = null,
+    val activeDirectUpiOrderId: String? = null,
     val ordersError: ApiResult.Error? = null,
     val liveWebSocketBanner: String? = null,
-    // ChahPass Membership, ChahCoins & Leaderboard
+    // ChahPass Membership, ChahCoins, Referrals & Leaderboard
     val wallet: WalletSummary = WalletSummary(0, 0, 0, 0, 0L),
     val walletLedger: List<WalletLedgerItem> = emptyList(),
     val walletLoading: Boolean = false,
     val walletActionMessage: String? = null,
     val walletError: ApiResult.Error? = null,
+    val referralOverview: ReferralOverview? = null,
+    val referralLoading: Boolean = false,
+    val referralApplying: Boolean = false,
     val leaderboardMonth: String = "",
     val topCustomers: List<LeaderboardEntry> = emptyList(),
     val topVendors: List<VendorLeaderboardEntry> = emptyList(),
@@ -683,6 +691,8 @@ class CustomerViewModel(
                             razorpayOrderId = rzpRes.data.razorpayOrderId,
                             amountPaise = rzpRes.data.amountPaise,
                             description = "Order at ${vendor.name} (${state.cartItemCount} items)",
+                            paymentProvider = rzpRes.data.paymentProvider,
+                            upiIntentUri = rzpRes.data.upiIntentUri,
                             vendorId = vendor.id,
                             orderMode = state.orderMode,
                             pickupSlotMinutes = slotMins,
@@ -699,7 +709,7 @@ class CustomerViewModel(
     }
 
     /**
-     * Step 1 of ChahPass ₹99/month Membership activation via native Razorpay UPI Checkout.
+     * Step 1 of ChahPass ₹99/month Membership activation via UPI Intent / Checkout.
      */
     fun startChahPassPurchase() {
         val checkoutKey = UUID.randomUUID().toString()
@@ -722,6 +732,8 @@ class CustomerViewModel(
                             razorpayOrderId = orderRes.data.razorpayOrderId,
                             amountPaise = orderRes.data.amountPaise,
                             description = "ChahPass 30-Day Membership (${pct}% Instant Off + ${_uiState.value.chahPassBonusCoins} ChahCoins)",
+                            paymentProvider = orderRes.data.paymentProvider,
+                            upiIntentUri = orderRes.data.upiIntentUri,
                             idempotencyKey = checkoutKey,
                         ),
                     )
@@ -732,6 +744,106 @@ class CustomerViewModel(
 
     fun consumePendingRazorpayLaunch() {
         _uiState.update { it.copy(pendingRazorpayLaunch = null) }
+    }
+
+    fun markDirectUpiIntentLaunched(gatewayOrderId: String) {
+        _uiState.update { it.copy(pendingRazorpayLaunch = null, activeDirectUpiOrderId = gatewayOrderId) }
+    }
+
+    /**
+     * Called automatically when the customer returns from Google Pay / PhonePe / Paytm UPI Intent.
+     * Verifies payment directly with the 0% MDR PG backend and confirms the order token immediately.
+     */
+    fun verifyActiveDirectUpiIntent() {
+        val gatewayOrderId = _uiState.value.activeDirectUpiOrderId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(checkoutLoading = true) }
+            var confirmed = false
+            for (attempt in 1..3) {
+                when (val res = repository.verifyUpiPaymentStatus(gatewayOrderId)) {
+                    is ApiResult.Success -> {
+                        if (res.data.paid) {
+                            confirmed = true
+                            break
+                        }
+                    }
+                    is ApiResult.Error -> Unit
+                }
+                if (attempt < 3) delay(1200L)
+            }
+            _uiState.update {
+                it.copy(
+                    activeDirectUpiOrderId = null,
+                    checkoutLoading = false,
+                    walletLoading = false,
+                    cart = if (confirmed) emptyMap() else it.cart,
+                    activeVendor = if (confirmed) null else it.activeVendor,
+                )
+            }
+            if (confirmed) {
+                AppToastBus.showSuccess("UPI Payment confirmed! Your pickup token is ready.")
+                refreshOrders(forceRefresh = true)
+                refreshWallet(forceRefresh = true)
+            } else {
+                AppToastBus.showError("UPI payment not confirmed yet. If deducted, pull to refresh Orders — it will auto-recover.")
+                refreshOrders(forceRefresh = true)
+            }
+        }
+    }
+
+    fun emailOrderReceipt(orderId: String) {
+        if (_uiState.value.emailingOrderId != null) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(emailingOrderId = orderId) }
+            when (val res = repository.emailOrderReceipt(orderId)) {
+                is ApiResult.Success -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            emailingOrderId = null,
+                            orders = state.orders.map { if (it.id == orderId) it.copy(receiptEmailed = true) else it },
+                        )
+                    }
+                    AppToastBus.showSuccess("Tax invoice emailed to ${res.data.email}!")
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(emailingOrderId = null) }
+                    AppToastBus.showError(res.detail)
+                }
+            }
+        }
+    }
+
+    fun refreshReferrals(forceRefresh: Boolean = false) {
+        if (!forceRefresh && _uiState.value.referralOverview != null) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(referralLoading = true) }
+            when (val res = repository.fetchMyReferrals()) {
+                is ApiResult.Success -> _uiState.update { it.copy(referralLoading = false, referralOverview = res.data) }
+                is ApiResult.Error -> _uiState.update { it.copy(referralLoading = false) }
+            }
+        }
+    }
+
+    fun applyReferralCode(code: String) {
+        val clean = code.trim().uppercase()
+        if (clean.length < 6) {
+            AppToastBus.showError("Enter a valid RFUSR or RFVND referral code.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(referralApplying = true) }
+            when (val res = repository.applyReferralCode(clean)) {
+                is ApiResult.Success -> {
+                    _uiState.update { it.copy(referralApplying = false) }
+                    AppToastBus.showSuccess("Code ${res.data.appliedCode} applied! Complete your first ₹100+ order within 30 days.")
+                    refreshReferrals(forceRefresh = true)
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(referralApplying = false) }
+                    AppToastBus.showError(res.detail)
+                }
+            }
+        }
     }
 
     private fun serializePendingRecovery(launch: PendingRazorpayLaunch, proof: RazorpayPaymentProof): String {

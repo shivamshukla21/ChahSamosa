@@ -319,6 +319,79 @@ data class RazorpayOrderResponseDto(
     val currency: String,
     val keyId: String,
     val routeSplitAttached: Boolean = false,
+    val paymentProvider: String = "RAZORPAY_UPI_INTENT",
+    val upiIntentUri: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class UpiVerifyStatusRequestDto(
+    val gatewayOrderId: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class UpiVerifyStatusResponseDto(
+    val paid: Boolean = false,
+    val status: String = "PENDING",
+    val paymentId: String? = null,
+    val orderId: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class EmailReceiptResponseDto(
+    val emailed: Boolean = false,
+    val provider: String = "NONE",
+    val email: String = "",
+)
+
+@JsonClass(generateAdapter = true)
+data class ReferralRewardDto(
+    val id: String = "",
+    @Json(name = "referrer_role") val referrerRole: String = "CUSTOMER",
+    @Json(name = "referee_name") val refereeName: String = "ChahSamosa User",
+    @Json(name = "order_gross_paise") val orderGrossPaise: Int = 0,
+    @Json(name = "commission_rebated_paise") val commissionRebatedPaise: Int = 0,
+    @Json(name = "gst_rebated_paise") val gstRebatedPaise: Int = 0,
+    @Json(name = "cashback_paise") val cashbackPaise: Int = 0,
+    @Json(name = "coins_awarded") val coinsAwarded: Int = 0,
+    val status: String = "CREDITED",
+    @Json(name = "created_at") val createdAt: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class ReferralOverviewResponseDto(
+    val myReferralCode: String = "",
+    val role: String = "CUSTOMER",
+    val appliedReferralCode: String? = null,
+    val appliedReferralRole: String? = null,
+    val referralRewardSettled: Int = 0,
+    val canApplyCode: Boolean = false,
+    val applyWindowExpiresAt: Long = 0L,
+    val minOrderPaise: Int = 10000,
+    val windowDays: Int = 30,
+    val vendorCashbackBps: Int = 500,
+    val vendorMaxCashbackPaise: Int = 2500,
+    val customerCoinsBps: Int = 500,
+    val customerMaxCoins: Int = 20,
+    val totalReferredUsers: Int = 0,
+    val qualifiedReferralsCount: Int = 0,
+    val totalCashbackPaise: Int = 0,
+    val totalCommissionRebatedPaise: Int = 0,
+    val totalCoinsEarned: Int = 0,
+    val recentRewards: List<ReferralRewardDto> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class ApplyReferralRequestDto(
+    val code: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class ApplyReferralResponseDto(
+    val appliedCode: String = "",
+    val referrerName: String = "",
+    val referrerRole: String = "CUSTOMER",
+    val minOrderPaise: Int = 10000,
+    val expiresAt: Long = 0L,
 )
 
 @JsonClass(generateAdapter = true)
@@ -546,6 +619,17 @@ data class VendorKycDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class VendorMonthlyCupProgressDto(
+    val monthKey: String = "",
+    val servedOrders: Int = 0,
+    val ordersTarget: Int = 500,
+    val highValueOrders: Int = 0,
+    val highValueTarget: Int = 100,
+    val highValueMinPaise: Int = 10000,
+    val milestoneAwarded: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
 data class VendorDashboardResponseDto(
     val vendor: VendorDto,
     val queue: List<OrderDto> = emptyList(),
@@ -553,6 +637,8 @@ data class VendorDashboardResponseDto(
     val todaySettlement: TodaySettlementDto? = null,
     val pendingHoldPaise: Int = 0,
     val payoutBatches: List<PayoutBatchDto> = emptyList(),
+    val monthlyCupProgress: VendorMonthlyCupProgressDto? = null,
+    val referralCode: String = "",
     val kyc: VendorKycDto? = null,
 )
 

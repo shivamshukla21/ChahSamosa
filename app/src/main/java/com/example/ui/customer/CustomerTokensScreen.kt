@@ -26,6 +26,8 @@ import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Directions
+import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
@@ -66,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.domain.model.OrderToken
 import com.example.domain.model.formatRupees
+import com.example.ui.common.ChahPdfInvoiceGenerator
 import com.example.ui.common.EmptyStateCard
 import com.example.ui.common.ProblemErrorCard
 import com.example.ui.common.RotatingRefreshIconButton
@@ -83,6 +86,7 @@ fun CustomerTokensScreen(
     onRefresh: () -> Unit,
     onRepeatOrder: (OrderToken) -> Unit,
     onCancelOrder: (orderId: String) -> Unit,
+    onEmailReceipt: (orderId: String) -> Unit,
     onRateOrder: (orderId: String, foodRating: Int, hygieneScore: Int, freshnessScore: Int) -> Unit,
 ) {
     var receiptOrder by remember { mutableStateOf<OrderToken?>(null) }
@@ -262,31 +266,44 @@ fun CustomerTokensScreen(
                             value = if (!order.refundId.isNullOrBlank()) "Initiated (${order.refundId})" else "Initiated (3–5d)",
                         )
                     }
-                    ReceiptRow("Email Receipt", if (order.receiptEmailed) "Dispatched via Resend" else "Queued")
+                    val liveOrder = state.orders.firstOrNull { it.id == order.id } ?: order
+                    ReceiptRow("Email Receipt", if (liveOrder.receiptEmailed) "Emailed" else "On-Demand (Free)")
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(
+                        onClick = { onEmailReceipt(liveOrder.id) },
+                        enabled = !liveOrder.receiptEmailed && state.emailingOrderId != liveOrder.id,
+                        modifier = Modifier.fillMaxWidth().testTag("email_receipt_button"),
+                    ) {
+                        if (state.emailingOrderId == liveOrder.id) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Sending Email...", maxLines = 1, softWrap = false)
+                        } else {
+                            Icon(Icons.Rounded.Email, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (liveOrder.receiptEmailed) "Invoice Sent to Email" else "Email Tax Receipt",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val itemsText = if (order.items.isNotEmpty()) {
-                            order.items.joinToString("\n") { "  - ${it.qty}× ${it.itemName}: ${formatRupees(it.lineTotalPaise)}" } + "\n"
-                        } else ""
-                        val shareText = "ChahSamosa Receipt • Order #${order.tokenCode}\n" +
-                            "${order.vendorName} ($modeLabel)\n" +
-                            itemsText +
-                            "Subtotal: ${formatRupees(order.grossPaise)}\n" +
-                            "Discount: -${formatRupees(order.instantDiscountPaise)}\n" +
-                            "Final Paid: ${formatRupees(order.paidPaise)} (+${order.chahCoinsEarned} ChahCoins)"
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, shareText)
-                        }
-                        context.startActivity(Intent.createChooser(intent, "Share Tax Receipt"))
+                        ChahPdfInvoiceGenerator.generateAndShareInvoice(
+                            context = context,
+                            order = order,
+                            chahCoinValuePaise = state.chahCoinValuePaise,
+                        )
                     },
+                    modifier = Modifier.testTag("share_pdf_invoice_button"),
                 ) {
-                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Share", maxLines = 1, softWrap = false)
+                    Text("Share PDF", maxLines = 1, softWrap = false)
                 }
             },
             dismissButton = {

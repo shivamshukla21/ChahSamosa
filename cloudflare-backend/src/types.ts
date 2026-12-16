@@ -22,6 +22,17 @@ export interface Env {
   CASHFREE_VERIFY_CLIENT_ID?: string;
   CASHFREE_VERIFY_CLIENT_SECRET?: string;
   CASHFREE_VERIFY_BASE_URL?: string;
+  // Free Transactional Email Primary (Brevo: 300 free emails/day = 9,000/month)
+  BREVO_API_KEY?: string;
+  BREVO_FROM_EMAIL?: string;
+  // Pluggable 0% MDR UPI Intent Payment Gateways (PhonePe Business PG & Cashfree PG)
+  PHONEPE_MERCHANT_ID?: string;
+  PHONEPE_SALT_KEY?: string;
+  PHONEPE_SALT_INDEX?: string;
+  PHONEPE_BASE_URL?: string;
+  CASHFREE_PG_APP_ID?: string;
+  CASHFREE_PG_SECRET?: string;
+  CASHFREE_PG_BASE_URL?: string;
 }
 
 export type AppRole = 'CUSTOMER' | 'VENDOR' | 'OPS_ADMIN';

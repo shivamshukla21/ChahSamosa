@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.repository.ChahSamosaRepository
 import com.example.domain.model.ApiResult
 import com.example.domain.model.PincodeValidationInfo
+import com.example.domain.model.ReferralOverview
 import com.example.domain.model.VendorDashboardData
 import com.example.domain.model.VendorHistoryData
 import com.example.ui.common.AppToastBus
@@ -40,6 +41,8 @@ data class VendorUiState(
     val historyLoading: Boolean = false,
     val historyData: VendorHistoryData? = null,
     val historyError: String? = null,
+    val referralOverview: ReferralOverview? = null,
+    val referralLoading: Boolean = false,
 )
 
 class VendorViewModel(
@@ -107,6 +110,17 @@ class VendorViewModel(
                         AppToastBus.showError(res.detail)
                     }
                 }
+            }
+        }
+    }
+
+    fun refreshReferrals(forceRefresh: Boolean = false) {
+        if (!forceRefresh && _uiState.value.referralOverview != null) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(referralLoading = true) }
+            when (val res = repository.fetchMyReferrals()) {
+                is ApiResult.Success -> _uiState.update { it.copy(referralLoading = false, referralOverview = res.data) }
+                is ApiResult.Error -> _uiState.update { it.copy(referralLoading = false) }
             }
         }
     }

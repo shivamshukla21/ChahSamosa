@@ -339,7 +339,7 @@ fun ChahSamosaAnimatedSplash(
                     modifier = Modifier.alpha(taglineAlpha.value),
                 ) {
                     Text(
-                        text = "Hot Kulhad Chai • Crisp Samosa • Zero Wait",
+                        text = "Crave It • Spot It • Grab It",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = Color(0xFFFFD599),

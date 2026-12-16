@@ -17,6 +17,7 @@ import {
   verifyAadhaarOtpAutomated,
   verifyPanAutomated,
 } from './ekyc';
+import { sendTransactionalEmail } from './emailService';
 import {
   authGuardMiddleware,
   buildProblemResponse,
@@ -26,8 +27,18 @@ import {
   requireRole,
 } from './middleware';
 import { isValidNcrCoordinate, validateNcrPincode } from './ncrPincodes';
+import {
+  createUnifiedUpiCheckout,
+  resolveActivePaymentProvider,
+  verifyUnifiedPaymentStatus,
+  type PaymentProviderName,
+} from './paymentProvider';
 import { executeTriggerPipeline, loadDynamicRules, replayTriggerExecution } from './pipeline';
-import { createRazorpayOrderWithRoute, fetchPaidRazorpayPaymentForOrder } from './razorpay';
+import {
+  applyReferralCodeForUser,
+  ensureUserReferralCode,
+  getReferralOverviewForUser,
+} from './referrals';
 import { AppHttpError, type AppRole, type AuthClaims, type Env } from './types';
 
 export { VendorTokenBoardDO };
@@ -335,29 +346,31 @@ app.post('/api/v1/auth/otp/send', rateLimitMiddleware(10, 'otp_send'), async (c)
 
   let deliveryChannelLabel = 'Email';
   if (channel === 'EMAIL') {
-    if (!c.env.RESEND_API_KEY) {
-      throw new AppHttpError(
-        503,
-        'OTP_EMAIL_PROVIDER_UNCONFIGURED',
-        'Email OTP Not Configured',
-        'Set RESEND_API_KEY in Cloudflare Worker Secrets (npx wrangler secret put RESEND_API_KEY) to send real email OTPs.',
-      );
-    }
-    const resendResp = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from: c.env.RESEND_FROM_EMAIL || 'ChahSamosa <onboarding@resend.dev>',
-        to: [target],
-        subject: 'Your ChahSamosa Verification Code',
-        text: `Your ChahSamosa 6-digit verification OTP is ${otpCode}. It expires in 5 minutes. Never share this code with anyone.`,
-      }),
+    const emailRes = await sendTransactionalEmail(c.env, {
+      toEmail: target,
+      subject: 'Your ChahSamosa Verification Code',
+      html: `<div style="font-family:sans-serif;max-width:460px;margin:auto;padding:20px;border:1px solid #f0e4d7;border-radius:12px">
+               <h2 style="color:#B8431B;margin:0 0 8px">ChahSamosa Verification Code</h2>
+               <p style="font-size:14px;color:#333">Use this 6-digit OTP to verify your account:</p>
+               <div style="font-size:28px;font-weight:700;letter-spacing:6px;padding:12px 16px;background:#FFF6EC;border-radius:8px;text-align:center;color:#2E1C14">${otpCode}</div>
+               <p style="font-size:12px;color:#666;margin-top:12px">Expires in 5 minutes. Never share this code with anyone.</p>
+             </div>`,
     });
-    if (!resendResp.ok) {
-      throw new AppHttpError(502, 'OTP_EMAIL_SEND_FAILED', 'Email Delivery Failed', 'Could not deliver OTP email. Verify your Resend API key and sender domain.');
+    if (!emailRes.sent) {
+      if (emailRes.provider === 'NONE') {
+        throw new AppHttpError(
+          503,
+          'OTP_EMAIL_PROVIDER_UNCONFIGURED',
+          'Email OTP Not Configured',
+          'Set BREVO_API_KEY (300 free emails/day) or RESEND_API_KEY (100 free emails/day) in Cloudflare Worker Secrets.',
+        );
+      }
+      throw new AppHttpError(
+        502,
+        'OTP_EMAIL_SEND_FAILED',
+        'Email Delivery Failed',
+        emailRes.error || 'Could not deliver OTP email. Verify your Brevo/Resend API key and sender address.',
+      );
     }
   } else if (c.env.TWO_FACTOR_API_KEY) {
     // Primary Indian SMS OTP: 2Factor.in (instant API key, free starter credits, pre-configured OTP routing)
@@ -965,9 +978,17 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
   const vendorsStmt = selectedPincode
     ? c.env.DB.prepare(
         `SELECT v.*,
-                (SELECT COALESCE(SUM(CASE WHEN m.is_auto_stock = 1 THEN 99 ELSE m.stock_qty END), 0) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_available = 1 AND m.is_available_today = 1) AS total_live_stock,
-                (SELECT COUNT(*) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_combo = 1 AND m.is_available = 1 AND m.is_available_today = 1) AS combo_count
+                COALESCE(ms.total_live_stock, 0) AS total_live_stock,
+                COALESCE(ms.combo_count, 0) AS combo_count
          FROM vendors v
+         LEFT JOIN (
+           SELECT vendor_id,
+                  SUM(CASE WHEN is_auto_stock = 1 THEN 99 ELSE stock_qty END) AS total_live_stock,
+                  SUM(CASE WHEN is_combo = 1 THEN 1 ELSE 0 END) AS combo_count
+           FROM menu_items
+           WHERE is_available = 1 AND is_available_today = 1
+           GROUP BY vendor_id
+         ) ms ON ms.vendor_id = v.id
          WHERE v.zone_id = ? AND v.pincode = ?
          ORDER BY v.is_open DESC,
                   (CASE WHEN v.bypass_flag_status = 'FLAGGED_BYPASS' THEN 0 ELSE 1 END) DESC,
@@ -976,9 +997,17 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
       ).bind(zoneId, selectedPincode, now)
     : c.env.DB.prepare(
         `SELECT v.*,
-                (SELECT COALESCE(SUM(CASE WHEN m.is_auto_stock = 1 THEN 99 ELSE m.stock_qty END), 0) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_available = 1 AND m.is_available_today = 1) AS total_live_stock,
-                (SELECT COUNT(*) FROM menu_items m WHERE m.vendor_id = v.id AND m.is_combo = 1 AND m.is_available = 1 AND m.is_available_today = 1) AS combo_count
+                COALESCE(ms.total_live_stock, 0) AS total_live_stock,
+                COALESCE(ms.combo_count, 0) AS combo_count
          FROM vendors v
+         LEFT JOIN (
+           SELECT vendor_id,
+                  SUM(CASE WHEN is_auto_stock = 1 THEN 99 ELSE stock_qty END) AS total_live_stock,
+                  SUM(CASE WHEN is_combo = 1 THEN 1 ELSE 0 END) AS combo_count
+           FROM menu_items
+           WHERE is_available = 1 AND is_available_today = 1
+           GROUP BY vendor_id
+         ) ms ON ms.vendor_id = v.id
          WHERE v.zone_id = ?
          ORDER BY v.is_open DESC,
                   (CASE WHEN v.bypass_flag_status = 'FLAGGED_BYPASS' THEN 0 ELSE 1 END) DESC,
@@ -1127,7 +1156,7 @@ app.post('/api/v1/vendors/:vendorId/engagement', authGuardMiddleware, async (c) 
 // ---------------------------------------------------------------------------
 app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempotencyKey, async (c) => {
   const auth = c.get('auth')!;
-  await requireDualVerifiedUser(c.env, auth.sub);
+  const verifiedContact = await requireDualVerifiedUser(c.env, auth.sub);
   const body = (await c.req.json()) as Record<string, unknown>;
   const purpose = String(body.purpose ?? 'ORDER').toUpperCase();
   const vendorId = String(body.vendorId ?? '').trim();
@@ -1136,16 +1165,19 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
     throw new AppHttpError(400, 'INVALID_AMOUNT', 'Bad Request', 'Amount must be between ₹1 and ₹5,000.');
   }
 
+  const rules = await loadDynamicRules(c.env);
+  const activeProvider = resolveActivePaymentProvider(c.env, rules);
+  const merchantTxnId = `CS${Date.now().toString(36).toUpperCase()}${crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
+
   let routeTransfer: { vendorAccountId: string; vendorTransferPaise: number; vendorId: string; onHold?: boolean } | undefined;
-  if (purpose === 'ORDER' && vendorId) {
-    const [vendorRow, priorOrdersRow, rules] = await Promise.all([
+  if (activeProvider === 'RAZORPAY_UPI_INTENT' && purpose === 'ORDER' && vendorId) {
+    const [vendorRow, priorOrdersRow] = await Promise.all([
       c.env.DB.prepare(`SELECT id, razorpay_account_id, kyc_status, zero_commission_until FROM vendors WHERE id = ? LIMIT 1`)
         .bind(vendorId)
         .first<{ id: string; razorpay_account_id: string | null; kyc_status: string; zero_commission_until: number }>(),
       c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM orders WHERE customer_id = ? AND vendor_id = ? AND status != 'CANCELLED'`)
         .bind(auth.sub, vendorId)
         .first<{ cnt: number }>(),
-      loadDynamicRules(c.env),
     ]);
 
     if (vendorRow?.razorpay_account_id?.startsWith('acc_') && vendorRow.kyc_status === 'VERIFIED') {
@@ -1170,9 +1202,17 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
     }
   }
 
-  const order = await createRazorpayOrderWithRoute(c.env, {
+  const origin = new URL(c.req.url).origin;
+  const order = await createUnifiedUpiCheckout(c.env, {
+    provider: activeProvider,
     amountPaise,
+    merchantTxnId,
+    userId: auth.sub,
+    userPhone: verifiedContact.phone,
+    userEmail: verifiedContact.email || auth.email,
+    userName: auth.name,
     receipt: c.get('idempotencyKey')!,
+    callbackUrl: `${origin}/api/v1/webhooks/razorpay`,
     notes: {
       purpose,
       user_id: auth.sub,
@@ -1181,7 +1221,7 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
     routeTransfer,
   });
 
-  // Save checkout intent before native Razorpay opens so if the user closes the app or presses Back
+  // Save checkout intent before UPI app / checkout opens so if the user closes the app or presses Back
   // right after UPI payment succeeds, webhook or /orders/me automatically recovers the paid order!
   const checkoutIntent = (body.checkoutPayload && typeof body.checkoutPayload === 'object')
     ? (body.checkoutPayload as Record<string, unknown>)
@@ -1190,17 +1230,20 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
     const now = Date.now();
     await c.env.DB.prepare(
       `INSERT OR REPLACE INTO pending_razorpay_checkouts
-       (razorpay_order_id, user_id, purpose, vendor_id, amount_paise, idempotency_key, payload_json, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`,
+       (razorpay_order_id, user_id, purpose, vendor_id, amount_paise, idempotency_key, payload_json, status, payment_provider, upi_intent_uri, provider_order_ref, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`,
     )
       .bind(
-        order.razorpayOrderId,
+        order.gatewayOrderId,
         auth.sub,
         purpose,
         vendorId || null,
         amountPaise,
         c.get('idempotencyKey')!,
         JSON.stringify(checkoutIntent ?? { targetUserId: auth.sub }),
+        order.provider,
+        order.upiIntentUri,
+        order.gatewayOrderId,
         now,
         now,
       )
@@ -1209,12 +1252,58 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
   }
 
   return c.json({
-    razorpayOrderId: order.razorpayOrderId,
+    razorpayOrderId: order.gatewayOrderId,
     amountPaise,
     currency: 'INR',
-    keyId: order.keyId,
+    keyId: order.razorpayKeyId,
     routeSplitAttached: order.routeSplitAttached,
+    paymentProvider: order.provider,
+    upiIntentUri: order.upiIntentUri,
   });
+});
+
+// Verify 0% MDR UPI Intent payment status immediately when customer returns from GPay/PhonePe/Paytm
+app.post('/api/v1/payments/upi/verify-status', authGuardMiddleware, async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json()) as { gatewayOrderId?: string };
+  const gatewayOrderId = String(body.gatewayOrderId ?? '').trim();
+  if (!gatewayOrderId) {
+    throw new AppHttpError(400, 'MISSING_ORDER_ID', 'Bad Request', 'gatewayOrderId is required.');
+  }
+
+  const pending = await c.env.DB.prepare(
+    `SELECT razorpay_order_id, user_id, purpose, status, payment_provider, recovered_order_id
+     FROM pending_razorpay_checkouts WHERE razorpay_order_id = ? AND user_id = ? LIMIT 1`,
+  )
+    .bind(gatewayOrderId, auth.sub)
+    .first<{
+      razorpay_order_id: string;
+      user_id: string;
+      purpose: string;
+      status: string;
+      payment_provider: string | null;
+      recovered_order_id: string | null;
+    }>();
+
+  if (!pending) {
+    throw new AppHttpError(404, 'CHECKOUT_NOT_FOUND', 'Not Found', 'Pending UPI checkout not found.');
+  }
+  if (pending.status === 'COMPLETED') {
+    return c.json({ paid: true, status: 'COMPLETED', orderId: pending.recovered_order_id });
+  }
+
+  const provider = (pending.payment_provider || 'RAZORPAY_UPI_INTENT') as PaymentProviderName;
+  const check = await verifyUnifiedPaymentStatus(c.env, provider, gatewayOrderId);
+  if (check.paid && check.paymentId) {
+    await recoverPendingCheckoutForRazorpayOrder(c.env, c.executionCtx, gatewayOrderId, check.paymentId, check.vpa);
+    const updated = await c.env.DB.prepare(
+      `SELECT recovered_order_id FROM pending_razorpay_checkouts WHERE razorpay_order_id = ? LIMIT 1`,
+    )
+      .bind(gatewayOrderId)
+      .first<{ recovered_order_id: string | null }>();
+    return c.json({ paid: true, status: 'COMPLETED', paymentId: check.paymentId, orderId: updated?.recovered_order_id ?? null });
+  }
+  return c.json({ paid: false, status: check.status });
 });
 
 // 0-RBI-PPI-Risk ChahPass Monthly Membership Activation (₹99/month via TRG_CHAHPASS_ACTIVATE)
@@ -1539,21 +1628,22 @@ async function reconcilePendingCheckoutsForUser(
 ): Promise<void> {
   const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
   const pendingRows = await env.DB.prepare(
-    `SELECT razorpay_order_id FROM pending_razorpay_checkouts
+    `SELECT razorpay_order_id, payment_provider FROM pending_razorpay_checkouts
      WHERE user_id = ? AND status = 'PENDING' AND created_at >= ?
      ORDER BY created_at DESC LIMIT 3`,
   )
     .bind(userId, twoHoursAgo)
-    .all<{ razorpay_order_id: string }>()
-    .catch(() => ({ results: [] as Array<{ razorpay_order_id: string }> }));
+    .all<{ razorpay_order_id: string; payment_provider: string | null }>()
+    .catch(() => ({ results: [] as Array<{ razorpay_order_id: string; payment_provider: string | null }> }));
 
   const rows = pendingRows.results ?? [];
   if (rows.length === 0) return;
 
   for (const row of rows) {
-    const paid = await fetchPaidRazorpayPaymentForOrder(env, row.razorpay_order_id).catch(() => null);
-    if (paid) {
-      await recoverPendingCheckoutForRazorpayOrder(env, executionCtx, row.razorpay_order_id, paid.id, paid.vpa);
+    const provider = (row.payment_provider || 'RAZORPAY_UPI_INTENT') as PaymentProviderName;
+    const paid = await verifyUnifiedPaymentStatus(env, provider, row.razorpay_order_id).catch(() => null);
+    if (paid?.paid && paid.paymentId) {
+      await recoverPendingCheckoutForRazorpayOrder(env, executionCtx, row.razorpay_order_id, paid.paymentId, paid.vpa);
     }
   }
 }
@@ -1733,6 +1823,99 @@ app.get('/api/v1/orders/me', authGuardMiddleware, async (c) => {
   return c.json({ orders });
 });
 
+// On-Demand Free Email Receipt (preserves Brevo 300/day or Resend 100/day free quota!)
+app.post('/api/v1/orders/:orderId/email-receipt', authGuardMiddleware, rateLimitMiddleware(8, 'email_receipt'), async (c) => {
+  const auth = c.get('auth')!;
+  const orderId = c.req.param('orderId');
+
+  const [order, itemsRes, userRow] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT o.*, v.name AS vendor_name, COALESCE(NULLIF(o.pickup_address, ''), v.address) AS vendor_address
+       FROM orders o JOIN vendors v ON v.id = o.vendor_id
+       WHERE o.id = ? AND o.customer_id = ? LIMIT 1`,
+    )
+      .bind(orderId, auth.sub)
+      .first<Record<string, unknown>>(),
+    c.env.DB.prepare(
+      `SELECT item_name, qty, unit_price_paise, line_total_paise FROM order_items WHERE order_id = ?`,
+    )
+      .bind(orderId)
+      .all<{ item_name: string; qty: number; unit_price_paise: number; line_total_paise: number }>(),
+    c.env.DB.prepare(`SELECT email, full_name FROM users WHERE id = ? LIMIT 1`)
+      .bind(auth.sub)
+      .first<{ email: string | null; full_name: string }>(),
+  ]);
+
+  if (!order) {
+    throw new AppHttpError(404, 'ORDER_NOT_FOUND', 'Order Not Found', 'Order not found under your account.');
+  }
+  const targetEmail = (userRow?.email || auth.email || '').trim();
+  if (!targetEmail || !targetEmail.includes('@')) {
+    throw new AppHttpError(400, 'EMAIL_REQUIRED', 'Verify Email First', 'Add and verify your email address in Profile to receive email invoices.');
+  }
+
+  const gross = Number(order.gross_paise ?? 0);
+  const disc = Number(order.instant_discount_paise ?? 0);
+  const paid = Math.max(0, gross - disc);
+  const linesHtml = (itemsRes.results ?? [])
+    .map(
+      (i) =>
+        `<tr><td style="padding:6px 0">${i.qty}× ${i.item_name}</td><td style="text-align:right;padding:6px 0">₹${(i.line_total_paise / 100).toFixed(2)}</td></tr>`,
+    )
+    .join('');
+
+  const sendRes = await sendTransactionalEmail(c.env, {
+    toEmail: targetEmail,
+    toName: userRow?.full_name || auth.name,
+    subject: `ChahSamosa Tax Invoice & Token #${String(order.token_code)} — ${String(order.vendor_name)}`,
+    html: `<div style="font-family:sans-serif;max-width:520px;margin:auto;padding:22px;border:1px solid #ead8c7;border-radius:14px;background:#fffaf5">
+             <h2 style="color:#B8431B;margin:0">ChahSamosa Digital Invoice</h2>
+             <p style="margin:6px 0 14px;color:#555">Token <strong>#${String(order.token_code)}</strong> • ${String(order.vendor_name)}<br/>${String(order.vendor_address ?? '')}</p>
+             <table style="width:100%;border-collapse:collapse;font-size:14px;border-top:1px solid #ead8c7;border-bottom:1px solid #ead8c7">
+               ${linesHtml || `<tr><td style="padding:6px 0">Counter Order</td><td style="text-align:right">₹${(gross / 100).toFixed(2)}</td></tr>`}
+             </table>
+             <p style="font-size:14px;margin-top:12px">
+               Subtotal: ₹${(gross / 100).toFixed(2)}<br/>
+               Total Savings (Discount + Coins): -₹${(disc / 100).toFixed(2)}<br/>
+               <strong>Final Paid (${String(order.payment_method)}): ₹${(paid / 100).toFixed(2)}</strong><br/>
+               Status: ${String(order.status)} • ChahCoins Earned: +${Number(order.chahcoins_earned ?? 0)}
+             </p>
+             <p style="font-size:11px;color:#888">Order ID: ${String(order.id)} • Sent via ChahSamosa NCR Counter Pickup</p>
+           </div>`,
+  });
+
+  if (!sendRes.sent) {
+    throw new AppHttpError(
+      sendRes.provider === 'NONE' ? 503 : 502,
+      'EMAIL_RECEIPT_FAILED',
+      'Email Receipt Unavailable',
+      sendRes.error || 'Could not send email receipt. Use Share PDF Invoice to save or share offline.',
+    );
+  }
+
+  await c.env.DB.prepare(`UPDATE orders SET receipt_emailed = 1, updated_at = ? WHERE id = ?`)
+    .bind(Date.now(), orderId)
+    .run();
+
+  return c.json({ emailed: true, provider: sendRes.provider, email: targetEmail });
+});
+
+// Role-Based Referral Program (Permanent RFVND/RFUSR codes + Strict One-Time 30-Day Apply)
+app.get('/api/v1/referrals/me', authGuardMiddleware, async (c) => {
+  const auth = c.get('auth')!;
+  const rules = await loadDynamicRules(c.env);
+  const overview = await getReferralOverviewForUser(c.env, auth.sub, auth.roles[0] ?? 'CUSTOMER', rules);
+  return c.json(overview);
+});
+
+app.post('/api/v1/referrals/apply', authGuardMiddleware, rateLimitMiddleware(10, 'referral_apply'), async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json()) as { code?: string };
+  const rules = await loadDynamicRules(c.env);
+  const result = await applyReferralCodeForUser(c.env, auth.sub, String(body.code ?? ''), rules);
+  return c.json(result);
+});
+
 app.get('/api/v1/wallet/me', authGuardMiddleware, async (c) => {
   const auth = c.get('auth')!;
   const [wallet, ledger] = await Promise.all([
@@ -1749,32 +1932,47 @@ app.get('/api/v1/wallet/me', authGuardMiddleware, async (c) => {
   });
 });
 
+// KV-cached 60s Leaderboard with ETag/304 to eliminate repeated D1 reads on tab switches
 app.get('/api/v1/leaderboard/:zoneId', rateLimitMiddleware(60, 'leaderboard'), async (c) => {
   const zoneId = c.req.param('zoneId');
   const monthKey = getIstMonthKey();
-  const [customers, vendors] = await Promise.all([
-    c.env.DB.prepare(
-      `SELECT user_id, display_name, verified_orders, streak_days, points
-       FROM monthly_customer_scores
-       WHERE month_key = ? AND zone_id = ?
-       ORDER BY points DESC LIMIT 5`,
-    )
-      .bind(monthKey, zoneId)
-      .all(),
-    c.env.DB.prepare(
-      `SELECT vendor_id, vendor_name, verified_orders, hygiene_score, freshness_sla_pct, score
-       FROM monthly_vendor_scores
-       WHERE month_key = ? AND zone_id = ?
-       ORDER BY score DESC LIMIT 5`,
-    )
-      .bind(monthKey, zoneId)
-      .all(),
-  ]);
-  return c.json({
-    monthKey,
-    zoneId,
-    topCustomers: customers.results ?? [],
-    topVendors: vendors.results ?? [],
+  const kvKey = `leaderboard:${monthKey}:${zoneId}`;
+  let bodyJson = await c.env.CACHE_KV.get(kvKey);
+  if (!bodyJson) {
+    const [customers, vendors] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT user_id, display_name, verified_orders, streak_days, points
+         FROM monthly_customer_scores
+         WHERE month_key = ? AND zone_id = ?
+         ORDER BY points DESC LIMIT 5`,
+      )
+        .bind(monthKey, zoneId)
+        .all(),
+      c.env.DB.prepare(
+        `SELECT vendor_id, vendor_name, verified_orders, hygiene_score, freshness_sla_pct, score
+         FROM monthly_vendor_scores
+         WHERE month_key = ? AND zone_id = ?
+         ORDER BY score DESC LIMIT 5`,
+      )
+        .bind(monthKey, zoneId)
+        .all(),
+    ]);
+    bodyJson = JSON.stringify({
+      monthKey,
+      zoneId,
+      topCustomers: customers.results ?? [],
+      topVendors: vendors.results ?? [],
+    });
+    await c.env.CACHE_KV.put(kvKey, bodyJson, { expirationTtl: 60 });
+  }
+
+  const etag = `"${(await sha256Hex(bodyJson)).slice(0, 16)}"`;
+  if (c.req.header('If-None-Match') === etag) {
+    return new Response(null, { status: 304, headers: { ETag: etag, 'Cache-Control': 'public, max-age=45' } });
+  }
+  return new Response(bodyJson, {
+    status: 200,
+    headers: { 'Content-Type': 'application/json', ETag: etag, 'Cache-Control': 'public, max-age=45' },
   });
 });
 
@@ -1791,8 +1989,14 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
   }
   const vendorId = String(vendor.id);
   const todayIst = getIstDateKey();
+  const monthKey = getIstMonthKey();
+  const monthLike = `${monthKey}-%`;
+  const rules = await loadDynamicRules(c.env);
+  const ordersTarget = Math.max(1, Number(rules.kulhad_monthly_orders_target ?? '500'));
+  const highValueTarget = Math.max(1, Number(rules.kulhad_monthly_high_value_orders_target ?? '100'));
+  const highValueMinPaise = Math.max(1000, Number(rules.kulhad_high_value_min_paise ?? '10000'));
 
-  const [queueRes, menuRes, todayLedgerRes, pendingHoldRes, batchesRes, kycRow] = await Promise.all([
+  const [queueRes, menuRes, todayLedgerRes, pendingHoldRes, batchesRes, kycRow, monthlyCupRes, cupAwardRow, vendorRefCode] = await Promise.all([
     c.env.DB.prepare(
       `SELECT o.*, u.full_name AS customer_name
        FROM orders o
@@ -1838,6 +2042,20 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
     c.env.DB.prepare(`SELECT * FROM vendor_kyc WHERE vendor_id = ? LIMIT 1`)
       .bind(vendorId)
       .first<Record<string, unknown>>(),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) AS served_orders,
+              SUM(CASE WHEN gross_paise >= ? THEN 1 ELSE 0 END) AS high_value_orders
+       FROM orders
+       WHERE vendor_id = ? AND status = 'SERVED' AND settlement_date LIKE ?`,
+    )
+      .bind(highValueMinPaise, vendorId, monthLike)
+      .first<{ served_orders: number; high_value_orders: number | null }>(),
+    c.env.DB.prepare(
+      `SELECT cup_milestone_awarded FROM monthly_vendor_scores WHERE month_key = ? AND vendor_id = ? LIMIT 1`,
+    )
+      .bind(monthKey, vendorId)
+      .first<{ cup_milestone_awarded: number }>(),
+    ensureUserReferralCode(c.env, auth.sub, 'VENDOR'),
   ]);
 
   const queueRows = (queueRes.results ?? []) as Array<Record<string, unknown>>;
@@ -1870,6 +2088,16 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
     todaySettlement: todayLedgerRes,
     pendingHoldPaise: Number(pendingHoldRes?.pending_hold_paise ?? 0),
     payoutBatches: batchesRes.results ?? [],
+    monthlyCupProgress: {
+      monthKey,
+      servedOrders: Number(monthlyCupRes?.served_orders ?? 0),
+      ordersTarget,
+      highValueOrders: Number(monthlyCupRes?.high_value_orders ?? 0),
+      highValueTarget,
+      highValueMinPaise,
+      milestoneAwarded: Number(cupAwardRow?.cup_milestone_awarded ?? 0) === 1,
+    },
+    referralCode: vendorRefCode,
     kyc: kycRow ?? {
       vendor_id: vendorId,
       kyc_status: String(vendor.kyc_status ?? 'NOT_SUBMITTED'),
@@ -3383,7 +3611,7 @@ app.post('/api/v1/support/chat', authGuardMiddleware, rateLimitMiddleware(15, 'a
     throw new AppHttpError(400, 'EMPTY_MESSAGE', 'Bad Request', 'Message cannot be empty.');
   }
 
-  // Extract any specific order token mentioned by the customer (e.g. #D12, D12, order N11)
+  // Extract explicit token code(s) like #D12, D12, order N11, or full order id ord_xxx
   const mentionedTokens = Array.from(
     new Set(
       Array.from(userMessage.matchAll(/(?:#|\border\s+|\btoken\s+)?\b([A-Za-z]\d{1,3})\b/gi)).map((m) =>
@@ -3391,65 +3619,111 @@ app.post('/api/v1/support/chat', authGuardMiddleware, rateLimitMiddleware(15, 'a
       ),
     ),
   );
+  const mentionedOrderIds = Array.from(
+    new Set(Array.from(userMessage.matchAll(/\b(ord_[a-zA-Z0-9_-]{6,})\b/g)).map((m) => m[1])),
+  );
 
-  const [wallet, recentOrdersRes] = await Promise.all([
-    c.env.DB.prepare(`SELECT chahcoins_balance, streak_count, chahpass_expires_at FROM wallets WHERE user_id = ?`)
-      .bind(auth.sub)
-      .first<{ chahcoins_balance: number; streak_count: number; chahpass_expires_at: number }>(),
-    c.env.DB.prepare(
+  const wallet = await c.env.DB.prepare(
+    `SELECT chahcoins_balance, streak_count, chahpass_expires_at FROM wallets WHERE user_id = ?`,
+  )
+    .bind(auth.sub)
+    .first<{ chahcoins_balance: number; streak_count: number; chahpass_expires_at: number }>();
+
+  const formatDetailedOrder = (o: Record<string, unknown>, itemsText: string): string => {
+    const gross = Number(o.gross_paise ?? 0);
+    const disc = Number(o.instant_discount_paise ?? 0);
+    const paid = Math.max(0, gross - disc);
+    const refund = o.refund_id
+      ? `refund_id=${String(o.refund_id)} (REFUND INITIATED — reflects in 3-5 business days)`
+      : 'refund_id=NONE';
+    const dateStr = new Date(Number(o.created_at ?? Date.now())).toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+    return [
+      `Order Token: #${String(o.token_code)} (ID: ${String(o.id)})`,
+      `Tapri: ${String(o.vendor_name)}`,
+      `Placed At (IST): ${dateStr}`,
+      `Items: ${itemsText || 'Counter Order'}`,
+      `Order Status: ${String(o.status)}`,
+      `Payment Status: ${String(o.payment_status)} (${String(o.payment_method ?? 'UPI')})`,
+      `Refund Info: ${refund}`,
+      `Amounts: Subtotal ₹${(gross / 100).toFixed(2)}, Savings ₹${(disc / 100).toFixed(2)}, Paid ₹${(paid / 100).toFixed(2)}, ChahCoins Earned +${Number(o.chahcoins_earned ?? 0)}`,
+    ].join(' | ');
+  };
+
+  let ordersContextBlock = '';
+
+  // STRICT SINGLE-ORDER ISOLATION: If user names an exact order token/ID, ONLY query & pass that exact order!
+  // Never append unrelated recent orders into the same prompt so the LLM cannot mix two orders.
+  if (mentionedTokens.length > 0 || mentionedOrderIds.length > 0) {
+    const conditions: string[] = [];
+    const bindings: unknown[] = [auth.sub];
+    if (mentionedTokens.length > 0) {
+      conditions.push(`UPPER(o.token_code) IN (${mentionedTokens.map(() => '?').join(',')})`);
+      bindings.push(...mentionedTokens);
+    }
+    if (mentionedOrderIds.length > 0) {
+      conditions.push(`o.id IN (${mentionedOrderIds.map(() => '?').join(',')})`);
+      bindings.push(...mentionedOrderIds);
+    }
+
+    const matchedRes = await c.env.DB.prepare(
+      `SELECT o.id, o.token_code, o.status, o.payment_status, o.refund_id, o.gross_paise,
+              o.instant_discount_paise, o.chahcoins_earned, o.chahcoins_redeemed,
+              o.payment_method, o.created_at, v.name AS vendor_name
+       FROM orders o JOIN vendors v ON v.id = o.vendor_id
+       WHERE o.customer_id = ? AND (${conditions.join(' OR ')})
+       ORDER BY o.created_at DESC LIMIT 3`,
+    )
+      .bind(...bindings)
+      .all<Record<string, unknown>>();
+
+    const matchedOrders = (matchedRes.results ?? []) as Array<Record<string, unknown>>;
+    if (matchedOrders.length === 0) {
+      const requestedLabel = [...mentionedTokens.map((t) => `#${t}`), ...mentionedOrderIds].join(', ');
+      return c.json({
+        reply: `I checked your ChahSamosa account, and I could not find order ${requestedLabel}. Please verify the exact token number on your Orders tab and ask me again.`,
+        model: 'deterministic-order-lookup',
+        timestamp: Date.now(),
+      });
+    }
+
+    // Fetch exact line items for ONLY the matched order(s)
+    const ids = matchedOrders.map((o) => String(o.id));
+    const itemsRes = await c.env.DB.prepare(
+      `SELECT order_id, item_name, qty, line_total_paise FROM order_items WHERE order_id IN (${ids.map(() => '?').join(',')})`,
+    )
+      .bind(...ids)
+      .all<{ order_id: string; item_name: string; qty: number; line_total_paise: number }>();
+    const itemsById = new Map<string, string[]>();
+    for (const row of itemsRes.results ?? []) {
+      const arr = itemsById.get(row.order_id) ?? [];
+      arr.push(`${row.qty}x ${row.item_name} (₹${(row.line_total_paise / 100).toFixed(0)})`);
+      itemsById.set(row.order_id, arr);
+    }
+
+    ordersContextBlock =
+      `ISOLATED EXACT ORDER RECORD(S) REQUESTED BY USER (DO NOT INVENT ANY OTHER ORDER):\n` +
+      matchedOrders.map((o) => `- ${formatDetailedOrder(o, (itemsById.get(String(o.id)) ?? []).join(', '))}`).join('\n');
+  } else {
+    // No specific token named: load only the latest 3 orders briefly for general questions
+    const recentRes = await c.env.DB.prepare(
       `SELECT o.id, o.token_code, o.status, o.payment_status, o.refund_id, o.gross_paise,
               o.instant_discount_paise, o.chahcoins_earned, o.chahcoins_redeemed,
               o.payment_method, o.created_at, v.name AS vendor_name
        FROM orders o JOIN vendors v ON v.id = o.vendor_id
        WHERE o.customer_id = ?
-       ORDER BY o.created_at DESC LIMIT 8`,
+       ORDER BY o.created_at DESC LIMIT 3`,
     )
       .bind(auth.sub)
-      .all<Record<string, unknown>>(),
-  ]);
-
-  const recentOrders = (recentOrdersRes.results ?? []) as Array<Record<string, unknown>>;
-
-  // If the customer mentioned a token not in the latest 8 orders, fetch that exact order too
-  const loadedCodes = new Set(recentOrders.map((o) => String(o.token_code ?? '').toUpperCase()));
-  const missingTokens = mentionedTokens.filter((code) => !loadedCodes.has(code));
-  if (missingTokens.length > 0) {
-    const placeholders = missingTokens.map(() => '?').join(',');
-    const extraRes = await c.env.DB.prepare(
-      `SELECT o.id, o.token_code, o.status, o.payment_status, o.refund_id, o.gross_paise,
-              o.instant_discount_paise, o.chahcoins_earned, o.chahcoins_redeemed,
-              o.payment_method, o.created_at, v.name AS vendor_name
-       FROM orders o JOIN vendors v ON v.id = o.vendor_id
-       WHERE o.customer_id = ? AND UPPER(o.token_code) IN (${placeholders})
-       ORDER BY o.created_at DESC LIMIT 5`,
-    )
-      .bind(auth.sub, ...missingTokens)
       .all<Record<string, unknown>>();
-    for (const row of extraRes.results ?? []) {
-      recentOrders.push(row);
-    }
+    const recentOrders = (recentRes.results ?? []) as Array<Record<string, unknown>>;
+    ordersContextBlock = recentOrders.length > 0
+      ? `Customer's Latest 3 Orders:\n${recentOrders.map((o) => `- ${formatDetailedOrder(o, '')}`).join('\n')}`
+      : 'Customer has no orders yet.';
   }
-
-  const formatOrderLine = (o: Record<string, unknown>): string => {
-    const gross = Number(o.gross_paise ?? 0);
-    const disc = Number(o.instant_discount_paise ?? 0);
-    const paid = Math.max(0, gross - disc);
-    const refund = o.refund_id ? `refund_id=${String(o.refund_id)} (REFUND INITIATED)` : 'refund_id=none';
-    return `- Token #${String(o.token_code)} | Tapri: ${String(o.vendor_name)} | status=${String(o.status)} | payment_status=${String(o.payment_status)} | ${refund} | paid=₹${(paid / 100).toFixed(2)} (gross ₹${(gross / 100).toFixed(2)})`;
-  };
-
-  const matchedOrders = mentionedTokens.length > 0
-    ? recentOrders.filter((o) => mentionedTokens.includes(String(o.token_code ?? '').toUpperCase()))
-    : [];
-
-  const ordersContextBlock = recentOrders.length > 0
-    ? [
-        matchedOrders.length > 0
-          ? `EXACT ORDER(S) MENTIONED BY USER (ANSWER STRICTLY ABOUT THESE):\n${matchedOrders.map(formatOrderLine).join('\n')}`
-          : '',
-        `Customer's Recent Orders (newest first):\n${recentOrders.map(formatOrderLine).join('\n')}`,
-      ].filter(Boolean).join('\n')
-    : 'Customer has no orders yet.';
 
   const hasActivePass = Number(wallet?.chahpass_expires_at ?? 0) > Date.now();
   const systemPrompt = [
@@ -3457,10 +3731,10 @@ app.post('/api/v1/support/chat', authGuardMiddleware, rateLimitMiddleware(15, 'a
     'Be concise (max 4 sentences), warm, accurate, and practical in English or light Hinglish if user writes Hinglish.',
     `User: ${auth.name} | ChahPass: ${hasActivePass ? 'ACTIVE (3% instant off on orders >= ₹25, cap ₹10/order)' : 'Inactive (₹99/month via UPI)'} | ChahCoins: ${wallet?.chahcoins_balance ?? 0} (1 coin = ₹1.00) | Tapri Visits: ${wallet?.streak_count ?? 0}.`,
     ordersContextBlock,
-    'CRITICAL ORDER ACCURACY RULE: Always match the EXACT order token number the user mentions (e.g., if user asks about #D12, ONLY read #D12 status/payment_status/refund_id — NEVER confuse it with another order like #N11). If the user asks about a token NOT in the list above, clearly say you cannot find that order number under their account.',
-    'If an order has status=CANCELLED and payment_status=REFUNDED or has a refund_id, confirm clearly that the refund has ALREADY been initiated (quote the exact refund_id if present) and reflects in their UPI/bank account within 3-5 business days.',
-    'Pricing Policy: ChahPass costs ₹99/month via Direct UPI (0% RBI PPI risk) and gives 3% instant off on orders >= ₹25 (cap ₹10) + 5 bonus ChahCoins (₹5) + 1 ChahCoin (₹1) per ₹50 on orders >= ₹50. Non-ChahPass users get 0.5% instant off (cap 50p) on ₹25–₹49, 1 ChahCoin (₹1) per ₹50 on orders >= ₹50, and BOTH 0.5% instant (cap 50p) + ChahCoins on orders >= ₹75. Orders < ₹25 still earn ChahSamrat monthly points (Top 5 win monthly ChahCoins). ChahCoins redeem up to 20% of remaining balance (15% order safety cap).',
-    'STRICT REFUND GUARDRAIL (CRITICAL): Automatic Razorpay UPI refunds apply ONLY when an order is cancelled while still in NEW status (before vendor starts prep). NEVER promise or guarantee a refund for post-pickup, spilled chai, cold food, taste, or subjective complaints — politely explain automatic refunds apply only to pre-prep NEW cancellations and other disputes require human Ops review with no guaranteed refund.',
+    'STRICT ACCURACY RULE: Only cite facts present in the order record above. Never fabricate or mix details from any other order token.',
+    'If an order has status=CANCELLED and payment_status=REFUNDED or a refund_id, clearly confirm the refund has ALREADY been initiated (quote the exact refund_id) and reflects in UPI/bank in 3-5 business days.',
+    'Pricing & Referral Policy: ChahPass is ₹99/month via UPI giving 3% instant off (cap ₹10) on orders >= ₹25 + 5 bonus ChahCoins + 1 ChahCoin per ₹50 on orders >= ₹50. Non-ChahPass gets 1% instant off (cap ₹10) on ₹25–₹49, 1 ChahCoin per ₹50 on >= ₹50, and BOTH 1% instant (cap ₹10) + ChahCoins on >= ₹75. Referrals: Customers share permanent RFUSR codes (5% up to 20 ChahCoins on friend first >= ₹100 SERVED order within 30 days); Vendors share permanent RFVND codes (0% commission + 5% cashback up to ₹25 on referred customer first >= ₹100 SERVED order at their tapri within 30 days).',
+    'STRICT REFUND GUARDRAIL: Automatic UPI refunds apply ONLY when cancelled while still in NEW status (before prep). Never promise refunds for post-pickup or taste complaints—explain those need human Ops review.',
   ].join('\n');
 
   const model = (c.env.DEFAULT_AI_MODEL || '@cf/meta/llama-3.1-8b-instruct-fast') as keyof AiModels;

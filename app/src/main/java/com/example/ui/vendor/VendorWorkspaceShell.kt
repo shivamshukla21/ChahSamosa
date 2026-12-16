@@ -2,7 +2,8 @@ package com.example.ui.vendor
 
 import android.annotation.SuppressLint
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Whatshot
 import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.CardGiftcard
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Gavel
 import androidx.compose.material.icons.rounded.LocalCafe
@@ -112,12 +114,14 @@ import com.example.domain.model.UserSessionProfile
 import com.example.domain.model.VendorDashboardData
 import com.example.domain.model.formatRupees
 import com.example.ui.common.AccountVerificationCard
+import com.example.ui.common.ChahExpressiveScreenTransition
 import com.example.ui.common.CollapsibleSectionCard
 import com.example.ui.common.DualVerificationBanner
 import com.example.ui.common.EmptyStateCard
 import com.example.ui.common.LegalComplianceCard
 import com.example.ui.common.ProblemErrorCard
 import com.example.ui.common.PureVegBadge
+import com.example.ui.common.RoleReferralProgramCard
 import com.example.ui.common.RotatingRefreshIconButton
 import com.example.ui.common.TokenQrMatrix
 import com.example.ui.common.WorkspaceSwitcherChip
@@ -167,6 +171,9 @@ fun VendorWorkspaceShell(
     LaunchedEffect(currentTab, state.dashboard?.vendor?.id) {
         if (state.dashboard != null && currentTab == VendorTab.SETTLEMENTS) {
             vendorViewModel.loadHistory(forceRefresh = false)
+        }
+        if (state.dashboard != null && currentTab == VendorTab.HUB) {
+            vendorViewModel.refreshReferrals(forceRefresh = false)
         }
     }
 
@@ -381,10 +388,9 @@ fun VendorWorkspaceShell(
                         }
                     } else {
                         val dashboard = state.dashboard!!
-                        Crossfade(
+                        ChahExpressiveScreenTransition(
                             targetState = currentTab,
-                            animationSpec = tween(durationMillis = 180),
-                            label = "vendor_tab_crossfade",
+                            label = "vendor_tab_transition",
                             modifier = Modifier.weight(1f),
                         ) { activeTab ->
                             when (activeTab) {
@@ -1393,7 +1399,17 @@ private fun VendorGrowthHubTab(
     var showEditProfileDialog by remember { mutableStateOf(false) }
     val vendor = dashboard.vendor
     val activeOrderCount = dashboard.queue.count { it.status in listOf("NEW", "FRYING", "PREPARING", "READY") }
-    val cupProgress = (vendor.dailyOrderCount.toFloat() / vendor.monthlyCupTarget.coerceAtLeast(1)).coerceIn(0f, 1f)
+    val cupStats = dashboard.monthlyCupProgress
+    val totalOrdersProgress by animateFloatAsState(
+        targetValue = (cupStats.servedOrders.toFloat() / cupStats.ordersTarget.coerceAtLeast(1)).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+        label = "kulhad_total_orders_progress",
+    )
+    val highValueOrdersProgress by animateFloatAsState(
+        targetValue = (cupStats.highValueOrders.toFloat() / cupStats.highValueTarget.coerceAtLeast(1)).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
+        label = "kulhad_high_value_progress",
+    )
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -1617,27 +1633,110 @@ private fun VendorGrowthHubTab(
             }
         }
 
-        // 8. Free Branded Cups Milestone
+        // 8. Free Branded Kulhad Cups Monthly Milestone (500 SERVED orders + 100 orders >= ₹100)
         item(key = "hub_section_cups") {
+            val badgeLabel = if (cupStats.milestoneAwarded) "UNLOCKED" else "${cupStats.servedOrders}/${cupStats.ordersTarget}"
             CollapsibleSectionCard(
                 title = "Free Branded Kulhads / Cups",
-                subtitle = "${vendor.freeCupCredits} free cups earned • ${vendor.tapriProTier}",
+                subtitle = "${vendor.freeCupCredits} free cups earned • ${cupStats.servedOrders}/${cupStats.ordersTarget} orders & ${cupStats.highValueOrders}/${cupStats.highValueTarget} ₹100+ orders",
                 icon = Icons.Rounded.LocalCafe,
+                badgeText = badgeLabel,
+                badgeColor = if (cupStats.milestoneAwarded) Color(0xFF1B7A3E) else MaterialTheme.colorScheme.primary,
                 initiallyExpanded = false,
                 modifier = Modifier.testTag("vendor_hub_section_cups"),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Total Credits: ${vendor.freeCupCredits} free cups",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Surface(
+                            color = if (cupStats.milestoneAwarded) Color(0xFFE8F5E9) else MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text(
+                                text = if (cupStats.milestoneAwarded) "500 Cups Credited!" else vendor.tapriProTier,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (cupStats.milestoneAwarded) Color(0xFF1B7A3E) else MaterialTheme.colorScheme.onSecondaryContainer,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+
                     Text(
-                        "Credits Earned: ${vendor.freeCupCredits} free cups • Tier: ${vendor.tapriProTier}",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
+                        text = "Qualify every month (${cupStats.monthKey.ifBlank { "Current Month" }}): Hit BOTH targets below on verified SERVED orders to auto-unlock +500 free ChahSamosa branded kulhad cups.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    LinearProgressIndicator(progress = { cupProgress }, modifier = Modifier.fillMaxWidth().height(10.dp))
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("1. Monthly SERVED Orders", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "${cupStats.servedOrders} / ${cupStats.ordersTarget}",
+                                style = CurrencyMonoStyle,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { totalOrdersProgress },
+                            modifier = Modifier.fillMaxWidth().height(10.dp),
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(
+                                "2. High-Value Orders (≥ ${formatRupees(cupStats.highValueMinPaise)})",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                "${cupStats.highValueOrders} / ${cupStats.highValueTarget}",
+                                style = CurrencyMonoStyle,
+                                color = MaterialTheme.colorScheme.tertiary,
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { highValueOrdersProgress },
+                            color = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.fillMaxWidth().height(10.dp),
+                        )
+                    }
                 }
             }
         }
 
-        // 9. Play Store & Razorpay Mandatory Legal Policies + Account Deletion
+        // 9. Tapri Partner Referral Program (Permanent RFVND Code — 0% Commission + 5% Cashback up to ₹25)
+        item(key = "hub_section_referral") {
+            val activeCode = state.referralOverview?.myReferralCode?.takeIf { it.isNotBlank() } ?: dashboard.referralCode
+            CollapsibleSectionCard(
+                title = "Partner Referral Rewards",
+                subtitle = if (activeCode.isNotBlank()) "Code $activeCode • 0% fee + 5% cashback (up to ₹25)" else "Invite customers & earn 0% fee + 5% cashback",
+                icon = Icons.Rounded.CardGiftcard,
+                badgeText = activeCode.ifBlank { "RFVND" },
+                badgeColor = MaterialTheme.colorScheme.primary,
+                initiallyExpanded = false,
+                modifier = Modifier.testTag("vendor_hub_section_referral"),
+            ) {
+                RoleReferralProgramCard(
+                    overview = state.referralOverview,
+                    fallbackCode = dashboard.referralCode,
+                    isVendor = true,
+                    isLoading = state.referralLoading,
+                )
+            }
+        }
+
+        // 10. Play Store & Payment Gateway Mandatory Legal Policies + Account Deletion
         item(key = "hub_section_legal") {
             CollapsibleSectionCard(
                 title = "Legal Policies & Account Deletion",

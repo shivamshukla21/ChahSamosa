@@ -96,7 +96,15 @@ import com.example.domain.model.TriggerExecutionTrace
 import com.example.domain.model.TriggerStepTraceItem
 import com.example.domain.model.UserSessionProfile
 import com.example.domain.model.VendorBypassAlert
+import com.example.data.remote.ApplyReferralRequestDto
+import com.example.data.remote.ApplyReferralResponseDto
+import com.example.data.remote.EmailReceiptResponseDto
+import com.example.data.remote.UpiVerifyStatusRequestDto
+import com.example.data.remote.UpiVerifyStatusResponseDto
+import com.example.domain.model.ReferralOverview
+import com.example.domain.model.ReferralRewardRecord
 import com.example.domain.model.VendorDashboardData
+import com.example.domain.model.VendorMonthlyCupProgress
 import com.example.domain.model.formatRupees
 import com.example.domain.model.VendorKycInfo
 import com.example.domain.model.VendorLeaderboardEntry
@@ -518,6 +526,61 @@ class ChahSamosaRepository(
         mapper = { it },
     )
 
+    suspend fun verifyUpiPaymentStatus(gatewayOrderId: String): ApiResult<UpiVerifyStatusResponseDto> = executeCall(
+        call = { api.verifyUpiPaymentStatus(UpiVerifyStatusRequestDto(gatewayOrderId = gatewayOrderId)) },
+        mapper = { it },
+    )
+
+    suspend fun emailOrderReceipt(orderId: String): ApiResult<EmailReceiptResponseDto> = executeCall(
+        call = { api.emailOrderReceipt(orderId) },
+        mapper = { it },
+    )
+
+    suspend fun fetchMyReferrals(): ApiResult<ReferralOverview> = executeCall(
+        call = { api.getMyReferrals() },
+        mapper = { dto ->
+            ReferralOverview(
+                myReferralCode = dto.myReferralCode,
+                role = dto.role,
+                appliedReferralCode = dto.appliedReferralCode,
+                appliedReferralRole = dto.appliedReferralRole,
+                referralRewardSettled = dto.referralRewardSettled,
+                canApplyCode = dto.canApplyCode,
+                applyWindowExpiresAt = dto.applyWindowExpiresAt,
+                minOrderPaise = dto.minOrderPaise,
+                windowDays = dto.windowDays,
+                vendorCashbackBps = dto.vendorCashbackBps,
+                vendorMaxCashbackPaise = dto.vendorMaxCashbackPaise,
+                customerCoinsBps = dto.customerCoinsBps,
+                customerMaxCoins = dto.customerMaxCoins,
+                totalReferredUsers = dto.totalReferredUsers,
+                qualifiedReferralsCount = dto.qualifiedReferralsCount,
+                totalCashbackPaise = dto.totalCashbackPaise,
+                totalCommissionRebatedPaise = dto.totalCommissionRebatedPaise,
+                totalCoinsEarned = dto.totalCoinsEarned,
+                recentRewards = dto.recentRewards.map {
+                    ReferralRewardRecord(
+                        id = it.id,
+                        referrerRole = it.referrerRole,
+                        refereeName = it.refereeName,
+                        orderGrossPaise = it.orderGrossPaise,
+                        commissionRebatedPaise = it.commissionRebatedPaise,
+                        gstRebatedPaise = it.gstRebatedPaise,
+                        cashbackPaise = it.cashbackPaise,
+                        coinsAwarded = it.coinsAwarded,
+                        status = it.status,
+                        createdAt = it.createdAt,
+                    )
+                },
+            )
+        },
+    )
+
+    suspend fun applyReferralCode(code: String): ApiResult<ApplyReferralResponseDto> = executeCall(
+        call = { api.applyReferralCode(ApplyReferralRequestDto(code = code.trim().uppercase())) },
+        mapper = { it },
+    )
+
     suspend fun getPendingPaymentRecoveryJson(): String? = sessionStore.getPendingPaymentRecoveryJson()
 
     suspend fun savePendingPaymentRecoveryJson(json: String) = sessionStore.savePendingPaymentRecoveryJson(json)
@@ -809,6 +872,18 @@ class ChahSamosaRepository(
                         status = it.status,
                     )
                 },
+                monthlyCupProgress = dto.monthlyCupProgress?.let { cp ->
+                    VendorMonthlyCupProgress(
+                        monthKey = cp.monthKey,
+                        servedOrders = cp.servedOrders,
+                        ordersTarget = cp.ordersTarget,
+                        highValueOrders = cp.highValueOrders,
+                        highValueTarget = cp.highValueTarget,
+                        highValueMinPaise = cp.highValueMinPaise,
+                        milestoneAwarded = cp.milestoneAwarded,
+                    )
+                } ?: VendorMonthlyCupProgress(),
+                referralCode = dto.referralCode,
                 kyc = dto.kyc?.toDomain() ?: VendorKycInfo(
                     vendorId = vendor.id,
                     payoutVpa = vendor.payoutVpa,

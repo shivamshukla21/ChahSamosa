@@ -1,6 +1,8 @@
 import { constantTimeEqual, getIstDateKey, getIstMonthKey, haversineMeters, hmacSha256Hex } from './crypto';
 import { runVendorEodSettlement } from './eod';
+import { createUnifiedRefund, type PaymentProviderName } from './paymentProvider';
 import { createRazorpayRefund, ensureRazorpayPaymentCaptured } from './razorpay';
+import { processServedOrderMilestonesAndReferrals } from './referrals';
 import {
   AppHttpError,
   type AppRole,
@@ -408,7 +410,8 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         );
       }
 
-      if (paymentMethod !== 'RAZORPAY') {
+      const supportedMethods = new Set(['RAZORPAY', 'UPI_INTENT', 'PHONEPE_UPI', 'CASHFREE_UPI', 'RAZORPAY_UPI_INTENT']);
+      if (!supportedMethods.has(paymentMethod)) {
         throw new AppHttpError(400, 'UNSUPPORTED_PAYMENT_METHOD', 'Unsupported Payment Method', `Payment method ${paymentMethod} is not supported.`);
       }
 
@@ -418,7 +421,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const serverVerifiedPayment = Boolean(ctx.payload.serverVerifiedPayment);
 
       if (!razorpayOrderId || !razorpayPaymentId || (!serverVerifiedPayment && !razorpaySignature)) {
-        throw new AppHttpError(400, 'MISSING_RAZORPAY_PROOF', 'Payment Verification Required', 'Complete Razorpay UPI Checkout first.');
+        throw new AppHttpError(400, 'MISSING_RAZORPAY_PROOF', 'Payment Verification Required', 'Complete UPI Checkout first.');
       }
       if (!serverVerifiedPayment) {
         const secret = ctx.env.RAZORPAY_KEY_SECRET;
@@ -634,7 +637,8 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         )
         .run();
 
-      // Non-blocking WebSocket push + KV menu stock invalidation + HTML receipt email
+      // Non-blocking WebSocket push + KV menu & vendor list invalidation
+      // Receipt emails are now ON-DEMAND via POST /api/v1/orders/:id/email-receipt to preserve free Brevo/Resend quota!
       ctx.executionCtx.waitUntil(
         (async () => {
           await ctx.env.CACHE_KV.delete(`menu:${String(vendor.id)}`);
@@ -648,30 +652,6 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
             paidPaise: Number(pricing.payableByCustomerPaise ?? pricing.grossPaise),
             createdAt: now,
           });
-
-          if (config.sendEmail && ctx.env.RESEND_API_KEY) {
-            const resp = await fetch('https://api.resend.com/emails', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${ctx.env.RESEND_API_KEY}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                from: ctx.env.RESEND_FROM_EMAIL || 'ChahSamosa <onboarding@resend.dev>',
-                to: [ctx.userEmail],
-                subject: `ChahSamosa Pickup Token #${tokenCode} — ${String(vendor.name)}`,
-                html: `<h2>Token #${tokenCode} Confirmed!</h2>
-                       <p>Show this token at <strong>${String(vendor.name)}</strong> counter.</p>
-                       <p>Subtotal: ₹${(Number(pricing.grossPaise) / 100).toFixed(2)}<br/>
-                          Instant Discount: -₹${(Number(pricing.instantDiscountPaise) / 100).toFixed(2)}<br/>
-                          <strong>Paid: ₹${(Number(pricing.payableByCustomerPaise) / 100).toFixed(2)}</strong><br/>
-                          ChahCoins Earned: +${Number(pricing.chahCoinsEarned)}</p>`,
-              }),
-            }).catch(() => null);
-            if (resp?.ok) {
-              await ctx.env.DB.prepare(`UPDATE orders SET receipt_emailed = 1 WHERE id = ?`).bind(orderId).run();
-            }
-          }
         })(),
       );
     },
@@ -1015,13 +995,26 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         throw new AppHttpError(400, 'TOKEN_MISMATCH', 'Token Mismatch', 'Entered pickup token does not match this order.');
       }
       const now = Date.now();
-      await ctx.env.DB.prepare(`UPDATE orders SET status = 'SERVED', updated_at = ? WHERE id = ?`)
+      const serveRes = await ctx.env.DB.prepare(
+        `UPDATE orders SET status = 'SERVED', updated_at = ? WHERE id = ? AND status != 'SERVED'`,
+      )
         .bind(now, orderId)
         .run();
       ctx.state.orderId = order.id;
       ctx.state.tokenCode = order.token_code;
       ctx.state.servedVendorId = order.vendor_id;
       ctx.state.servedAt = now;
+
+      if (serveRes.meta.changes && serveRes.meta.changes > 0) {
+        const milestone = await processServedOrderMilestonesAndReferrals(ctx.env, order.id, ctx.rules).catch(() => ({
+          kulhadMilestoneUnlocked: false,
+          referralRewardSettled: false,
+          referralSummary: undefined,
+        }));
+        ctx.state.kulhadMilestoneUnlocked = milestone.kulhadMilestoneUnlocked;
+        ctx.state.referralRewardSettled = milestone.referralRewardSettled;
+        if (milestone.referralSummary) ctx.state.referralSummary = milestone.referralSummary;
+      }
     },
   },
 

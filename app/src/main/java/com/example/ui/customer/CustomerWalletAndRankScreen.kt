@@ -47,6 +47,8 @@ import com.example.R
 import com.example.domain.model.formatRupees
 import com.example.ui.common.EmptyStateCard
 import com.example.ui.common.ProblemErrorCard
+import com.example.ui.common.RoleReferralProgramCard
+import com.example.ui.common.RollingCounterText
 import com.example.ui.common.RotatingRefreshIconButton
 import com.example.ui.theme.CurrencyMonoStyle
 import com.example.ui.theme.TokenDisplayStyle
@@ -61,6 +63,7 @@ fun CustomerWalletAndRankScreen(
     isDualVerified: Boolean,
     onRefresh: () -> Unit,
     onActivateChahPass: () -> Unit,
+    onApplyReferralCode: (String) -> Unit,
 ) {
     val dateFormatter = remember { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
     val passActive = state.wallet.isChahPassActive
@@ -135,8 +138,9 @@ fun CustomerWalletAndRankScreen(
                         }
                     }
 
-                    Text(
-                        text = "${state.wallet.chahCoinsBalance} ChahCoins",
+                    RollingCounterText(
+                        value = state.wallet.chahCoinsBalance,
+                        formatter = { "$it ChahCoins" },
                         style = TokenDisplayStyle,
                         color = Color.White,
                     )
@@ -226,6 +230,17 @@ fun CustomerWalletAndRankScreen(
                     }
                 }
             }
+        }
+
+        // Permanent RFUSR Referral Program + One-Time 30-Day Referral Code Application
+        item(key = "customer_referral_program_card") {
+            RoleReferralProgramCard(
+                overview = state.referralOverview,
+                isVendor = false,
+                isLoading = state.referralLoading,
+                isApplying = state.referralApplying,
+                onApplyCode = onApplyReferralCode,
+            )
         }
 
         // ChahSamrat Customer Leaderboard

@@ -5,8 +5,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -32,6 +30,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,12 +44,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.remote.RazorpayCheckoutBridge
 import com.example.domain.model.AppRole
 import com.example.domain.model.BootstrapConfig
 import com.example.domain.model.UserSessionProfile
+import com.example.ui.common.ChahExpressiveScreenTransition
 import com.example.ui.viewmodel.AppSessionUiState
 import com.example.ui.viewmodel.CustomerViewModel
 
@@ -92,6 +95,7 @@ fun CustomerWorkspaceShell(
     onDeleteAccount: () -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var currentTab by rememberSaveable { mutableStateOf(CustomerTab.DISCOVER) }
     val state by customerViewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -104,26 +108,55 @@ fun CustomerWorkspaceShell(
         customerViewModel.syncPricingRules(bootstrap)
     }
 
-    // Native Razorpay UPI Checkout launcher for both Orders & ₹99 ChahPass Membership
+    LaunchedEffect(currentTab) {
+        if (currentTab == CustomerTab.WALLET) {
+            customerViewModel.refreshReferrals(forceRefresh = false)
+        }
+    }
+
+    // Auto-verify 0% MDR Direct UPI Intent (PhonePe / Cashfree / GPay / Paytm) as soon as user returns to ChahSamosa
+    DisposableEffect(lifecycleOwner, state.activeDirectUpiOrderId) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && !state.activeDirectUpiOrderId.isNullOrBlank()) {
+                customerViewModel.verifyActiveDirectUpiIntent()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Swiggy-style UPI-Intent-first Checkout launcher (0% MDR direct UPI Intent or Razorpay UPI Intent)
     LaunchedEffect(state.pendingRazorpayLaunch) {
         val launch = state.pendingRazorpayLaunch ?: return@LaunchedEffect
         customerViewModel.consumePendingRazorpayLaunch()
         val activity = context.findActivity()
         if (activity == null) {
-            customerViewModel.onRazorpayPaymentFailed(launch, -1, "Unable to open Razorpay Checkout Activity.")
+            customerViewModel.onRazorpayPaymentFailed(launch, -1, "Unable to open UPI Checkout Activity.")
             return@LaunchedEffect
         }
-        RazorpayCheckoutBridge.launchCheckout(
-            activity = activity,
-            keyId = launch.keyId,
-            razorpayOrderId = launch.razorpayOrderId,
-            amountPaise = launch.amountPaise,
-            description = launch.description,
-            customerEmail = session.email,
-            customerPhone = session.phone,
-            onSuccess = { proof -> customerViewModel.onRazorpayPaymentSuccess(launch, proof) },
-            onError = { code, message -> customerViewModel.onRazorpayPaymentFailed(launch, code, message) },
-        )
+        val directUri = launch.upiIntentUri
+        if (!directUri.isNullOrBlank()) {
+            val launched = RazorpayCheckoutBridge.launchDirectUpiIntent(
+                activity = activity,
+                upiIntentUri = directUri,
+                onError = { errMsg -> customerViewModel.onRazorpayPaymentFailed(launch, -3, errMsg) },
+            )
+            if (launched) {
+                customerViewModel.markDirectUpiIntentLaunched(launch.razorpayOrderId)
+            }
+        } else {
+            RazorpayCheckoutBridge.launchCheckout(
+                activity = activity,
+                keyId = launch.keyId,
+                razorpayOrderId = launch.razorpayOrderId,
+                amountPaise = launch.amountPaise,
+                description = launch.description,
+                customerEmail = session.email,
+                customerPhone = session.phone,
+                onSuccess = { proof -> customerViewModel.onRazorpayPaymentSuccess(launch, proof) },
+                onError = { code, message -> customerViewModel.onRazorpayPaymentFailed(launch, code, message) },
+            )
+        }
     }
 
     LaunchedEffect(state.lastCreatedTokenCode) {
@@ -229,10 +262,9 @@ fun CustomerWorkspaceShell(
                 }
 
                 val screenKey = if (state.activeVendor != null) "MENU_${state.activeVendor!!.id}" else currentTab.name
-                Crossfade(
+                ChahExpressiveScreenTransition(
                     targetState = screenKey,
-                    animationSpec = tween(durationMillis = 180),
-                    label = "customer_tab_crossfade",
+                    label = "customer_tab_transition",
                     modifier = Modifier.weight(1f),
                 ) { targetKey ->
                     val menuVendor = state.activeVendor
@@ -277,6 +309,7 @@ fun CustomerWorkspaceShell(
                             onRefresh = { customerViewModel.refreshOrders(forceRefresh = true) },
                             onRepeatOrder = customerViewModel::repeatOrder,
                             onCancelOrder = customerViewModel::cancelOrder,
+                            onEmailReceipt = customerViewModel::emailOrderReceipt,
                             onRateOrder = { orderId, food, hygiene, freshness ->
                                 customerViewModel.rateOrder(orderId, food, hygiene, freshness)
                             },
@@ -287,8 +320,10 @@ fun CustomerWorkspaceShell(
                             onRefresh = {
                                 customerViewModel.refreshWallet(forceRefresh = true)
                                 customerViewModel.refreshLeaderboard(selectedZoneId, forceRefresh = true)
+                                customerViewModel.refreshReferrals(forceRefresh = true)
                             },
                             onActivateChahPass = customerViewModel::startChahPassPurchase,
+                            onApplyReferralCode = customerViewModel::applyReferralCode,
                         )
                         else -> CustomerProfileAndAiScreen(
                             session = session,

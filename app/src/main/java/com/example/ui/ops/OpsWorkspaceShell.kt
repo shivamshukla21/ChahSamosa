@@ -2,8 +2,6 @@ package com.example.ui.ops
 
 import android.annotation.SuppressLint
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -92,6 +90,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.domain.model.AppRole
 import com.example.domain.model.UserSessionProfile
+import com.example.ui.common.ChahExpressiveScreenTransition
 import com.example.ui.common.EmptyStateCard
 import com.example.ui.common.ProblemErrorCard
 import com.example.ui.common.WorkspaceSwitcherChip
@@ -255,10 +254,9 @@ fun OpsWorkspaceShell(
                         }
                     }
 
-                    Crossfade(
+                    ChahExpressiveScreenTransition(
                         targetState = currentTab,
-                        animationSpec = tween(durationMillis = 180),
-                        label = "ops_tab_crossfade",
+                        label = "ops_tab_transition",
                         modifier = Modifier.weight(1f),
                     ) { activeTab ->
                         when (activeTab) {

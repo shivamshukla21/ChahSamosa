@@ -1,0 +1,513 @@
+package com.example.ui.common
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CardGiftcard
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.domain.model.ReferralOverview
+import com.example.domain.model.formatRupees
+import com.example.ui.theme.CurrencyMonoStyle
+
+/**
+ * Google Material 3 Expressive Shared-Axis Transition (horizontal glide + crisp fade + subtle scale).
+ * Pure Compose GPU graphicsLayer — zero extra APK dependencies, 60fps performance.
+ */
+@Composable
+fun <T> ChahExpressiveScreenTransition(
+    targetState: T,
+    modifier: Modifier = Modifier,
+    label: String = "chah_expressive_transition",
+    content: @Composable (T) -> Unit,
+) {
+    AnimatedContent(
+        targetState = targetState,
+        modifier = modifier,
+        transitionSpec = {
+            (fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 16 } +
+                scaleIn(initialScale = 0.985f, animationSpec = tween(220, easing = FastOutSlowInEasing))) togetherWith
+                (fadeOut(tween(140, easing = LinearEasing)) +
+                    slideOutHorizontally(tween(180, easing = FastOutSlowInEasing)) { -it / 20 })
+        },
+        label = label,
+    ) { state ->
+        content(state)
+    }
+}
+
+/**
+ * Tactile Google-style spring press feedback modifier for cards and CTAs.
+ */
+fun Modifier.chahSpringClickable(
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+): Modifier = composed {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.972f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
+        label = "spring_press_scale",
+    )
+    this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+        .clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            onClick = onClick,
+        )
+}
+
+/**
+ * Smooth Google-Wallet-style rolling counter for live numeric values (ChahCoins, earnings, counts).
+ */
+@Composable
+fun RollingCounterText(
+    value: Int,
+    formatter: (Int) -> String = { it.toString() },
+    style: TextStyle = MaterialTheme.typography.headlineMedium,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedContent(
+        targetState = value,
+        modifier = modifier,
+        transitionSpec = {
+            val upward = targetState >= initialState
+            ContentTransform(
+                targetContentEnter = slideInVertically(tween(220, easing = FastOutSlowInEasing)) { if (upward) it / 2 else -it / 2 } +
+                    fadeIn(tween(180)),
+                initialContentExit = slideOutVertically(tween(180)) { if (upward) -it / 2 else it / 2 } +
+                    fadeOut(tween(140)),
+                sizeTransform = SizeTransform(clip = false),
+            )
+        },
+        label = "rolling_counter_text",
+    ) { animatedValue ->
+        Text(
+            text = formatter(animatedValue),
+            style = style,
+            color = color,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Warm GPU shimmer skeleton cards displayed during initial Discover/List loads instead of harsh spinners.
+ */
+@Composable
+fun ChahShimmerCardSkeleton(
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "chah_shimmer")
+    val shimmerX by transition.animateFloat(
+        initialValue = -320f,
+        targetValue = 980f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "shimmer_x",
+    )
+    val brush = Brush.linearGradient(
+        colors = listOf(
+            Color(0xFFF3E7DC),
+            Color(0xFFFFF8F2),
+            Color(0xFFF3E7DC),
+        ),
+        start = Offset(shimmerX - 240f, 0f),
+        end = Offset(shimmerX, 180f),
+    )
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(110.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(brush),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.65f)
+                    .height(18.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(brush),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.45f)
+                    .height(13.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(brush),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(brush),
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(brush),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Role-Based Referral Program Card:
+ * - Vendors (RFVNDxxxx): Permanent code, 0% commission + 5% cashback up to ₹25 on referred user's first >= ₹100 SERVED order at their tapri.
+ * - Customers (RFUSRxxxx): Permanent code, 5% up to 20 ChahCoins (₹20) on friend's first >= ₹100 SERVED order within 30 days.
+ * - Newly joined customers can apply a referral code strictly ONCE within 30 days & before their first order.
+ */
+@Composable
+fun RoleReferralProgramCard(
+    overview: ReferralOverview?,
+    fallbackCode: String = "",
+    isVendor: Boolean,
+    isLoading: Boolean = false,
+    isApplying: Boolean = false,
+    onApplyCode: ((String) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val myCode = overview?.myReferralCode?.takeIf { it.isNotBlank() } ?: fallbackCode
+    var inputCode by remember { mutableStateOf("") }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag(if (isVendor) "vendor_referral_card" else "customer_referral_card"),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = CircleShape,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CardGiftcard,
+                            contentDescription = "Referral Rewards",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(8.dp).size(20.dp),
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = if (isVendor) "Tapri Partner Referral Code" else "Refer & Earn ChahCoins",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = if (isVendor) {
+                                "0% commission + 5% cashback (up to ₹25) on each new user's 1st ₹100+ order here"
+                            } else {
+                                "Earn 5% up to 20 ChahCoins (₹20) when friends place their 1st ₹100+ order"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (isLoading) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                }
+            }
+
+            // Permanent Unlimited Referrer Code Box
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "YOUR PERMANENT CODE (UNLIMITED REFERRALS)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.5.sp,
+                        )
+                        Text(
+                            text = myCode.ifBlank { "Generating..." },
+                            style = MaterialTheme.typography.headlineSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.5.sp,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                if (myCode.isNotBlank()) {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("ChahSamosa Referral", myCode))
+                                    AppToastBus.showSuccess("Copied $myCode!")
+                                }
+                            },
+                            enabled = myCode.isNotBlank(),
+                            modifier = Modifier.testTag("copy_referral_code_button"),
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy code", modifier = Modifier.size(16.dp))
+                        }
+                        Button(
+                            onClick = {
+                                if (myCode.isNotBlank()) {
+                                    val shareMsg = if (isVendor) {
+                                        "Order hot chai & samosa from my Tapri on ChahSamosa! Use my partner code $myCode within 30 days on your first ₹100+ order."
+                                    } else {
+                                        "Skip the tapri rush with ChahSamosa! Use my referral code $myCode within 30 days before your first ₹100+ order."
+                                    }
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, shareMsg)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Share ChahSamosa Referral Code"))
+                                }
+                            },
+                            enabled = myCode.isNotBlank(),
+                            modifier = Modifier.testTag("share_referral_code_button"),
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = "Share code", modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Share", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+
+            // Live Referral Earnings Summary Row
+            if (overview != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        modifier = Modifier.weight(1f),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Column(Modifier.padding(10.dp)) {
+                            Text("Referred", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "${overview.totalReferredUsers} (${overview.qualifiedReferralsCount} paid)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier.weight(1f),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Column(Modifier.padding(10.dp)) {
+                            Text(
+                                if (isVendor) "Cashback + Rebates" else "Coins Earned",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = if (isVendor) {
+                                    formatRupees(overview.totalCashbackPaise + overview.totalCommissionRebatedPaise)
+                                } else {
+                                    "+${overview.totalCoinsEarned} Coins"
+                                },
+                                style = CurrencyMonoStyle,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Customer-only One-Time Referral Code Application (strictly once within 30 days & before 1st order)
+            if (!isVendor && onApplyCode != null && overview != null) {
+                HorizontalDivider()
+                when {
+                    !overview.appliedReferralCode.isNullOrBlank() -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.CheckCircle,
+                                contentDescription = "Referral applied",
+                                tint = Color(0xFF1B7A3E),
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = if (overview.referralRewardSettled == 1) {
+                                    "Referral code ${overview.appliedReferralCode} completed & rewarded (one-time benefit used)."
+                                } else if (overview.referralRewardSettled == 2) {
+                                    "Referral code ${overview.appliedReferralCode} 30-day window ended."
+                                } else {
+                                    "Code ${overview.appliedReferralCode} linked! Complete your 1st ₹100+ SERVED order within ${overview.windowDays} days."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    overview.canApplyCode -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "Have a friend's (RFUSR) or Tapri's (RFVND) code? Apply once within ${overview.windowDays} days of joining.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedTextField(
+                                    value = inputCode,
+                                    onValueChange = { inputCode = it.uppercase().take(14) },
+                                    placeholder = { Text("RFUSR... or RFVND...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f).testTag("apply_referral_code_input"),
+                                )
+                                Button(
+                                    onClick = { onApplyCode(inputCode) },
+                                    enabled = !isApplying && inputCode.trim().length >= 6,
+                                    modifier = Modifier.height(52.dp).testTag("apply_referral_code_button"),
+                                ) {
+                                    if (isApplying) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                                    } else {
+                                        Text("Apply", maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

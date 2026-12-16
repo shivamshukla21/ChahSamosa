@@ -143,7 +143,8 @@ async function runMonthEndLeaderboardRewards(env: Env, now: number): Promise<voi
       .run();
   }
 
-  // Golden Kulhad Tapri: 3 days of 0% commission + 500 free branded cups
+  // Golden Kulhad Tapri: Top 3 earn 3 days of 0% commission;
+  // Free Branded Kulhad Cups (+500) require 500 monthly SERVED orders with >= 100 orders >= ₹100 (awarded once per month)
   const topVendors = await env.DB.prepare(
     `SELECT vendor_id FROM monthly_vendor_scores WHERE month_key = ? ORDER BY score DESC LIMIT 3`,
   )
@@ -153,9 +154,33 @@ async function runMonthEndLeaderboardRewards(env: Env, now: number): Promise<voi
   const threeDaysAhead = now + 3 * 24 * 60 * 60 * 1000;
   for (const vendor of topVendors.results ?? []) {
     await env.DB.prepare(
-      `UPDATE vendors SET zero_commission_until = ?, free_cup_credits = free_cup_credits + 500 WHERE id = ?`,
+      `UPDATE vendors SET zero_commission_until = ? WHERE id = ?`,
     )
       .bind(threeDaysAhead, vendor.vendor_id)
       .run();
+  }
+
+  // Month-end safety net: credit +500 cups for any qualifying vendor that crossed 500 + 100 >= ₹100 and hasn't been awarded yet
+  const ordersTarget = Math.max(1, Number(rules.kulhad_monthly_orders_target ?? '500'));
+  const highValueTarget = Math.max(1, Number(rules.kulhad_monthly_high_value_orders_target ?? '100'));
+  const qualifying = await env.DB.prepare(
+    `SELECT vendor_id FROM monthly_vendor_scores
+     WHERE month_key = ? AND verified_orders >= ? AND high_value_orders >= ? AND cup_milestone_awarded = 0`,
+  )
+    .bind(prevMonthKey, ordersTarget, highValueTarget)
+    .all<{ vendor_id: string }>();
+
+  for (const row of qualifying.results ?? []) {
+    const res = await env.DB.prepare(
+      `UPDATE monthly_vendor_scores SET cup_milestone_awarded = 1
+       WHERE month_key = ? AND vendor_id = ? AND cup_milestone_awarded = 0`,
+    )
+      .bind(prevMonthKey, row.vendor_id)
+      .run();
+    if (res.meta.changes && res.meta.changes > 0) {
+      await env.DB.prepare(`UPDATE vendors SET free_cup_credits = free_cup_credits + 500, updated_at = ? WHERE id = ?`)
+        .bind(now, row.vendor_id)
+        .run();
+    }
   }
 }

@@ -365,6 +365,51 @@ data class VendorKycInfo(
     val isVerified: Boolean get() = kycStatus.equals("VERIFIED", ignoreCase = true)
 }
 
+data class VendorMonthlyCupProgress(
+    val monthKey: String = "",
+    val servedOrders: Int = 0,
+    val ordersTarget: Int = 500,
+    val highValueOrders: Int = 0,
+    val highValueTarget: Int = 100,
+    val highValueMinPaise: Int = 10000,
+    val milestoneAwarded: Boolean = false,
+)
+
+data class ReferralRewardRecord(
+    val id: String,
+    val referrerRole: String,
+    val refereeName: String,
+    val orderGrossPaise: Int,
+    val commissionRebatedPaise: Int,
+    val gstRebatedPaise: Int,
+    val cashbackPaise: Int,
+    val coinsAwarded: Int,
+    val status: String,
+    val createdAt: Long,
+)
+
+data class ReferralOverview(
+    val myReferralCode: String = "",
+    val role: String = "CUSTOMER",
+    val appliedReferralCode: String? = null,
+    val appliedReferralRole: String? = null,
+    val referralRewardSettled: Int = 0,
+    val canApplyCode: Boolean = false,
+    val applyWindowExpiresAt: Long = 0L,
+    val minOrderPaise: Int = 10000,
+    val windowDays: Int = 30,
+    val vendorCashbackBps: Int = 500,
+    val vendorMaxCashbackPaise: Int = 2500,
+    val customerCoinsBps: Int = 500,
+    val customerMaxCoins: Int = 20,
+    val totalReferredUsers: Int = 0,
+    val qualifiedReferralsCount: Int = 0,
+    val totalCashbackPaise: Int = 0,
+    val totalCommissionRebatedPaise: Int = 0,
+    val totalCoinsEarned: Int = 0,
+    val recentRewards: List<ReferralRewardRecord> = emptyList(),
+)
+
 data class VendorDashboardData(
     val vendor: TapriVendor,
     val queue: List<OrderToken>,
@@ -372,6 +417,8 @@ data class VendorDashboardData(
     val todaySettlement: TodayVendorSettlement,
     val pendingHoldPaise: Int = 0,
     val payoutBatches: List<VendorPayoutBatch>,
+    val monthlyCupProgress: VendorMonthlyCupProgress = VendorMonthlyCupProgress(),
+    val referralCode: String = "",
     val kyc: VendorKycInfo = VendorKycInfo(vendorId = vendor.id, payoutVpa = vendor.payoutVpa, kycStatus = vendor.kycStatus),
 )
 
