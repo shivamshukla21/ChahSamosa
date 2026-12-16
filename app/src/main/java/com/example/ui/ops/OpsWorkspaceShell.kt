@@ -86,6 +86,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.domain.model.AppRole
@@ -163,9 +164,13 @@ fun OpsWorkspaceShell(
                                 label = {
                                     Text(
                                         text = stringResource(tab.labelRes),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 10.sp,
+                                            letterSpacing = (-0.2).sp,
+                                        ),
                                         maxLines = 1,
                                         softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
+                                        overflow = TextOverflow.Clip,
                                     )
                                 },
                                 modifier = Modifier.testTag(tab.testTag),
@@ -320,16 +325,19 @@ private fun OpsPipelinesTab(
 ) {
     var showManualRunDialog by remember { mutableStateOf(false) }
     val activeTrigger = state.activeTrigger
+    val orderedTriggers = remember(state.triggers) {
+        com.example.ui.viewmodel.sortOpsTriggers(state.triggers)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (state.triggers.isNotEmpty()) {
+        if (orderedTriggers.isNotEmpty()) {
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(state.triggers, key = { it.triggerCode }) { trg ->
+                    items(orderedTriggers, key = { it.triggerCode }) { trg ->
                         FilterChip(
                             selected = trg.triggerCode == state.selectedTriggerCode,
                             onClick = { onSelectTrigger(trg.triggerCode) },
@@ -440,40 +448,58 @@ private fun OpsPipelinesTab(
                         else MaterialTheme.colorScheme.outlineVariant,
                     ),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
                             Text(
                                 text = "${step.stepOrder}. ${step.handlerKey}",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontFamily = JetBrainsMonoFontFamily,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { onMoveStep(step.id, -1) },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move step up", modifier = Modifier.size(18.dp))
+                                }
+                                IconButton(
+                                    onClick = { onMoveStep(step.id, 1) },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move step down", modifier = Modifier.size(18.dp))
+                                }
+                                Switch(
+                                    checked = step.isEnabled,
+                                    onCheckedChange = { onToggleStep(step.id) },
+                                )
+                            }
+                        }
+                        if (step.description.isNotBlank()) {
                             Text(
                                 text = step.description,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Text(
-                                text = "timeout=${step.timeoutMs}ms • retries=${step.maxRetries} • ${if (step.supportsRollback) "SAGA ROLLBACK" else "NO ROLLBACK"}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { onMoveStep(step.id, -1) }) {
-                                Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move step up")
-                            }
-                            IconButton(onClick = { onMoveStep(step.id, 1) }) {
-                                Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move step down")
-                            }
-                            Switch(
-                                checked = step.isEnabled,
-                                onCheckedChange = { onToggleStep(step.id) },
-                            )
-                        }
+                        Text(
+                            text = "${step.timeoutMs}ms • ${step.maxRetries} retries • ${if (step.supportsRollback) "Saga Rollback" else "No Rollback"}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }

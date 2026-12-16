@@ -37,9 +37,10 @@ object ChahPdfInvoiceGenerator {
                 type = "application/pdf"
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, "ChahSamosa Tax Invoice • Token #${order.tokenCode}")
+                val exactPaidPaise = (order.grossPaise - order.instantDiscountPaise.coerceIn(0, order.grossPaise)).coerceAtLeast(0)
                 putExtra(
                     Intent.EXTRA_TEXT,
-                    "ChahSamosa Digital Invoice for Token #${order.tokenCode} at ${order.vendorName} • Paid ${formatRupees(order.paidPaise)}.",
+                    "ChahSamosa Digital Invoice for Token #${order.tokenCode} at ${order.vendorName} • Paid ${formatRupees(exactPaidPaise)}.",
                 )
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
@@ -65,7 +66,7 @@ object ChahPdfInvoiceGenerator {
         val outFile = File(receiptsDir, "ChahSamosa_Invoice_${safeToken}_${order.id.takeLast(6)}.pdf")
 
         val pageWidth = 420
-        val dynamicHeight = (540 + (order.items.size * 22)).coerceIn(580, 920)
+        val dynamicHeight = (590 + (order.items.size * 22)).coerceIn(620, 980)
         val doc = PdfDocument()
         val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, dynamicHeight, 1).create()
         val page = doc.startPage(pageInfo)
@@ -174,8 +175,10 @@ object ChahPdfInvoiceGenerator {
         canvas.drawLine(leftX, y, rightX, y, linePaint)
         y += 20f
 
-        val coinDiscountPaise = (order.chahCoinsRedeemed * chahCoinValuePaise).coerceAtLeast(0)
-        val pureInstantDiscountPaise = (order.instantDiscountPaise - coinDiscountPaise).coerceAtLeast(0)
+        val totalDiscountPaise = order.instantDiscountPaise.coerceIn(0, order.grossPaise)
+        val coinDiscountPaise = (order.chahCoinsRedeemed * chahCoinValuePaise).coerceIn(0, totalDiscountPaise)
+        val pureInstantDiscountPaise = (totalDiscountPaise - coinDiscountPaise).coerceAtLeast(0)
+        val finalPaidPaise = (order.grossPaise - totalDiscountPaise).coerceAtLeast(0)
 
         fun drawRow(label: String, amount: String, colorOverride: Int? = null, bold: Boolean = false) {
             val lPaint = if (bold) valuePaint else labelPaint
@@ -193,11 +196,16 @@ object ChahPdfInvoiceGenerator {
         }
         if (order.chahCoinsRedeemed > 0) {
             drawRow("ChahCoins Redeemed (${order.chahCoinsRedeemed} coins)", "-${formatRupees(coinDiscountPaise)}", mintGreen)
+        } else if (totalDiscountPaise > 0 && pureInstantDiscountPaise == 0) {
+            drawRow("Total Discount", "-${formatRupees(totalDiscountPaise)}", mintGreen)
+        }
+        if (totalDiscountPaise > 0 && pureInstantDiscountPaise > 0 && coinDiscountPaise > 0) {
+            drawRow("Total Savings Applied", "-${formatRupees(totalDiscountPaise)}", mintGreen)
         }
 
         canvas.drawLine(leftX, y - 6f, rightX, y - 6f, linePaint)
         y += 10f
-        drawRow("FINAL PAID (${order.paymentMethod})", formatRupees(order.paidPaise), terracotta, bold = true)
+        drawRow("FINAL PAID (${order.paymentMethod})", formatRupees(finalPaidPaise), terracotta, bold = true)
 
         if (order.chahCoinsEarned > 0) {
             drawRow("ChahCoins Earned", "+${order.chahCoinsEarned} coins (${formatRupees(order.chahCoinsEarned * chahCoinValuePaise)})", mintGreen)

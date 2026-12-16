@@ -15,9 +15,9 @@ function generateRoleReferralCode(role: string): string {
 }
 
 /**
- * Ensures every user/vendor has a permanent, unique role-scoped referral code
- * (RFVNDxxxxx for Vendors, RFUSRxxxxx for Customers). Once created, it NEVER expires
- * and can be shared with unlimited referees.
+ * Ensures every user/vendor has a unique role-scoped referral code
+ * (RFVNDxxxxx for Vendors, RFUSRxxxxx for Customers), valid for 1 year (365 days)
+ * from account creation for unlimited referrals.
  */
 export async function ensureUserReferralCode(
   env: Env,
@@ -84,6 +84,7 @@ export async function applyReferralCodeForUser(
   }
 
   const windowDays = Math.max(1, Number(rules.referral_window_days ?? '30'));
+  const codeValidityDays = Math.max(30, Number(rules.referral_code_validity_days ?? '365'));
   const minOrderPaise = Math.max(1000, Number(rules.referral_min_order_paise ?? '10000'));
   const now = Date.now();
 
@@ -103,7 +104,7 @@ export async function applyReferralCodeForUser(
         referral_reward_settled: number;
       }>(),
     env.DB.prepare(
-      `SELECT id, full_name, primary_role, email, phone, referral_code
+      `SELECT id, full_name, primary_role, email, phone, referral_code, created_at
        FROM users WHERE referral_code = ? LIMIT 1`,
     )
       .bind(code)
@@ -114,6 +115,7 @@ export async function applyReferralCodeForUser(
         email: string | null;
         phone: string | null;
         referral_code: string;
+        created_at: number;
       }>(),
     env.DB.prepare(`SELECT id FROM orders WHERE customer_id = ? AND status != 'CANCELLED' LIMIT 1`)
       .bind(userId)
@@ -152,6 +154,15 @@ export async function applyReferralCodeForUser(
   }
   if (!referrer) {
     throw new AppHttpError(404, 'REFERRAL_CODE_NOT_FOUND', 'Code Not Found', `No ChahSamosa vendor or member found with code ${code}.`);
+  }
+  const referrerCodeExpiresAt = Number(referrer.created_at ?? now) + codeValidityDays * 24 * 60 * 60 * 1000;
+  if (now > referrerCodeExpiresAt) {
+    throw new AppHttpError(
+      409,
+      'REFERRAL_CODE_EXPIRED',
+      'Referral Code Expired',
+      `This referral code exceeded its ${codeValidityDays}-day (1 year) validity period.`,
+    );
   }
   if (
     referrer.id === me.id ||
@@ -455,6 +466,7 @@ export async function getReferralOverviewForUser(
 ): Promise<Record<string, unknown>> {
   const myCode = await ensureUserReferralCode(env, userId, primaryRole);
   const windowDays = Math.max(1, Number(rules.referral_window_days ?? '30'));
+  const codeValidityDays = Math.max(30, Number(rules.referral_code_validity_days ?? '365'));
   const minOrderPaise = Math.max(1000, Number(rules.referral_min_order_paise ?? '10000'));
   const vendorCashbackBps = Number(rules.vendor_referral_cashback_bps ?? '500');
   const vendorMaxCashbackPaise = Number(rules.vendor_referral_max_cashback_paise ?? '2500');
@@ -494,6 +506,7 @@ export async function getReferralOverviewForUser(
 
   const createdAt = Number(me?.created_at ?? now);
   const expiresAt = createdAt + windowDays * 24 * 60 * 60 * 1000;
+  const myCodeExpiresAt = createdAt + codeValidityDays * 24 * 60 * 60 * 1000;
   const canApplyCode =
     !me?.referred_by_code &&
     Number(me?.referral_reward_settled ?? 0) === 0 &&
@@ -510,6 +523,8 @@ export async function getReferralOverviewForUser(
 
   return {
     myReferralCode: myCode,
+    myReferralCodeExpiresAt: myCodeExpiresAt,
+    codeValidityDays,
     role: String(primaryRole).toUpperCase() === 'VENDOR' ? 'VENDOR' : 'CUSTOMER',
     appliedReferralCode: me?.referred_by_code ?? null,
     appliedReferralRole: me?.referred_by_role ?? null,

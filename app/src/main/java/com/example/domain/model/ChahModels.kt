@@ -132,6 +132,7 @@ data class TapriVendor(
     val tapriProTier: String,
     val isSponsored: Boolean,
     val totalLiveStock: Int,
+    val autoStockCount: Int = 0,
     val comboCount: Int,
     val dailyOrderCount: Int,
     val freeCupCredits: Int,
@@ -390,6 +391,8 @@ data class ReferralRewardRecord(
 
 data class ReferralOverview(
     val myReferralCode: String = "",
+    val myReferralCodeExpiresAt: Long = 0L,
+    val codeValidityDays: Int = 365,
     val role: String = "CUSTOMER",
     val appliedReferralCode: String? = null,
     val appliedReferralRole: String? = null,

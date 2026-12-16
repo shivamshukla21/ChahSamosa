@@ -456,6 +456,20 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         ctx.state.chahCoinsDebited = chahCoinsRedeemed;
       }
 
+      // Align stored order final paid amount with the exact UPI/PG transaction value charged
+      const pendingCheckout = await ctx.env.DB.prepare(
+        `SELECT amount_paise FROM pending_razorpay_checkouts WHERE razorpay_order_id = ? LIMIT 1`,
+      )
+        .bind(razorpayOrderId)
+        .first<{ amount_paise: number }>()
+        .catch(() => null);
+      const chargedPaise = Number(pendingCheckout?.amount_paise ?? 0);
+      const grossPaise = Number(pricing.grossPaise ?? 0);
+      if (chargedPaise >= 100 && grossPaise > 0 && chargedPaise <= grossPaise) {
+        pricing.payableByCustomerPaise = chargedPaise;
+        pricing.instantDiscountPaise = Math.max(0, grossPaise - chargedPaise);
+      }
+
       // Auto-capture Razorpay payment if still in 'authorized' state so instant refunds never fail with 400
       await ensureRazorpayPaymentCaptured(ctx.env, razorpayPaymentId).catch(() => null);
 

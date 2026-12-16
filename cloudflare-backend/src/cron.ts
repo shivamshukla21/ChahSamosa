@@ -108,9 +108,15 @@ async function evaluateVendorBypassRisk(env: Env, now: number): Promise<void> {
     .all<{ vendor_id: string; nearby_opens: number; paid_orders: number }>();
 
   for (const row of stats.results ?? []) {
-    if (row.nearby_opens < 15) continue;
+    if (row.nearby_opens < 20) {
+      await env.DB.prepare(`UPDATE vendors SET bypass_risk_score = 0, bypass_flag_status = 'CLEAN' WHERE id = ? AND bypass_risk_score > 0`)
+        .bind(row.vendor_id)
+        .run();
+      continue;
+    }
     const conversionPct = Math.round((row.paid_orders / Math.max(row.nearby_opens, 1)) * 100);
-    const riskScore = conversionPct < 8 ? Math.min(100, 100 - conversionPct * 6) : Math.max(0, 25 - conversionPct);
+    // Healthy conversion (>= 10%) = 0 risk (CLEAN). Only flag sustained near-counter (<100m) opens with <10% checkout conversion.
+    const riskScore = conversionPct >= 10 ? 0 : Math.min(100, Math.round((10 - conversionPct) * 10));
     const status = riskScore >= 70 ? 'FLAGGED_BYPASS' : riskScore >= 40 ? 'WATCH' : 'CLEAN';
     await env.DB.prepare(`UPDATE vendors SET bypass_risk_score = ?, bypass_flag_status = ? WHERE id = ?`)
       .bind(riskScore, status, row.vendor_id)

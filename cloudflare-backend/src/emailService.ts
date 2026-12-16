@@ -80,6 +80,14 @@ export async function sendTransactionalEmail(
       return { sent: true, provider: 'RESEND' };
     }
     const errText = await resp?.text().catch(() => '') ?? '';
+    if (errText.includes('testing emails to your own email address') || errText.includes('verify a domain')) {
+      return {
+        sent: false,
+        provider: 'RESEND',
+        error:
+          'Email sender is in Resend test mode (owner email only). Set free BREVO_API_KEY + BREVO_FROM_EMAIL (300/day to any email, no domain needed) in Cloudflare Secrets, or verify your domain in Resend.',
+      };
+    }
     return { sent: false, provider: 'RESEND', error: errText.slice(0, 180) || 'Resend email API failed.' };
   }
 

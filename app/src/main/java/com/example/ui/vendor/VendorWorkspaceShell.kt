@@ -1308,48 +1308,66 @@ private fun VendorSettlementTab(
             }
         }
 
-        item { Text("Settled EOD Payout History (Bank UTR)", style = MaterialTheme.typography.titleMedium) }
-        if (dashboard.payoutBatches.isEmpty()) {
-            item {
-                EmptyStateCard(
-                    title = if (kycVerified) "First EOD Payout Scheduled Tonight" else "Payouts Release After e-KYC",
-                    subtitle = if (kycVerified) {
-                        "All served orders settle automatically at 11:30 PM IST with bank UTR confirmation."
-                    } else {
-                        "Complete automated PAN + Aadhaar e-KYC in the Hub tab to unlock automatic 11:30 PM IST payouts."
-                    },
-                )
-            }
-        } else {
-            items(dashboard.payoutBatches, key = { it.batchId }) { batch ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "${batch.settlementDate} • ${batch.orderCount} orders",
-                                style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.weight(1f).padding(end = 12.dp),
-                            )
-                            Text(
-                                text = formatRupees(batch.netPayoutPaise),
-                                style = CurrencyMonoStyle,
-                                color = MaterialTheme.colorScheme.tertiary,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
+        item(key = "vendor_eod_payout_history_collapsible") {
+            CollapsibleSectionCard(
+                title = "Settled EOD Payout History",
+                subtitle = if (dashboard.payoutBatches.isEmpty()) {
+                    if (kycVerified) "First EOD payout settles tonight at 11:30 PM IST"
+                    else "Complete PAN + Aadhaar e-KYC in Hub to unlock payouts"
+                } else {
+                    "Tap to view Bank UTR payout batches (${dashboard.payoutBatches.size})"
+                },
+                icon = Icons.Rounded.AccountBalance,
+                badgeText = if (dashboard.payoutBatches.isNotEmpty()) "${dashboard.payoutBatches.size} settled" else null,
+                badgeColor = MaterialTheme.colorScheme.tertiary,
+                initiallyExpanded = false,
+                modifier = Modifier.testTag("vendor_eod_payout_history_card"),
+            ) {
+                if (dashboard.payoutBatches.isEmpty()) {
+                    EmptyStateCard(
+                        title = if (kycVerified) "First EOD Payout Scheduled Tonight" else "Payouts Release After e-KYC",
+                        subtitle = if (kycVerified) {
+                            "All served orders settle automatically at 11:30 PM IST with bank UTR confirmation."
+                        } else {
+                            "Complete automated PAN + Aadhaar e-KYC in the Hub tab to unlock automatic 11:30 PM IST payouts."
+                        },
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        dashboard.payoutBatches.forEach { batch ->
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "${batch.settlementDate} • ${batch.orderCount} orders",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            modifier = Modifier.weight(1f).padding(end = 12.dp),
+                                        )
+                                        Text(
+                                            text = formatRupees(batch.netPayoutPaise),
+                                            style = CurrencyMonoStyle,
+                                            color = MaterialTheme.colorScheme.tertiary,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                    Text(
+                                        "VPA: ${batch.payoutVpa} • UTR: ${batch.utrNumber ?: "Processing"} (${batch.status})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         }
-                        Text(
-                            "VPA: ${batch.payoutVpa} • UTR: ${batch.utrNumber ?: "Processing"} (${batch.status})",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                 }
             }

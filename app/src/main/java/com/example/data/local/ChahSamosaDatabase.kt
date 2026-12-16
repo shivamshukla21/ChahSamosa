@@ -29,6 +29,7 @@ data class CachedVendorEntity(
     val tapriProTier: String,
     val isSponsored: Boolean,
     val totalLiveStock: Int,
+    val autoStockCount: Int = 0,
     val comboCount: Int,
     val dailyOrderCount: Int,
     val freeCupCredits: Int,
@@ -118,7 +119,7 @@ interface ChahCacheDao {
 
 @Database(
     entities = [CachedVendorEntity::class, CachedOrderEntity::class, CachedWalletEntity::class],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class ChahSamosaDatabase : RoomDatabase() {

@@ -8,6 +8,15 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -15,6 +24,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.ChahContainer
@@ -61,6 +71,7 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                 val selectedZoneId by sessionVm.selectedZoneId.collectAsStateWithLifecycle()
 
                 var showSplash by remember { mutableStateOf(true) }
+                var showSignOutConfirm by remember { mutableStateOf(false) }
 
                 val activeSession = session
                 LaunchedEffect(activeSession?.userId) {
@@ -117,7 +128,7 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 onSwitchWorkspace = sessionVm::switchWorkspace,
                                 onLoadSessions = sessionVm::loadActiveSessions,
                                 onRevokeSession = sessionVm::revokeSession,
-                                onLogout = sessionVm::logout,
+                                onLogout = { showSignOutConfirm = true },
                                 onDeleteAccount = sessionVm::deleteAccount,
                             )
                             AppRole.VENDOR -> VendorWorkspaceShell(
@@ -128,16 +139,59 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 onSendContactOtp = sessionVm::sendProfileContactOtp,
                                 onVerifyAndLinkContact = sessionVm::verifyAndLinkProfileContact,
                                 onSwitchWorkspace = sessionVm::switchWorkspace,
-                                onLogout = sessionVm::logout,
+                                onLogout = { showSignOutConfirm = true },
                                 onDeleteAccount = sessionVm::deleteAccount,
                             )
                             AppRole.OPS_ADMIN -> OpsWorkspaceShell(
                                 session = activeSession,
                                 opsViewModel = opsVm,
                                 onSwitchWorkspace = sessionVm::switchWorkspace,
-                                onLogout = sessionVm::logout,
+                                onLogout = { showSignOutConfirm = true },
                             )
                         }
+                    }
+
+                    if (showSignOutConfirm && activeSession != null) {
+                        AlertDialog(
+                            onDismissRequest = { showSignOutConfirm = false },
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.Logout,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                            },
+                            title = { Text("Sign Out of ChahSamosa?") },
+                            text = {
+                                Text(
+                                    "You are signed in as ${activeSession.fullName} (${activeSession.activeWorkspace.label}). " +
+                                        "Are you sure you want to sign out on this device?",
+                                )
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        showSignOutConfirm = false
+                                        sessionVm.logout()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onError,
+                                    ),
+                                    modifier = Modifier.testTag("confirm_sign_out_button"),
+                                ) {
+                                    Text("Sign Out", maxLines = 1, softWrap = false)
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = { showSignOutConfirm = false },
+                                    modifier = Modifier.testTag("cancel_sign_out_button"),
+                                ) {
+                                    Text("Cancel", maxLines = 1, softWrap = false)
+                                }
+                            },
+                        )
                     }
 
                     // Global Red/Green Dismissible Toast Host

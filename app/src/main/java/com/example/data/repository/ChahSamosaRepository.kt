@@ -541,6 +541,8 @@ class ChahSamosaRepository(
         mapper = { dto ->
             ReferralOverview(
                 myReferralCode = dto.myReferralCode,
+                myReferralCodeExpiresAt = dto.myReferralCodeExpiresAt,
+                codeValidityDays = dto.codeValidityDays,
                 role = dto.role,
                 appliedReferralCode = dto.appliedReferralCode,
                 appliedReferralRole = dto.appliedReferralRole,
@@ -1567,6 +1569,7 @@ class ChahSamosaRepository(
         tapriProTier = tapriProTier,
         isSponsored = sponsoredUntil > now,
         totalLiveStock = totalLiveStock,
+        autoStockCount = autoStockCount,
         comboCount = comboCount,
         dailyOrderCount = dailyOrderCount,
         freeCupCredits = freeCupCredits,
@@ -1613,6 +1616,7 @@ class ChahSamosaRepository(
         tapriProTier = tapriProTier,
         isSponsored = isSponsored,
         totalLiveStock = totalLiveStock,
+        autoStockCount = autoStockCount,
         comboCount = comboCount,
         dailyOrderCount = dailyOrderCount,
         freeCupCredits = freeCupCredits,
@@ -1644,6 +1648,7 @@ class ChahSamosaRepository(
         tapriProTier = tapriProTier,
         isSponsored = isSponsored,
         totalLiveStock = totalLiveStock,
+        autoStockCount = autoStockCount,
         comboCount = comboCount,
         dailyOrderCount = dailyOrderCount,
         freeCupCredits = freeCupCredits,

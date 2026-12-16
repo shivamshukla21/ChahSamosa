@@ -210,11 +210,14 @@ fun CustomerTokensScreen(
         }
     }
 
-    receiptOrder?.let { order ->
-        val coinDiscountPaise = (order.chahCoinsRedeemed * state.chahCoinValuePaise).coerceAtLeast(0)
-        val pureInstantDiscountPaise = (order.instantDiscountPaise - coinDiscountPaise).coerceAtLeast(0)
+    receiptOrder?.let { selectedOrder ->
+        val order = state.orders.firstOrNull { it.id == selectedOrder.id } ?: selectedOrder
+        val totalDiscountPaise = order.instantDiscountPaise.coerceIn(0, order.grossPaise)
+        val coinDiscountPaise = (order.chahCoinsRedeemed * state.chahCoinValuePaise).coerceIn(0, totalDiscountPaise)
+        val pureInstantDiscountPaise = (totalDiscountPaise - coinDiscountPaise).coerceAtLeast(0)
+        val finalPaidPaise = (order.grossPaise - totalDiscountPaise).coerceAtLeast(0)
         val modeLabel = if (order.orderMode == "PREORDER") {
-            "Pre-Order • Pickup in ${order.pickupSlotMinutes ?: 10}m"
+            "Pre-Order • Pickup in ${if (order.pickupSlotMinutes > 0) order.pickupSlotMinutes else 10}m"
         } else {
             "Walk-In Express Counter"
         }
@@ -255,10 +258,10 @@ fun CustomerTokensScreen(
                             "ChahCoins Redeemed (${order.chahCoinsRedeemed} coins)",
                             "-${formatRupees(coinDiscountPaise)}",
                         )
-                    } else if (pureInstantDiscountPaise == 0 && order.instantDiscountPaise > 0) {
-                        ReceiptRow("Total Discount", "-${formatRupees(order.instantDiscountPaise)}")
+                    } else if (pureInstantDiscountPaise == 0 && totalDiscountPaise > 0) {
+                        ReceiptRow("Total Discount", "-${formatRupees(totalDiscountPaise)}")
                     }
-                    ReceiptRow("Final Paid (${order.paymentMethod})", formatRupees(order.paidPaise), bold = true)
+                    ReceiptRow("Final Paid (${order.paymentMethod})", formatRupees(finalPaidPaise), bold = true)
                     ReceiptRow("ChahCoins Credited", "+${order.chahCoinsEarned} coins")
                     if (order.status == "CANCELLED") {
                         ReceiptRow(
@@ -266,15 +269,14 @@ fun CustomerTokensScreen(
                             value = if (!order.refundId.isNullOrBlank()) "Initiated (${order.refundId})" else "Initiated (3–5d)",
                         )
                     }
-                    val liveOrder = state.orders.firstOrNull { it.id == order.id } ?: order
-                    ReceiptRow("Email Receipt", if (liveOrder.receiptEmailed) "Emailed" else "On-Demand (Free)")
+                    ReceiptRow("Email Receipt", if (order.receiptEmailed) "Emailed" else "On-Demand (Free)")
                     Spacer(Modifier.height(4.dp))
                     OutlinedButton(
-                        onClick = { onEmailReceipt(liveOrder.id) },
-                        enabled = !liveOrder.receiptEmailed && state.emailingOrderId != liveOrder.id,
+                        onClick = { onEmailReceipt(order.id) },
+                        enabled = !order.receiptEmailed && state.emailingOrderId != order.id,
                         modifier = Modifier.fillMaxWidth().testTag("email_receipt_button"),
                     ) {
-                        if (state.emailingOrderId == liveOrder.id) {
+                        if (state.emailingOrderId == order.id) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(8.dp))
                             Text("Sending Email...", maxLines = 1, softWrap = false)
@@ -282,7 +284,7 @@ fun CustomerTokensScreen(
                             Icon(Icons.Rounded.Email, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                if (liveOrder.receiptEmailed) "Invoice Sent to Email" else "Email Tax Receipt",
+                                if (order.receiptEmailed) "Invoice Sent to Email" else "Email Tax Receipt",
                                 maxLines = 1,
                                 softWrap = false,
                             )

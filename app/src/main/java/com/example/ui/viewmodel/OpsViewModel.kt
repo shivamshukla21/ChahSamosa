@@ -24,7 +24,7 @@ import kotlinx.coroutines.launch
 data class OpsUiState(
     val isLoading: Boolean = false,
     val triggers: List<PipelineTrigger> = emptyList(),
-    val selectedTriggerCode: String = "TRG_WALKIN_ORDER_PAY",
+    val selectedTriggerCode: String = "TRG_EOD_SETTLEMENT",
     val allSteps: List<PipelineStep> = emptyList(),
     val rules: List<PlatformRuleItem> = emptyList(),
     val traceFilter: String = "PROBLEMS",
@@ -86,11 +86,15 @@ class OpsViewModel(
                 }
 
                 _uiState.update { state ->
-                    val nextTriggers = if (pipeRes is ApiResult.Success) pipeRes.data.first else state.triggers
+                    val nextTriggers = if (pipeRes is ApiResult.Success) {
+                        sortOpsTriggers(pipeRes.data.first)
+                    } else {
+                        state.triggers
+                    }
                     val resolvedSelected = if (pipeRes is ApiResult.Success) {
                         val exists = nextTriggers.any { it.triggerCode == state.selectedTriggerCode }
                         if (exists) state.selectedTriggerCode
-                        else nextTriggers.firstOrNull()?.triggerCode ?: "TRG_WALKIN_ORDER_PAY"
+                        else nextTriggers.firstOrNull()?.triggerCode ?: "TRG_EOD_SETTLEMENT"
                     } else {
                         state.selectedTriggerCode
                     }
@@ -358,3 +362,19 @@ class OpsViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T = OpsViewModel(repository) as T
     }
 }
+
+private val OPS_TRIGGER_ORDER = mapOf(
+    "TRG_EOD_SETTLEMENT" to 0,
+    "TRG_FRESH_BATCH_ALERT" to 1,
+    "TRG_WALKIN_ORDER_PAY" to 2,
+    "TRG_ORDER_SERVED" to 3,
+    "TRG_ORDER_CANCEL_REFUND" to 4,
+    "TRG_CHAHPASS_ACTIVATE" to 5,
+)
+
+fun sortOpsTriggers(triggers: List<PipelineTrigger>): List<PipelineTrigger> =
+    triggers.sortedWith(
+        compareBy<PipelineTrigger> { OPS_TRIGGER_ORDER[it.triggerCode] ?: 99 }
+            .thenBy { it.triggerCode },
+    )
+

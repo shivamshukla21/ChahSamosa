@@ -7,7 +7,7 @@
     <string name="nav_profile">Profile</string>
     <string name="nav_vendor_queue">Queue</string>
     <string name="nav_vendor_stock">Batch</string>
-    <string name="nav_vendor_settlement">EOD</string>
+    <string name="nav_vendor_settlement">Earnings</string>
     <string name="nav_vendor_hub">Hub</string>
     <string name="nav_ops_pipelines">Pipelines</string>
     <string name="nav_ops_eod">EOD</string>

@@ -138,12 +138,27 @@ fun CustomerWalletAndRankScreen(
                         }
                     }
 
-                    RollingCounterText(
-                        value = state.wallet.chahCoinsBalance,
-                        formatter = { "$it ChahCoins" },
-                        style = TokenDisplayStyle,
-                        color = Color.White,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        RollingCounterText(
+                            value = state.wallet.chahCoinsBalance,
+                            formatter = { "$it" },
+                            style = TokenDisplayStyle,
+                            color = Color.White,
+                        )
+                        Text(
+                            text = "ChahCoins",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White.copy(alpha = 0.94f),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Clip,
+                            modifier = Modifier.padding(bottom = 5.dp),
+                        )
+                    }
                     val passPct = state.chahPassDiscountBps / 100
                     val nonPassPctLabel = if (state.nonPassInstantDiscountBps % 100 == 0) "${state.nonPassInstantDiscountBps / 100}%" else "${state.nonPassInstantDiscountBps / 100.0}%"
                     Text(

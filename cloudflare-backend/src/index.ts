@@ -979,11 +979,13 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
     ? c.env.DB.prepare(
         `SELECT v.*,
                 COALESCE(ms.total_live_stock, 0) AS total_live_stock,
+                COALESCE(ms.auto_stock_count, 0) AS auto_stock_count,
                 COALESCE(ms.combo_count, 0) AS combo_count
          FROM vendors v
          LEFT JOIN (
            SELECT vendor_id,
-                  SUM(CASE WHEN is_auto_stock = 1 THEN 99 ELSE stock_qty END) AS total_live_stock,
+                  SUM(CASE WHEN COALESCE(is_auto_stock, 0) = 0 THEN stock_qty ELSE 0 END) AS total_live_stock,
+                  SUM(CASE WHEN is_auto_stock = 1 THEN 1 ELSE 0 END) AS auto_stock_count,
                   SUM(CASE WHEN is_combo = 1 THEN 1 ELSE 0 END) AS combo_count
            FROM menu_items
            WHERE is_available = 1 AND is_available_today = 1
@@ -998,11 +1000,13 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
     : c.env.DB.prepare(
         `SELECT v.*,
                 COALESCE(ms.total_live_stock, 0) AS total_live_stock,
+                COALESCE(ms.auto_stock_count, 0) AS auto_stock_count,
                 COALESCE(ms.combo_count, 0) AS combo_count
          FROM vendors v
          LEFT JOIN (
            SELECT vendor_id,
-                  SUM(CASE WHEN is_auto_stock = 1 THEN 99 ELSE stock_qty END) AS total_live_stock,
+                  SUM(CASE WHEN COALESCE(is_auto_stock, 0) = 0 THEN stock_qty ELSE 0 END) AS total_live_stock,
+                  SUM(CASE WHEN is_auto_stock = 1 THEN 1 ELSE 0 END) AS auto_stock_count,
                   SUM(CASE WHEN is_combo = 1 THEN 1 ELSE 0 END) AS combo_count
            FROM menu_items
            WHERE is_available = 1 AND is_available_today = 1

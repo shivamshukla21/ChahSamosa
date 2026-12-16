@@ -3,6 +3,7 @@ package com.example.ui.customer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,24 +18,22 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -47,12 +46,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.AppRole
 import com.example.domain.model.UserSessionProfile
 import com.example.ui.common.AccountVerificationCard
+import com.example.ui.common.GeminiGlowPillInput
+import com.example.ui.common.GoogleGeminiAnimatedStar
 import com.example.ui.common.LegalComplianceCard
 import com.example.ui.common.ProblemErrorCard
 import com.example.ui.common.RotatingRefreshIconButton
@@ -78,7 +82,7 @@ fun CustomerProfileAndAiScreen(
     var chatInput by rememberSaveable { mutableStateOf("") }
     var showClearChatDialog by remember { mutableStateOf(false) }
     val quickPrompts = listOf(
-        "How does ChahPass 5% off & ChahCoins work?",
+        "How do ChahPass & ChahCoins work?",
         "Recommend a high-hygiene tapri nearby",
         "Where is my refund?",
     )
@@ -147,116 +151,160 @@ fun CustomerProfileAndAiScreen(
             )
         }
 
-        // Cloudflare Workers AI Help & Support Assistant
+        // Google-Gemini-Inspired AI Help & Support Assistant
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = MaterialTheme.shapes.large,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
+                shape = RoundedCornerShape(24.dp),
+                border = BorderStroke(1.dp, Color(0xFF4285F4).copy(alpha = 0.28f)),
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    Color(0x1E4285F4),
+                                    Color(0x109B72CB),
+                                    Color.Transparent,
+                                ),
+                                radius = 520f,
+                            ),
+                        ),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            Column {
-                                Text("AI Help & Support", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    "Context-aware on your live order, ChahPass, refunds & tapris",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                        if (customerState.chatMessages.isNotEmpty()) {
-                            IconButton(
-                                onClick = { showClearChatDialog = true },
-                                modifier = Modifier.testTag("support_chat_clear_all"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "Clear all support chat messages",
-                                    tint = MaterialTheme.colorScheme.error,
-                                )
-                            }
-                        }
-                    }
-
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(quickPrompts) { prompt ->
-                            AssistChip(
-                                onClick = { onSendChat(prompt) },
-                                label = { Text(prompt) },
-                            )
-                        }
-                    }
-
-                    if (customerState.chatError != null) {
-                        ProblemErrorCard(error = customerState.chatError)
-                    }
-
-                    customerState.chatMessages.forEach { msg ->
-                        Surface(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (msg.isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f),
                             ) {
-                                Text(
-                                    text = if (msg.isUser) "You" else "ChahSamosa Assistant",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
+                                GoogleGeminiAnimatedStar(
+                                    size = 32.dp,
+                                    isThinking = customerState.chatSending,
                                 )
-                                Spacer(Modifier.height(2.dp))
-                                Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+                                Column {
+                                    Text(
+                                        text = "ChahSamosa AI Assistant",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = "What can I help you with? Ask about orders, refunds & tapris",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (customerState.chatMessages.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { showClearChatDialog = true },
+                                    modifier = Modifier.testTag("support_chat_clear_all"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Clear all support chat messages",
+                                        tint = MaterialTheme.colorScheme.error,
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedTextField(
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(quickPrompts) { prompt ->
+                                AssistChip(
+                                    onClick = { onSendChat(prompt) },
+                                    shape = CircleShape,
+                                    colors = AssistChipDefaults.assistChipColors(
+                                        containerColor = MaterialTheme.colorScheme.surface,
+                                    ),
+                                    border = BorderStroke(1.dp, Color(0xFF4285F4).copy(alpha = 0.25f)),
+                                    label = {
+                                        Text(
+                                            text = prompt,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+
+                        if (customerState.chatError != null) {
+                            ProblemErrorCard(error = customerState.chatError)
+                        }
+
+                        customerState.chatMessages.forEach { msg ->
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(18.dp),
+                                color = if (msg.isUser) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+                                } else {
+                                    MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+                                },
+                                border = if (!msg.isUser) {
+                                    BorderStroke(1.dp, Color(0xFF4285F4).copy(alpha = 0.18f))
+                                } else null,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        if (!msg.isUser) {
+                                            GoogleGeminiAnimatedStar(size = 14.dp)
+                                        }
+                                        Text(
+                                            text = if (msg.isUser) "You" else "ChahSamosa AI",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (msg.isUser) MaterialTheme.colorScheme.primary else Color(0xFF1A73E8),
+                                        )
+                                    }
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
+                        }
+
+                        if (customerState.chatSending) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            ) {
+                                GoogleGeminiAnimatedStar(size = 18.dp, isThinking = true)
+                                Text(
+                                    text = "Checking your live order context...",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color(0xFF1A73E8),
+                                )
+                            }
+                        }
+
+                        GeminiGlowPillInput(
                             value = chatInput,
                             onValueChange = { chatInput = it },
-                            placeholder = { Text("Ask about order, refund, ChahPass...") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f).testTag("support_chat_input"),
-                        )
-                        Button(
-                            onClick = {
+                            placeholder = "Ask AI about order, refund, ChahPass...",
+                            isSending = customerState.chatSending,
+                            onSend = {
                                 if (chatInput.isNotBlank()) {
                                     onSendChat(chatInput)
                                     chatInput = ""
                                 }
                             },
-                            enabled = !customerState.chatSending && chatInput.isNotBlank(),
-                            modifier = Modifier.height(52.dp).testTag("support_chat_send"),
-                        ) {
-                            if (customerState.chatSending) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                )
-                            } else {
-                                Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send support message")
-                            }
-                        }
+                        )
                     }
                 }
             }

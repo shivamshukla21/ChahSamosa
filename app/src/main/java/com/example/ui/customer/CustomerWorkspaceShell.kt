@@ -5,11 +5,20 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CardMembership
 import androidx.compose.material.icons.outlined.ConfirmationNumber
@@ -52,6 +61,7 @@ import com.example.R
 import com.example.data.remote.RazorpayCheckoutBridge
 import com.example.domain.model.AppRole
 import com.example.domain.model.BootstrapConfig
+import com.example.domain.model.TapriVendor
 import com.example.domain.model.UserSessionProfile
 import com.example.ui.common.ChahExpressiveScreenTransition
 import com.example.ui.viewmodel.AppSessionUiState
@@ -99,6 +109,11 @@ fun CustomerWorkspaceShell(
     var currentTab by rememberSaveable { mutableStateOf(CustomerTab.DISCOVER) }
     val state by customerViewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val discoverListState = rememberLazyListState()
+    var lastOpenedVendor by remember { mutableStateOf<TapriVendor?>(null) }
+    if (state.activeVendor != null) {
+        lastOpenedVendor = state.activeVendor
+    }
 
     LaunchedEffect(session.userId, selectedZoneId) {
         customerViewModel.bindCustomerContext(session.userId, selectedZoneId)
@@ -261,84 +276,108 @@ fun CustomerWorkspaceShell(
                     }
                 }
 
-                val screenKey = if (state.activeVendor != null) "MENU_${state.activeVendor!!.id}" else currentTab.name
-                ChahExpressiveScreenTransition(
-                    targetState = screenKey,
-                    label = "customer_tab_transition",
-                    modifier = Modifier.weight(1f),
-                ) { targetKey ->
-                    val menuVendor = state.activeVendor
-                    when {
-                        targetKey.startsWith("MENU_") && menuVendor != null -> CustomerTapriMenuScreen(
-                            session = session,
-                            vendor = menuVendor,
-                            state = state,
-                            bootstrap = bootstrap,
-                            configuredBaseUrl = configuredBaseUrl,
-                            onBack = customerViewModel::closeVendorMenu,
-                            onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
-                            onUpdateQty = customerViewModel::updateCartItem,
-                            onSelectOrderMode = customerViewModel::setOrderMode,
-                            onSelectPickupSlot = customerViewModel::setPickupSlotMinutes,
-                            onToggleRedeemChahCoins = customerViewModel::setRedeemChahCoins,
-                            onPlaceOrder = customerViewModel::placeOrder,
-                        )
-                        targetKey == CustomerTab.DISCOVER.name -> CustomerDiscoverScreen(
-                            session = session,
-                            selectedZoneId = selectedZoneId,
-                            bootstrap = bootstrap,
-                            state = state,
-                            isBackendConfigured = isBackendConfigured,
-                            configuredBaseUrl = configuredBaseUrl,
-                            onSelectZone = onSelectZone,
-                            onSelectPincode = customerViewModel::selectPincode,
-                            onSelectCategory = customerViewModel::selectCategory,
-                            onSearchQueryChange = customerViewModel::onSearchQueryChange,
-                            onTogglePureVeg = customerViewModel::togglePureVegOnly,
-                            onToggleNearest = customerViewModel::toggleSortByNearest,
-                            onUpdateCustomerLocation = customerViewModel::updateCustomerLocation,
-                            onOpenVendor = { id, mode -> customerViewModel.openVendorMenu(id, mode) },
-                            onScanRegisteredVendorQr = customerViewModel::openVendorFromRegisteredQr,
-                            onRepeatOrder = customerViewModel::repeatOrder,
-                            onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
-                            onRefresh = { customerViewModel.refreshDiscovery(selectedZoneId, forceRefresh = true) },
-                            onSwitchWorkspace = onSwitchWorkspace,
-                        )
-                        targetKey == CustomerTab.TOKENS.name -> CustomerTokensScreen(
-                            state = state,
-                            onRefresh = { customerViewModel.refreshOrders(forceRefresh = true) },
-                            onRepeatOrder = customerViewModel::repeatOrder,
-                            onCancelOrder = customerViewModel::cancelOrder,
-                            onEmailReceipt = customerViewModel::emailOrderReceipt,
-                            onRateOrder = { orderId, food, hygiene, freshness ->
-                                customerViewModel.rateOrder(orderId, food, hygiene, freshness)
-                            },
-                        )
-                        targetKey == CustomerTab.WALLET.name -> CustomerWalletAndRankScreen(
-                            state = state,
-                            isDualVerified = session.isDualVerified,
-                            onRefresh = {
-                                customerViewModel.refreshWallet(forceRefresh = true)
-                                customerViewModel.refreshLeaderboard(selectedZoneId, forceRefresh = true)
-                                customerViewModel.refreshReferrals(forceRefresh = true)
-                            },
-                            onActivateChahPass = customerViewModel::startChahPassPurchase,
-                            onApplyReferralCode = customerViewModel::applyReferralCode,
-                        )
-                        else -> CustomerProfileAndAiScreen(
-                            session = session,
-                            customerState = state,
-                            sessionUiState = sessionUiState,
-                            onLoadSessions = onLoadSessions,
-                            onRevokeSession = onRevokeSession,
-                            onSendChat = customerViewModel::sendSupportMessage,
-                            onClearAllChat = customerViewModel::clearAllSupportChat,
-                            onSendContactOtp = onSendContactOtp,
-                            onVerifyAndLinkContact = onVerifyAndLinkContact,
-                            onSwitchWorkspace = onSwitchWorkspace,
-                            onLogout = onLogout,
-                            onDeleteAccount = onDeleteAccount,
-                        )
+                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                    // Base tab layer stays mounted behind the menu overlay so Discover retains exact scroll offset
+                    // and Back never flashes an unrelated tab like Profile.
+                    ChahExpressiveScreenTransition(
+                        targetState = currentTab,
+                        label = "customer_tab_transition",
+                        modifier = Modifier.fillMaxSize(),
+                    ) { activeTab ->
+                        when (activeTab) {
+                            CustomerTab.DISCOVER -> CustomerDiscoverScreen(
+                                session = session,
+                                selectedZoneId = selectedZoneId,
+                                bootstrap = bootstrap,
+                                state = state,
+                                isBackendConfigured = isBackendConfigured,
+                                configuredBaseUrl = configuredBaseUrl,
+                                listState = discoverListState,
+                                onSelectZone = onSelectZone,
+                                onSelectPincode = customerViewModel::selectPincode,
+                                onSelectCategory = customerViewModel::selectCategory,
+                                onSearchQueryChange = customerViewModel::onSearchQueryChange,
+                                onTogglePureVeg = customerViewModel::togglePureVegOnly,
+                                onToggleNearest = customerViewModel::toggleSortByNearest,
+                                onUpdateCustomerLocation = customerViewModel::updateCustomerLocation,
+                                onOpenVendor = { id, mode -> customerViewModel.openVendorMenu(id, mode) },
+                                onScanRegisteredVendorQr = customerViewModel::openVendorFromRegisteredQr,
+                                onRepeatOrder = customerViewModel::repeatOrder,
+                                onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
+                                onRefresh = { customerViewModel.refreshDiscovery(selectedZoneId, forceRefresh = true) },
+                                onSwitchWorkspace = onSwitchWorkspace,
+                            )
+                            CustomerTab.TOKENS -> CustomerTokensScreen(
+                                state = state,
+                                onRefresh = { customerViewModel.refreshOrders(forceRefresh = true) },
+                                onRepeatOrder = customerViewModel::repeatOrder,
+                                onCancelOrder = customerViewModel::cancelOrder,
+                                onEmailReceipt = customerViewModel::emailOrderReceipt,
+                                onRateOrder = { orderId, food, hygiene, freshness ->
+                                    customerViewModel.rateOrder(orderId, food, hygiene, freshness)
+                                },
+                            )
+                            CustomerTab.WALLET -> CustomerWalletAndRankScreen(
+                                state = state,
+                                isDualVerified = session.isDualVerified,
+                                onRefresh = {
+                                    customerViewModel.refreshWallet(forceRefresh = true)
+                                    customerViewModel.refreshLeaderboard(selectedZoneId, forceRefresh = true)
+                                    customerViewModel.refreshReferrals(forceRefresh = true)
+                                },
+                                onActivateChahPass = customerViewModel::startChahPassPurchase,
+                                onApplyReferralCode = customerViewModel::applyReferralCode,
+                            )
+                            CustomerTab.PROFILE -> CustomerProfileAndAiScreen(
+                                session = session,
+                                customerState = state,
+                                sessionUiState = sessionUiState,
+                                onLoadSessions = onLoadSessions,
+                                onRevokeSession = onRevokeSession,
+                                onSendChat = customerViewModel::sendSupportMessage,
+                                onClearAllChat = customerViewModel::clearAllSupportChat,
+                                onSendContactOtp = onSendContactOtp,
+                                onVerifyAndLinkContact = onVerifyAndLinkContact,
+                                onSwitchWorkspace = onSwitchWorkspace,
+                                onLogout = onLogout,
+                                onDeleteAccount = onDeleteAccount,
+                            )
+                        }
+                    }
+
+                    // Menu & Cart slides cleanly over the base tab without unmounting Discover or flashing Profile
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = state.activeVendor != null,
+                        enter = slideInHorizontally(
+                            initialOffsetX = { it / 3 },
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                        ) + fadeIn(tween(180)),
+                        exit = slideOutHorizontally(
+                            targetOffsetX = { it / 3 },
+                            animationSpec = tween(190, easing = FastOutSlowInEasing),
+                        ) + fadeOut(tween(150)),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        val menuVendor = state.activeVendor ?: lastOpenedVendor
+                        if (menuVendor != null) {
+                            CustomerTapriMenuScreen(
+                                session = session,
+                                vendor = menuVendor,
+                                state = state,
+                                bootstrap = bootstrap,
+                                configuredBaseUrl = configuredBaseUrl,
+                                onBack = customerViewModel::closeVendorMenu,
+                                onNavigateToProfile = {
+                                    customerViewModel.closeVendorMenu()
+                                    currentTab = CustomerTab.PROFILE
+                                },
+                                onUpdateQty = customerViewModel::updateCartItem,
+                                onSelectOrderMode = customerViewModel::setOrderMode,
+                                onSelectPickupSlot = customerViewModel::setPickupSlotMinutes,
+                                onToggleRedeemChahCoins = customerViewModel::setRedeemChahCoins,
+                                onPlaceOrder = customerViewModel::placeOrder,
+                            )
+                        }
                     }
                 }
             }

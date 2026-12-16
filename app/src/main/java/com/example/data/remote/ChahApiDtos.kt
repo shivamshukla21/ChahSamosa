@@ -212,6 +212,7 @@ data class VendorDto(
     @Json(name = "tapri_pro_tier") val tapriProTier: String = "STANDARD",
     @Json(name = "sponsored_until") val sponsoredUntil: Long = 0L,
     @Json(name = "total_live_stock") val totalLiveStock: Int = 0,
+    @Json(name = "auto_stock_count") val autoStockCount: Int = 0,
     @Json(name = "combo_count") val comboCount: Int = 0,
     @Json(name = "daily_order_count") val dailyOrderCount: Int = 0,
     @Json(name = "free_cup_credits") val freeCupCredits: Int = 0,
@@ -360,6 +361,8 @@ data class ReferralRewardDto(
 @JsonClass(generateAdapter = true)
 data class ReferralOverviewResponseDto(
     val myReferralCode: String = "",
+    val myReferralCodeExpiresAt: Long = 0L,
+    val codeValidityDays: Int = 365,
     val role: String = "CUSTOMER",
     val appliedReferralCode: String? = null,
     val appliedReferralRole: String? = null,

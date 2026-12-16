@@ -122,6 +122,7 @@ fun CustomerDiscoverScreen(
     state: CustomerUiState,
     isBackendConfigured: Boolean,
     configuredBaseUrl: String,
+    listState: androidx.compose.foundation.lazy.LazyListState = androidx.compose.foundation.lazy.rememberLazyListState(),
     onSelectZone: (String) -> Unit,
     onSelectPincode: (String?) -> Unit,
     onSelectCategory: (String) -> Unit,
@@ -181,6 +182,7 @@ fun CustomerDiscoverScreen(
     }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
@@ -803,18 +805,21 @@ private fun TapriVendorCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (vendor.isOpen && vendor.totalLiveStock > 0) {
+                        val hasDefinedStock = vendor.totalLiveStock > 0
+                        val hasAutoStockOnly = !hasDefinedStock && vendor.autoStockCount > 0
+                        if (vendor.isOpen && (hasDefinedStock || hasAutoStockOnly)) {
                             LivePulseDot(color = MaterialTheme.colorScheme.tertiary, size = 6.dp)
                         }
                         Text(
                             text = when {
                                 !vendor.isOpen -> "Closed"
-                                vendor.totalLiveStock <= 0 -> "Not Available"
-                                else -> "${vendor.totalLiveStock} in stock"
+                                hasDefinedStock -> "${vendor.totalLiveStock} in stock"
+                                hasAutoStockOnly -> "Available Now"
+                                else -> "Not Available"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = when {
-                                !vendor.isOpen || vendor.totalLiveStock <= 0 -> MaterialTheme.colorScheme.onSurfaceVariant
+                                !vendor.isOpen || (!hasDefinedStock && !hasAutoStockOnly) -> MaterialTheme.colorScheme.onSurfaceVariant
                                 else -> MaterialTheme.colorScheme.tertiary
                             },
                             fontWeight = FontWeight.Bold,

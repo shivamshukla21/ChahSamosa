@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.sin
 
 /**
@@ -227,16 +228,33 @@ fun ChahSamosaAnimatedSplash(
                         val cy = size.height / 2f
                         val outerR = size.minDimension * 0.46f
 
-                        // Rotating warm dashed saffron halo
+                        // Google Material 3 Expressive rotating wavy scalloped outer halo
                         rotate(degrees = haloRotation, pivot = Offset(cx, cy)) {
-                            drawCircle(
-                                color = Color(0x88FFCC80),
-                                radius = outerR,
-                                center = Offset(cx, cy),
-                                style = Stroke(
-                                    width = 2.dp.toPx(),
-                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f)),
+                            val lobes = 12
+                            val waveAmp = 3.2.dp.toPx()
+                            val steps = 144
+                            val scallopedPath = Path()
+                            for (s in 0..steps) {
+                                val t = (s.toFloat() / steps) * (2f * PI.toFloat())
+                                val r = outerR + waveAmp * sin(lobes * t)
+                                val px = cx + r * cos(t)
+                                val py = cy + r * sin(t)
+                                if (s == 0) scallopedPath.moveTo(px, py) else scallopedPath.lineTo(px, py)
+                            }
+                            scallopedPath.close()
+                            drawPath(
+                                path = scallopedPath,
+                                brush = Brush.sweepGradient(
+                                    colors = listOf(
+                                        Color(0xFFFFCC80),
+                                        Color(0xFFFF8A65),
+                                        Color(0x66FFE0B2),
+                                        Color(0xFFFFD54F),
+                                        Color(0xFFFFCC80),
+                                    ),
+                                    center = Offset(cx, cy),
                                 ),
+                                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
                             )
                         }
 

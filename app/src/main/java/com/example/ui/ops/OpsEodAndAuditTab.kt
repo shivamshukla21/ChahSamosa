@@ -1,6 +1,9 @@
 package com.example.ui.ops
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -20,6 +23,7 @@ import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Storefront
@@ -44,6 +48,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,6 +73,22 @@ fun OpsEodAndAuditTab(
     onUpdateVendorRouteAndKyc: (vendorId: String, razorpayAccountId: String?, kycStatus: String?) -> Unit,
 ) {
     val eod = state.eodDashboard
+    val pendingVendors = remember(eod.pendingVendors) { eod.pendingVendors.distinctBy { it.vendorId } }
+    val eodBatches = remember(eod.batches) { eod.batches.take(15).distinctBy { it.batchId } }
+    val directoryVendors = remember(eod.vendors) { eod.vendors.distinctBy { it.id } }
+    val auditLogs = remember(eod.auditLogs) { eod.auditLogs.take(20).distinctBy { it.id } }
+
+    // Conditional dropdown state — ONLY collapsible when section has > 4 entries
+    var pendingExpanded by remember { mutableStateOf(false) }
+    var batchesExpanded by remember { mutableStateOf(false) }
+    var vendorsExpanded by remember { mutableStateOf(false) }
+    var auditExpanded by remember { mutableStateOf(false) }
+
+    val showPendingItems = pendingVendors.size <= 4 || pendingExpanded
+    val showBatchItems = eodBatches.size <= 4 || batchesExpanded
+    val showVendorItems = directoryVendors.size <= 4 || vendorsExpanded
+    val showAuditItems = auditLogs.size <= 4 || auditExpanded
+
     var showConfirmRunAll by remember { mutableStateOf(false) }
     var manualSettleTarget by remember { mutableStateOf<OpsPendingEodVendor?>(null) }
     var editVendorTarget by remember { mutableStateOf<OpsVendorDirectoryItem?>(null) }
@@ -168,23 +191,28 @@ fun OpsEodAndAuditTab(
             }
         }
 
-        // 2. Pending Vendor Settlements (With Exact Blocker & Manual UTR Pilot Fallback)
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                Text("Pending Unsettled Vendors (${eod.pendingVendors.size})", style = MaterialTheme.typography.titleMedium)
-            }
+        // 2. Pending Vendor Settlements (Collapsible ONLY when > 4 entries)
+        item(key = "header_pending_vendors") {
+            OpsConditionalSectionHeader(
+                title = "Pending Unsettled Vendors (${pendingVendors.size})",
+                icon = Icons.Rounded.Warning,
+                iconTint = MaterialTheme.colorScheme.error,
+                isCollapsible = pendingVendors.size > 4,
+                isExpanded = pendingExpanded,
+                onToggle = { pendingExpanded = !pendingExpanded },
+                testTag = "ops_eod_toggle_pending",
+            )
         }
 
-        if (eod.pendingVendors.isEmpty()) {
+        if (pendingVendors.isEmpty()) {
             item {
                 EmptyStateCard(
                     title = "All Vendor Ledgers Settled",
                     subtitle = "No SERVED paid orders are waiting for EOD settlement right now.",
                 )
             }
-        } else {
-            items(eod.pendingVendors.distinctBy { it.vendorId }, key = { "pending_${it.vendorId}" }) { pv ->
+        } else if (showPendingItems) {
+            items(pendingVendors, key = { "pending_${it.vendorId}" }) { pv ->
                 val isReady = pv.blocker == "READY_FOR_AUTO_ROUTE"
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -273,23 +301,28 @@ fun OpsEodAndAuditTab(
             }
         }
 
-        // 3. Settled EOD Payout Batches
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.ReceiptLong, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary)
-                Text("EOD Payout Batches (${eod.batches.size})", style = MaterialTheme.typography.titleMedium)
-            }
+        // 3. Settled EOD Payout Batches (Collapsible ONLY when > 4 entries)
+        item(key = "header_eod_batches") {
+            OpsConditionalSectionHeader(
+                title = "EOD Payout Batches (${eodBatches.size})",
+                icon = Icons.Rounded.ReceiptLong,
+                iconTint = MaterialTheme.colorScheme.tertiary,
+                isCollapsible = eodBatches.size > 4,
+                isExpanded = batchesExpanded,
+                onToggle = { batchesExpanded = !batchesExpanded },
+                testTag = "ops_eod_toggle_batches",
+            )
         }
 
-        if (eod.batches.isEmpty()) {
+        if (eodBatches.isEmpty()) {
             item {
                 EmptyStateCard(
                     title = "No Payout Batches Created Yet",
                     subtitle = "Batches appear here once EOD settles a KYC-verified vendor via Razorpay Route or Manual Bank/UPI UTR.",
                 )
             }
-        } else {
-            items(eod.batches.take(15).distinctBy { it.batchId }, key = { "batch_${it.batchId}" }) { batch ->
+        } else if (showBatchItems) {
+            items(eodBatches, key = { "batch_${it.batchId}" }) { batch ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -321,15 +354,21 @@ fun OpsEodAndAuditTab(
             }
         }
 
-        // 4. Vendor KYC & Razorpay Route Directory
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.Storefront, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Text("Vendor KYC & Razorpay Route Directory", style = MaterialTheme.typography.titleMedium)
-            }
+        // 4. Vendor KYC & Razorpay Route Directory (Collapsible ONLY when > 4 entries)
+        item(key = "header_vendor_directory") {
+            OpsConditionalSectionHeader(
+                title = "Vendor KYC & Route Directory (${directoryVendors.size})",
+                icon = Icons.Rounded.Storefront,
+                iconTint = MaterialTheme.colorScheme.primary,
+                isCollapsible = directoryVendors.size > 4,
+                isExpanded = vendorsExpanded,
+                onToggle = { vendorsExpanded = !vendorsExpanded },
+                testTag = "ops_eod_toggle_vendors",
+            )
         }
 
-        items(eod.vendors.distinctBy { it.id }, key = { "vendor_${it.id}" }) { v ->
+        if (showVendorItems) {
+            items(directoryVendors, key = { "vendor_${it.id}" }) { v ->
             Surface(
                 shape = MaterialTheme.shapes.medium,
                 color = MaterialTheme.colorScheme.surface,
@@ -372,15 +411,22 @@ fun OpsEodAndAuditTab(
             }
         }
 
-        // 5. Recent Ops Audit Trail
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.History, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
-                Text("Recent Ops Audit Trail (${eod.auditLogs.size})", style = MaterialTheme.typography.titleMedium)
-            }
         }
 
-        if (eod.auditLogs.isEmpty()) {
+        // 5. Recent Ops Audit Trail (Collapsible ONLY when > 4 entries)
+        item(key = "header_audit_trail") {
+            OpsConditionalSectionHeader(
+                title = "Recent Ops Audit Trail (${auditLogs.size})",
+                icon = Icons.Rounded.History,
+                iconTint = MaterialTheme.colorScheme.secondary,
+                isCollapsible = auditLogs.size > 4,
+                isExpanded = auditExpanded,
+                onToggle = { auditExpanded = !auditExpanded },
+                testTag = "ops_eod_toggle_audit",
+            )
+        }
+
+        if (auditLogs.isEmpty()) {
             item {
                 Text(
                     "Every trigger pause, manual run, replay, rule edit, and EOD payout logs here (auto-pruned after 90 days).",
@@ -388,8 +434,8 @@ fun OpsEodAndAuditTab(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-        } else {
-            items(eod.auditLogs.take(20).distinctBy { it.id }, key = { "eod_audit_${it.id}" }) { log ->
+        } else if (showAuditItems) {
+            items(auditLogs, key = { "eod_audit_${it.id}" }) { log ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -552,3 +598,81 @@ fun OpsEodAndAuditTab(
         )
     }
 }
+
+@Composable
+private fun OpsConditionalSectionHeader(
+    title: String,
+    icon: ImageVector,
+    iconTint: Color,
+    isCollapsible: Boolean,
+    isExpanded: Boolean,
+    onToggle: () -> Unit,
+    testTag: String,
+) {
+    val rotation by animateFloatAsState(
+        targetValue = if (isExpanded) 180f else 0f,
+        animationSpec = tween(220),
+        label = "ops_section_arrow_rot",
+    )
+    if (isCollapsible) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggle)
+                .testTag(testTag),
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = if (isExpanded) "Hide" else "Show",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = if (isExpanded) "Collapse section" else "Expand section",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp).rotate(rotation),
+                    )
+                }
+            }
+        }
+    } else {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(icon, contentDescription = null, tint = iconTint)
+            Text(title, style = MaterialTheme.typography.titleMedium)
+        }
+    }
+}
+
