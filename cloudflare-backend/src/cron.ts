@@ -184,8 +184,8 @@ async function runMonthEndLeaderboardRewards(env: Env, now: number): Promise<voi
       .bind(prevMonthKey, row.vendor_id)
       .run();
     if (res.meta.changes && res.meta.changes > 0) {
-      await env.DB.prepare(`UPDATE vendors SET free_cup_credits = free_cup_credits + 500, updated_at = ? WHERE id = ?`)
-        .bind(now, row.vendor_id)
+      await env.DB.prepare(`UPDATE vendors SET free_cup_credits = free_cup_credits + 500 WHERE id = ?`)
+        .bind(row.vendor_id)
         .run();
     }
   }

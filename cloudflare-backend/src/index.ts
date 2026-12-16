@@ -3633,11 +3633,10 @@ app.patch('/api/v1/ops/vendors/:vendorId/route-account', authGuardMiddleware, re
   await c.env.DB.prepare(
     `UPDATE vendors
      SET razorpay_account_id = COALESCE(?, razorpay_account_id),
-         kyc_status = COALESCE(?, kyc_status),
-         updated_at = ?
+         kyc_status = COALESCE(?, kyc_status)
      WHERE id = ?`,
   )
-    .bind(accId ?? null, kycStatus ?? null, now, vendorId)
+    .bind(accId ?? null, kycStatus ?? null, vendorId)
     .run();
 
   if (kycStatus) {

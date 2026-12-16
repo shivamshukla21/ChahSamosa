@@ -303,9 +303,9 @@ export async function processServedOrderMilestonesAndReferrals(
       .run();
     if (awardRes.meta.changes && awardRes.meta.changes > 0) {
       await env.DB.prepare(
-        `UPDATE vendors SET free_cup_credits = free_cup_credits + 500, updated_at = ? WHERE id = ?`,
+        `UPDATE vendors SET free_cup_credits = free_cup_credits + 500 WHERE id = ?`,
       )
-        .bind(now, order.vendor_id)
+        .bind(order.vendor_id)
         .run();
       kulhadMilestoneUnlocked = true;
     }
