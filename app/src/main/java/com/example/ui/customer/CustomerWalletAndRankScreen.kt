@@ -187,9 +187,12 @@ fun CustomerWalletAndRankScreen(
                                     Text("Redeem Value", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFDF7F0))
                                 }
                                 Text(
-                                    "${formatRupees(state.wallet.chahCoinsBalance * state.chahCoinValuePaise)} (20% bal/order)",
-                                    style = MaterialTheme.typography.titleSmall,
+                                    text = formatRupees(state.wallet.chahCoinsBalance * state.chahCoinValuePaise),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
                                     color = Color.White,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         }

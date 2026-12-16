@@ -414,8 +414,11 @@ private fun PastOrderCard(
                 }
             }
 
-            // Itemized Order Lines
-            if (order.items.isNotEmpty()) {
+            // Itemized Order Lines + Transparent Discount & Exact Paid Breakdown
+            if (order.items.isNotEmpty() || order.instantDiscountPaise > 0) {
+                val totalDiscPaise = order.instantDiscountPaise.coerceIn(0, order.grossPaise)
+                val coinsDiscPaise = (order.chahCoinsRedeemed * 100).coerceIn(0, totalDiscPaise)
+                val promoDiscPaise = (totalDiscPaise - coinsDiscPaise).coerceAtLeast(0)
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -446,22 +449,75 @@ private fun PastOrderCard(
                                 )
                             }
                         }
-                        if (order.instantDiscountPaise > 0) {
+                        if (totalDiscPaise > 0) {
                             HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                            if (promoDiscPaise > 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "Instant / ChahPass Discount",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                    )
+                                    Text(
+                                        text = "-${formatRupees(promoDiscPaise)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                            if (order.chahCoinsRedeemed > 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "ChahCoins Redeemed (${order.chahCoinsRedeemed} coins)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                    )
+                                    Text(
+                                        text = "-${formatRupees(coinsDiscPaise)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            } else if (promoDiscPaise == 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "Saved (Discount & Coins)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                    )
+                                    Text(
+                                        text = "-${formatRupees(totalDiscPaise)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = "Saved (Discount & Coins)",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.tertiary,
+                                    text = "Final Paid",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
                                 )
                                 Text(
-                                    text = "-${formatRupees(order.instantDiscountPaise)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.tertiary,
+                                    text = formatRupees(order.paidPaise),
+                                    style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
                                 )
                             }
                         }
@@ -833,10 +889,17 @@ private fun DigitalPickupTokenCard(
                     ) {
                         Text(
                             text = modeBadgeText,
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 9.5.sp,
+                                lineHeight = 12.sp,
+                                letterSpacing = 0.sp,
+                            ),
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
                     Text(
@@ -848,7 +911,15 @@ private fun DigitalPickupTokenCard(
                     )
                     Text(order.vendorName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
-                        "Paid ${formatRupees(order.paidPaise)} • +${order.chahCoinsEarned} ChahCoins",
+                        text = buildString {
+                            append("Paid ${formatRupees(order.paidPaise)}")
+                            if (order.instantDiscountPaise > 0) {
+                                append(" • Saved ${formatRupees(order.instantDiscountPaise)}")
+                            }
+                            if (order.chahCoinsEarned > 0) {
+                                append(" • +${order.chahCoinsEarned} ChahCoins")
+                            }
+                        },
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -861,7 +932,10 @@ private fun DigitalPickupTokenCard(
                 )
             }
 
-            if (order.items.isNotEmpty()) {
+            if (order.items.isNotEmpty() || order.instantDiscountPaise > 0) {
+                val totalDiscPaise = order.instantDiscountPaise.coerceIn(0, order.grossPaise)
+                val coinsDiscPaise = (order.chahCoinsRedeemed * 100).coerceIn(0, totalDiscPaise)
+                val promoDiscPaise = (totalDiscPaise - coinsDiscPaise).coerceAtLeast(0)
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
@@ -890,6 +964,42 @@ private fun DigitalPickupTokenCard(
                                     maxLines = 1,
                                     softWrap = false,
                                 )
+                            }
+                        }
+                        if (totalDiscPaise > 0) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                            if (promoDiscPaise > 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text("Instant / ChahPass Discount", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                                    Text("-${formatRupees(promoDiscPaise)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            if (order.chahCoinsRedeemed > 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text("ChahCoins Redeemed (${order.chahCoinsRedeemed})", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                                    Text("-${formatRupees(coinsDiscPaise)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary, fontWeight = FontWeight.Bold)
+                                }
+                            } else if (promoDiscPaise == 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text("Discount & Coins Applied", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                                    Text("-${formatRupees(totalDiscPaise)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("Final Paid", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                Text(formatRupees(order.paidPaise), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }

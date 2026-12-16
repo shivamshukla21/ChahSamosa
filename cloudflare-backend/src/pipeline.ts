@@ -443,31 +443,54 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         throw new AppHttpError(409, 'DUPLICATE_PAYMENT_PROOF', 'Payment Already Used', 'This Razorpay payment ID has already been applied to an order.');
       }
 
-      if (chahCoinsRedeemed > 0) {
+      // Align stored order final paid amount & discount/coin breakdown with the exact UPI/PG transaction value charged
+      const pendingCheckout = await ctx.env.DB.prepare(
+        `SELECT amount_paise, payload_json FROM pending_razorpay_checkouts WHERE razorpay_order_id = ? LIMIT 1`,
+      )
+        .bind(razorpayOrderId)
+        .first<{ amount_paise: number; payload_json: string | null }>()
+        .catch(() => null);
+      const chargedPaise = Number(pendingCheckout?.amount_paise ?? 0);
+      const grossPaise = Number(pricing.grossPaise ?? 0);
+      let effectiveCoinsRedeemed = chahCoinsRedeemed;
+
+      if (chargedPaise >= 100 && grossPaise > 0 && chargedPaise <= grossPaise) {
+        const reconciledDiscountPaise = Math.max(0, grossPaise - chargedPaise);
+        pricing.payableByCustomerPaise = chargedPaise;
+        pricing.instantDiscountPaise = reconciledDiscountPaise;
+        pricing.platformNetProfitPaise =
+          Number(pricing.commissionPaise ?? 0) -
+          reconciledDiscountPaise -
+          Number(pricing.rewardPoolPaise ?? 0) -
+          Number(pricing.gatewayFeePaise ?? 0);
+
+        if (effectiveCoinsRedeemed === 0 && reconciledDiscountPaise > 0 && pendingCheckout?.payload_json) {
+          try {
+            const savedIntent = JSON.parse(pendingCheckout.payload_json) as Record<string, unknown>;
+            const expectedCoins = Math.max(0, Math.floor(Number(savedIntent.expectedCoinsRedeemed ?? 0)));
+            const coinVal = Math.max(10, Number(ctx.rules.chahcoin_value_paise ?? '100'));
+            const wantRedeem = Boolean(ctx.payload.redeemChahCoins ?? savedIntent.redeemChahCoins);
+            if (wantRedeem && expectedCoins > 0) {
+              effectiveCoinsRedeemed = Math.min(expectedCoins, Math.floor(reconciledDiscountPaise / coinVal));
+              pricing.chahCoinsRedeemed = effectiveCoinsRedeemed;
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+      }
+
+      if (effectiveCoinsRedeemed > 0) {
         const coinRes = await ctx.env.DB.prepare(
           `UPDATE wallets SET chahcoins_balance = chahcoins_balance - ?, updated_at = ?
            WHERE user_id = ? AND chahcoins_balance >= ?`,
         )
-          .bind(chahCoinsRedeemed, now, ctx.userId, chahCoinsRedeemed)
+          .bind(effectiveCoinsRedeemed, now, ctx.userId, effectiveCoinsRedeemed)
           .run();
         if (!coinRes.meta.changes || coinRes.meta.changes === 0) {
           throw new AppHttpError(409, 'INSUFFICIENT_CHAHCOINS', 'ChahCoins Changed', 'Not enough ChahCoins available for redemption. Please retry.');
         }
-        ctx.state.chahCoinsDebited = chahCoinsRedeemed;
-      }
-
-      // Align stored order final paid amount with the exact UPI/PG transaction value charged
-      const pendingCheckout = await ctx.env.DB.prepare(
-        `SELECT amount_paise FROM pending_razorpay_checkouts WHERE razorpay_order_id = ? LIMIT 1`,
-      )
-        .bind(razorpayOrderId)
-        .first<{ amount_paise: number }>()
-        .catch(() => null);
-      const chargedPaise = Number(pendingCheckout?.amount_paise ?? 0);
-      const grossPaise = Number(pricing.grossPaise ?? 0);
-      if (chargedPaise >= 100 && grossPaise > 0 && chargedPaise <= grossPaise) {
-        pricing.payableByCustomerPaise = chargedPaise;
-        pricing.instantDiscountPaise = Math.max(0, grossPaise - chargedPaise);
+        ctx.state.chahCoinsDebited = effectiveCoinsRedeemed;
       }
 
       // Auto-capture Razorpay payment if still in 'authorized' state so instant refunds never fail with 400

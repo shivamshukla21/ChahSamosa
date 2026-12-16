@@ -190,7 +190,7 @@ fun CustomerProfileAndAiScreen(
                                 )
                                 Column {
                                     Text(
-                                        text = "ChahSamosa AI Assistant",
+                                        text = "Your Chahita AI Assistant",
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.Bold,
                                     )
@@ -266,7 +266,7 @@ fun CustomerProfileAndAiScreen(
                                             GoogleGeminiAnimatedStar(size = 14.dp)
                                         }
                                         Text(
-                                            text = if (msg.isUser) "You" else "ChahSamosa AI",
+                                            text = if (msg.isUser) "You" else "Chahita AI",
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.Bold,
                                             color = if (msg.isUser) MaterialTheme.colorScheme.primary else Color(0xFF1A73E8),

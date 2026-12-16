@@ -1787,12 +1787,19 @@ app.get('/api/v1/orders/me', authGuardMiddleware, async (c) => {
 
   const ordersRes = await c.env.DB.prepare(
     `SELECT o.*,
+            CASE
+              WHEN o.instant_discount_paise > 0 THEN o.instant_discount_paise
+              WHEN p.amount_paise BETWEEN 100 AND o.gross_paise THEN (o.gross_paise - p.amount_paise)
+              ELSE 0
+            END AS instant_discount_paise,
+            p.payload_json AS checkout_payload_json,
             v.name AS vendor_name,
             COALESCE(NULLIF(o.pickup_address, ''), v.address) AS vendor_address,
             COALESCE(NULLIF(o.pickup_lat, 0), v.lat) AS vendor_lat,
             COALESCE(NULLIF(o.pickup_lng, 0), v.lng) AS vendor_lng
      FROM orders o
      JOIN vendors v ON v.id = o.vendor_id
+     LEFT JOIN pending_razorpay_checkouts p ON p.razorpay_order_id = o.razorpay_order_id
      WHERE o.customer_id = ?
      ORDER BY o.created_at DESC LIMIT 30`,
   )
@@ -1820,10 +1827,29 @@ app.get('/api/v1/orders/me', authGuardMiddleware, async (c) => {
     }
   }
 
-  const orders = rawOrders.map((o) => ({
-    ...o,
-    items: itemsByOrder.get(String(o.id ?? '')) ?? [],
-  }));
+  const orders = rawOrders.map((o) => {
+    const gross = Number(o.gross_paise ?? 0);
+    const disc = Math.max(0, Math.min(gross, Number(o.instant_discount_paise ?? 0)));
+    let coinsRedeemed = Number(o.chahcoins_redeemed ?? 0);
+    if (coinsRedeemed === 0 && disc > 0 && typeof o.checkout_payload_json === 'string' && o.checkout_payload_json) {
+      try {
+        const saved = JSON.parse(o.checkout_payload_json) as Record<string, unknown>;
+        const expCoins = Math.max(0, Math.floor(Number(saved.expectedCoinsRedeemed ?? 0)));
+        if (expCoins > 0) {
+          coinsRedeemed = Math.min(expCoins, Math.floor(disc / 100));
+        }
+      } catch {
+        // ignore parse failure
+      }
+    }
+    const { checkout_payload_json: _ignore, ...cleanOrder } = o;
+    return {
+      ...cleanOrder,
+      instant_discount_paise: disc,
+      chahcoins_redeemed: coinsRedeemed,
+      items: itemsByOrder.get(String(o.id ?? '')) ?? [],
+    };
+  });
   return c.json({ orders });
 });
 
@@ -1834,8 +1860,18 @@ app.post('/api/v1/orders/:orderId/email-receipt', authGuardMiddleware, rateLimit
 
   const [order, itemsRes, userRow] = await Promise.all([
     c.env.DB.prepare(
-      `SELECT o.*, v.name AS vendor_name, COALESCE(NULLIF(o.pickup_address, ''), v.address) AS vendor_address
-       FROM orders o JOIN vendors v ON v.id = o.vendor_id
+      `SELECT o.*,
+              CASE
+                WHEN o.instant_discount_paise > 0 THEN o.instant_discount_paise
+                WHEN p.amount_paise BETWEEN 100 AND o.gross_paise THEN (o.gross_paise - p.amount_paise)
+                ELSE 0
+              END AS reconciled_discount_paise,
+              p.payload_json AS checkout_payload_json,
+              v.name AS vendor_name,
+              COALESCE(NULLIF(o.pickup_address, ''), v.address) AS vendor_address
+       FROM orders o
+       JOIN vendors v ON v.id = o.vendor_id
+       LEFT JOIN pending_razorpay_checkouts p ON p.razorpay_order_id = o.razorpay_order_id
        WHERE o.id = ? AND o.customer_id = ? LIMIT 1`,
     )
       .bind(orderId, auth.sub)
@@ -1859,8 +1895,25 @@ app.post('/api/v1/orders/:orderId/email-receipt', authGuardMiddleware, rateLimit
   }
 
   const gross = Number(order.gross_paise ?? 0);
-  const disc = Number(order.instant_discount_paise ?? 0);
+  const disc = Math.max(0, Math.min(gross, Number(order.reconciled_discount_paise ?? order.instant_discount_paise ?? 0)));
+  let coinsRedeemed = Number(order.chahcoins_redeemed ?? 0);
+  if (coinsRedeemed === 0 && disc > 0 && typeof order.checkout_payload_json === 'string' && order.checkout_payload_json) {
+    try {
+      const saved = JSON.parse(order.checkout_payload_json) as Record<string, unknown>;
+      const expCoins = Math.max(0, Math.floor(Number(saved.expectedCoinsRedeemed ?? 0)));
+      if (expCoins > 0) coinsRedeemed = Math.min(expCoins, Math.floor(disc / 100));
+    } catch {
+      // ignore
+    }
+  }
+  const coinsDiscPaise = Math.min(disc, coinsRedeemed * 100);
+  const promoDiscPaise = Math.max(0, disc - coinsDiscPaise);
   const paid = Math.max(0, gross - disc);
+  const discountRowsHtml = [
+    promoDiscPaise > 0 ? `Instant / ChahPass Discount: -₹${(promoDiscPaise / 100).toFixed(2)}<br/>` : '',
+    coinsRedeemed > 0 ? `ChahCoins Redeemed (${coinsRedeemed} coins): -₹${(coinsDiscPaise / 100).toFixed(2)}<br/>` : '',
+    disc > 0 && promoDiscPaise === 0 && coinsRedeemed === 0 ? `Total Discount Applied: -₹${(disc / 100).toFixed(2)}<br/>` : '',
+  ].join('');
   const linesHtml = (itemsRes.results ?? [])
     .map(
       (i) =>
@@ -1880,7 +1933,7 @@ app.post('/api/v1/orders/:orderId/email-receipt', authGuardMiddleware, rateLimit
              </table>
              <p style="font-size:14px;margin-top:12px">
                Subtotal: ₹${(gross / 100).toFixed(2)}<br/>
-               Total Savings (Discount + Coins): -₹${(disc / 100).toFixed(2)}<br/>
+               ${discountRowsHtml}
                <strong>Final Paid (${String(order.payment_method)}): ₹${(paid / 100).toFixed(2)}</strong><br/>
                Status: ${String(order.status)} • ChahCoins Earned: +${Number(order.chahcoins_earned ?? 0)}
              </p>
@@ -2129,11 +2182,17 @@ app.get('/api/v1/vendor/history', authGuardMiddleware, requireRole('VENDOR', 'OP
   const [dayOrdersRes, monthlyIncomeRes, lifetimeRes] = await Promise.all([
     c.env.DB.prepare(
       `SELECT o.id, o.token_code, o.status, o.payment_status, o.order_mode, o.gross_paise,
-              o.instant_discount_paise, o.commission_paise, o.gst_on_commission_paise,
+              CASE
+                WHEN o.instant_discount_paise > 0 THEN o.instant_discount_paise
+                WHEN p.amount_paise BETWEEN 100 AND o.gross_paise THEN (o.gross_paise - p.amount_paise)
+                ELSE 0
+              END AS instant_discount_paise,
+              o.commission_paise, o.gst_on_commission_paise,
               o.vendor_net_payable_paise, o.settlement_date, o.created_at,
               u.full_name AS customer_name
        FROM orders o
        JOIN users u ON u.id = o.customer_id
+       LEFT JOIN pending_razorpay_checkouts p ON p.razorpay_order_id = o.razorpay_order_id
        WHERE o.vendor_id = ? AND o.settlement_date = ?
        ORDER BY o.created_at DESC
        LIMIT 100`,

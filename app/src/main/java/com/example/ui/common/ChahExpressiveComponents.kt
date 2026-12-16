@@ -328,14 +328,14 @@ fun GeminiGlowPillInput(
     modifier: Modifier = Modifier,
 ) {
     val infinite = rememberInfiniteTransition(label = "gemini_pill_glow")
-    val angle by infinite.animateFloat(
+    val phase by infinite.animateFloat(
         initialValue = 0f,
-        targetValue = 360f,
+        targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (isSending) 1600 else 5400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
+            animation = tween(durationMillis = if (isSending) 1800 else 5200, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
         ),
-        label = "pill_glow_angle",
+        label = "pill_glow_phase",
     )
 
     val rainbowColors = listOf(
@@ -351,26 +351,29 @@ fun GeminiGlowPillInput(
         modifier = modifier
             .fillMaxWidth()
             .drawBehind {
-                val radiusPx = 28.dp.toPx()
-                // Soft outer ambient halo
-                rotate(degrees = angle, pivot = center) {
-                    drawRoundRect(
-                        brush = Brush.sweepGradient(
-                            colors = rainbowColors.map { it.copy(alpha = 0.28f) },
-                            center = center,
-                        ),
-                        cornerRadius = CornerRadius(radiusPx, radiusPx),
-                        style = Stroke(width = 7.dp.toPx()),
-                    )
-                    drawRoundRect(
-                        brush = Brush.sweepGradient(
-                            colors = rainbowColors,
-                            center = center,
-                        ),
-                        cornerRadius = CornerRadius(radiusPx, radiusPx),
-                        style = Stroke(width = 2.dp.toPx()),
-                    )
-                }
+                val radiusPx = 27.dp.toPx()
+                val shiftX = (phase - 0.5f) * size.width * 0.65f
+                val flowBrush = Brush.linearGradient(
+                    colors = rainbowColors,
+                    start = Offset(shiftX, 0f),
+                    end = Offset(size.width + shiftX, size.height),
+                )
+                val haloBrush = Brush.linearGradient(
+                    colors = rainbowColors.map { it.copy(alpha = 0.18f) },
+                    start = Offset(shiftX, 0f),
+                    end = Offset(size.width + shiftX, size.height),
+                )
+                // Upright stationary pill border + subtle halo (zero geometric rotation)
+                drawRoundRect(
+                    brush = haloBrush,
+                    cornerRadius = CornerRadius(radiusPx, radiusPx),
+                    style = Stroke(width = 4.dp.toPx()),
+                )
+                drawRoundRect(
+                    brush = flowBrush,
+                    cornerRadius = CornerRadius(radiusPx, radiusPx),
+                    style = Stroke(width = 1.8.dp.toPx()),
+                )
             }
             .padding(2.dp),
     ) {
@@ -651,7 +654,7 @@ fun RoleReferralProgramCard(
                 }
             }
 
-            // Clean Single-Line Header + Full-Width Code + Action Row (Zero Vertical Wrapping!)
+            // Clean 4-Row Referral Block: Label -> Valid till -> Full Code -> Copy & Share Buttons
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
                 shape = RoundedCornerShape(14.dp),
@@ -662,93 +665,91 @@ fun RoleReferralProgramCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    Text(
+                        text = "YOUR REFERRAL CODE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = validityLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = myCode.ifBlank { "Generating..." },
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 1.6.sp,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                    )
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text(
-                            text = "YOUR REFERRAL CODE",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = validityLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = myCode.ifBlank { "Generating..." },
-                            style = MaterialTheme.typography.titleLarge.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 1.2.sp,
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    if (myCode.isNotBlank()) {
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        cm?.setPrimaryClip(ClipData.newPlainText("ChahSamosa Referral", myCode))
-                                        AppToastBus.showSuccess("Copied $myCode!")
+                        OutlinedButton(
+                            onClick = {
+                                if (myCode.isNotBlank()) {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("ChahSamosa Referral", myCode))
+                                    AppToastBus.showSuccess("Copied $myCode!")
+                                }
+                            },
+                            enabled = myCode.isNotBlank(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .testTag("copy_referral_code_button"),
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy code", modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
+                        }
+                        Button(
+                            onClick = {
+                                if (myCode.isNotBlank()) {
+                                    val shareMsg = if (isVendor) {
+                                        "Order hot chai & samosa from my Tapri on ChahSamosa! Use my partner code $myCode within 30 days on your first ₹100+ order."
+                                    } else {
+                                        "Skip the tapri rush with ChahSamosa! Use my referral code $myCode within 30 days before your first ₹100+ order."
                                     }
-                                },
-                                enabled = myCode.isNotBlank(),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier.height(40.dp).testTag("copy_referral_code_button"),
-                            ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy code", modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Copy", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
-                            }
-                            Button(
-                                onClick = {
-                                    if (myCode.isNotBlank()) {
-                                        val shareMsg = if (isVendor) {
-                                            "Order hot chai & samosa from my Tapri on ChahSamosa! Use my partner code $myCode within 30 days on your first ₹100+ order."
-                                        } else {
-                                            "Skip the tapri rush with ChahSamosa! Use my referral code $myCode within 30 days before your first ₹100+ order."
-                                        }
-                                        val intent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, shareMsg)
-                                        }
-                                        context.startActivity(Intent.createChooser(intent, "Share ChahSamosa Referral Code"))
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, shareMsg)
                                     }
-                                },
-                                enabled = myCode.isNotBlank(),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                modifier = Modifier.height(40.dp).testTag("share_referral_code_button"),
-                            ) {
-                                Icon(Icons.Rounded.Share, contentDescription = "Share code", modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Share", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
-                            }
+                                    context.startActivity(Intent.createChooser(intent, "Share ChahSamosa Referral Code"))
+                                }
+                            },
+                            enabled = myCode.isNotBlank(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .testTag("share_referral_code_button"),
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = "Share code", modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Share", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
                         }
                     }
                 }
