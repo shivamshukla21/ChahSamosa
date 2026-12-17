@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Whatshot
@@ -114,7 +115,9 @@ import com.chahsamosa.domain.model.VendorDashboardData
 import com.chahsamosa.domain.model.formatRupees
 import com.chahsamosa.ui.common.AccountVerificationCard
 import com.chahsamosa.ui.common.ChahExpressiveScreenTransition
+import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
 import com.chahsamosa.ui.common.CollapsibleSectionCard
+import com.chahsamosa.ui.common.ConnectivityStatusBanner
 import com.chahsamosa.ui.common.DualVerificationBanner
 import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.common.LegalComplianceCard
@@ -160,6 +163,7 @@ fun VendorWorkspaceShell(
     var soundboxEnabled by rememberSaveable { mutableStateOf(true) }
     var soundboxLanguage by rememberSaveable { mutableStateOf(SoundboxLanguage.HINDI) }
     val state by vendorViewModel.uiState.collectAsStateWithLifecycle()
+    val isOnline by vendorViewModel.isOnline.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val soundbox = rememberVendorSoundboxController()
 
@@ -168,11 +172,18 @@ fun VendorWorkspaceShell(
     }
 
     LaunchedEffect(currentTab, state.dashboard?.vendor?.id) {
-        if (state.dashboard != null && currentTab == VendorTab.SETTLEMENTS) {
-            vendorViewModel.loadHistory(forceRefresh = false)
+        if (state.dashboard != null) {
+            when (currentTab) {
+                VendorTab.SETTLEMENTS -> vendorViewModel.ensureSettlementsLoaded()
+                VendorTab.HUB -> vendorViewModel.ensureHubLoaded()
+                VendorTab.QUEUE, VendorTab.BATCH -> Unit
+            }
         }
-        if (state.dashboard != null && currentTab == VendorTab.HUB) {
-            vendorViewModel.refreshReferrals(forceRefresh = false)
+    }
+
+    LaunchedEffect(Unit) {
+        vendorViewModel.reconnectEvents.collect {
+            vendorViewModel.refreshOnReconnect(currentTab.name)
         }
     }
 
@@ -313,6 +324,13 @@ fun VendorWorkspaceShell(
                         }
                     }
 
+                    ConnectivityStatusBanner(
+                        isOnline = isOnline,
+                        isSyncing = state.isReconnectingSync,
+                        hasCachedData = state.dashboard != null,
+                        onRetry = { vendorViewModel.refreshDashboard(forceRefresh = true) },
+                    )
+
                     if (!session.isDualVerified && state.dashboard != null) {
                         Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                             DualVerificationBanner(
@@ -330,9 +348,13 @@ fun VendorWorkspaceShell(
 
                     if (state.isLoading && state.dashboard == null) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator()
+                            ChahFoodFirstLoadAnimation(
+                                title = "Warming Up Your Tapri Counter",
+                                subtitle = "Loading live orders, stock & menu...",
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
-                    } else if (state.dashboard == null) {
+                    } else if (state.dashboard == null && state.error?.code == "VENDOR_PROFILE_NOT_FOUND") {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -375,6 +397,33 @@ fun VendorWorkspaceShell(
                                         acceptsPreorders = acceptsPreorders,
                                     )
                                 },
+                            )
+                            OutlinedButton(
+                                onClick = onLogout,
+                                modifier = Modifier.fillMaxWidth().height(48.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Sign Out")
+                            }
+                        }
+                    } else if (state.dashboard == null) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            EmptyStateCard(
+                                title = if (!isOnline) "You're Offline" else "Unable to Load Tapri Counter",
+                                subtitle = if (!isOnline) {
+                                    "No saved tapri snapshot found yet on this device. Connect to internet and tap Retry to sync your counter."
+                                } else {
+                                    state.error?.detail ?: "Tap Retry below to reload your Tapri Counter dashboard."
+                                },
+                                actionLabel = "Retry",
+                                onAction = { vendorViewModel.refreshDashboard(forceRefresh = true) },
                             )
                             OutlinedButton(
                                 onClick = onLogout,

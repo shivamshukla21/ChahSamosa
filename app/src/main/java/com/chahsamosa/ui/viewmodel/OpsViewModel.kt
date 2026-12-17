@@ -12,9 +12,11 @@ import com.chahsamosa.domain.model.PipelineTrigger
 import com.chahsamosa.domain.model.PlatformRuleItem
 import com.chahsamosa.domain.model.TriggerExecutionTrace
 import com.chahsamosa.domain.model.VendorBypassAlert
+import com.chahsamosa.ui.common.AppToastBus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,6 +38,7 @@ data class OpsUiState(
     val isEodBusy: Boolean = false,
     val bannerMessage: String? = null,
     val error: ApiResult.Error? = null,
+    val isReconnectingSync: Boolean = false,
 ) {
     val activeTrigger: PipelineTrigger?
         get() = triggers.firstOrNull { it.triggerCode == selectedTriggerCode }
@@ -51,15 +54,182 @@ class OpsViewModel(
     private val _uiState = MutableStateFlow(OpsUiState())
     val uiState: StateFlow<OpsUiState> = _uiState.asStateFlow()
 
+    val isOnline: StateFlow<Boolean> = repository.isOnlineFlow
+    val reconnectEvents = repository.reconnectEvents
+
     private var refreshJob: Job? = null
+    private var tabJob: Job? = null
     private var fetchedUserId: String = ""
+    private var cacheHydratedUserId: String = ""
     private var lastFetchedAtMs: Long = 0L
+    private var pipelinesFetchedAtMs: Long = 0L
+    private var eodFetchedAtMs: Long = 0L
+    private var rulesFetchedAtMs: Long = 0L
+    private var tracesFetchedAtMs: Long = 0L
+
+    fun bindAndLoadTab(tabName: String, userId: String) {
+        viewModelScope.launch {
+            if (userId != cacheHydratedUserId) {
+                cacheHydratedUserId = userId
+                val cachedPipe = repository.loadCachedOpsPipelines()
+                val cachedRules = repository.loadCachedOpsRules()
+                val cachedBypass = repository.loadCachedOpsBypassAlerts()
+                val cachedTraces = repository.loadCachedOpsTraces(_uiState.value.traceFilter)
+                val cachedEod = repository.loadCachedOpsEod()
+                _uiState.update { state ->
+                    val nextTriggers = if (state.triggers.isEmpty() && cachedPipe != null) sortOpsTriggers(cachedPipe.first) else state.triggers
+                    val nextSelected = if (nextTriggers.any { it.triggerCode == state.selectedTriggerCode }) {
+                        state.selectedTriggerCode
+                    } else {
+                        nextTriggers.firstOrNull()?.triggerCode ?: state.selectedTriggerCode
+                    }
+                    state.copy(
+                        triggers = nextTriggers,
+                        allSteps = if (state.allSteps.isEmpty() && cachedPipe != null) cachedPipe.second else state.allSteps,
+                        selectedTriggerCode = nextSelected,
+                        rules = if (state.rules.isEmpty() && cachedRules != null) cachedRules else state.rules,
+                        bypassAlerts = if (state.bypassAlerts.isEmpty() && cachedBypass != null) cachedBypass else state.bypassAlerts,
+                        tracesSummary24h = if (state.traces.isEmpty() && cachedTraces != null) cachedTraces.summary24h else state.tracesSummary24h,
+                        traces = if (state.traces.isEmpty() && cachedTraces != null) cachedTraces.traces else state.traces,
+                        eodDashboard = if (state.eodDashboard.pendingVendors.isEmpty() && cachedEod != null) cachedEod else state.eodDashboard,
+                    )
+                }
+            }
+            refreshTab(tabName = tabName, forceRefresh = false, userId = userId)
+        }
+    }
+
+    fun refreshTab(tabName: String, forceRefresh: Boolean = true, userId: String? = null) {
+        val now = System.currentTimeMillis()
+        val sameUser = userId == null || userId == fetchedUserId
+        if (!forceRefresh && sameUser) {
+            val isTabFresh = when (tabName) {
+                "PIPELINES" -> _uiState.value.triggers.isNotEmpty() && (now - pipelinesFetchedAtMs) < OPS_TTL_MS
+                "EOD" -> _uiState.value.eodDashboard.vendors.isNotEmpty() && (now - eodFetchedAtMs) < OPS_TTL_MS
+                "RULES" -> _uiState.value.rules.isNotEmpty() && (now - rulesFetchedAtMs) < OPS_TTL_MS
+                "TRACES" -> (now - tracesFetchedAtMs) < OPS_TTL_MS && tracesFetchedAtMs > 0L
+                else -> _uiState.value.triggers.isNotEmpty() && (now - pipelinesFetchedAtMs) < OPS_TTL_MS
+            }
+            if (isTabFresh) return
+        }
+        if (!repository.isOnlineNow()) {
+            if (forceRefresh) AppToastBus.showError("No internet connection — showing saved console.")
+            return
+        }
+        if (tabJob?.isActive == true && !forceRefresh) return
+        tabJob?.cancel()
+        val activeFilter = _uiState.value.traceFilter
+        tabJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            when (tabName) {
+                "PIPELINES", "PROFILE" -> {
+                    when (val pipeRes = repository.fetchOpsPipelines()) {
+                        is ApiResult.Success -> {
+                            if (userId != null) fetchedUserId = userId
+                            pipelinesFetchedAtMs = System.currentTimeMillis()
+                            _uiState.update { state ->
+                                val nextTriggers = sortOpsTriggers(pipeRes.data.first)
+                                val resolvedSelected = if (nextTriggers.any { it.triggerCode == state.selectedTriggerCode }) {
+                                    state.selectedTriggerCode
+                                } else {
+                                    nextTriggers.firstOrNull()?.triggerCode ?: "TRG_EOD_SETTLEMENT"
+                                }
+                                state.copy(
+                                    isLoading = false,
+                                    triggers = nextTriggers,
+                                    allSteps = pipeRes.data.second,
+                                    selectedTriggerCode = resolvedSelected,
+                                    error = null,
+                                )
+                            }
+                        }
+                        is ApiResult.Error -> _uiState.update { state ->
+                            val suppress = state.triggers.isNotEmpty() && pipeRes.code == "NETWORK_UNREACHABLE"
+                            state.copy(isLoading = false, error = if (suppress) null else pipeRes)
+                        }
+                    }
+                }
+                "EOD" -> {
+                    when (val eodRes = repository.fetchOpsEodDashboard()) {
+                        is ApiResult.Success -> {
+                            if (userId != null) fetchedUserId = userId
+                            eodFetchedAtMs = System.currentTimeMillis()
+                            _uiState.update { it.copy(isLoading = false, eodDashboard = eodRes.data, error = null) }
+                        }
+                        is ApiResult.Error -> _uiState.update { state ->
+                            val suppress = state.eodDashboard.vendors.isNotEmpty() && eodRes.code == "NETWORK_UNREACHABLE"
+                            state.copy(isLoading = false, error = if (suppress) null else eodRes)
+                        }
+                    }
+                }
+                "RULES" -> {
+                    coroutineScope {
+                        val rulesDef = async { repository.fetchOpsRules() }
+                        val bypassDef = async { repository.fetchOpsBypassAlerts() }
+                        val rulesRes = rulesDef.await()
+                        val bypassRes = bypassDef.await()
+                        if (rulesRes is ApiResult.Success) {
+                            if (userId != null) fetchedUserId = userId
+                            rulesFetchedAtMs = System.currentTimeMillis()
+                        }
+                        _uiState.update { state ->
+                            state.copy(
+                                isLoading = false,
+                                rules = if (rulesRes is ApiResult.Success) rulesRes.data else state.rules,
+                                bypassAlerts = if (bypassRes is ApiResult.Success) bypassRes.data else state.bypassAlerts,
+                                error = if (rulesRes is ApiResult.Error && state.rules.isEmpty()) rulesRes else null,
+                            )
+                        }
+                    }
+                }
+                "TRACES" -> {
+                    coroutineScope {
+                        val traceDef = async { repository.fetchOpsTraces(severity = activeFilter) }
+                        val eodDef = async { repository.fetchOpsEodDashboard() }
+                        val traceRes = traceDef.await()
+                        val eodRes = eodDef.await()
+                        if (traceRes is ApiResult.Success) {
+                            if (userId != null) fetchedUserId = userId
+                            tracesFetchedAtMs = System.currentTimeMillis()
+                        }
+                        _uiState.update { state ->
+                            state.copy(
+                                isLoading = false,
+                                tracesSummary24h = if (traceRes is ApiResult.Success) traceRes.data.summary24h else state.tracesSummary24h,
+                                traces = if (traceRes is ApiResult.Success) traceRes.data.traces else state.traces,
+                                eodDashboard = if (eodRes is ApiResult.Success) eodRes.data else state.eodDashboard,
+                                error = if (traceRes is ApiResult.Error && state.traces.isEmpty()) traceRes else null,
+                            )
+                        }
+                    }
+                }
+                else -> refreshAll(forceRefresh = forceRefresh, userId = userId)
+            }
+        }
+    }
+
+    fun refreshOnReconnect(tabName: String) {
+        if (!repository.isOnlineNow()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isReconnectingSync = true) }
+            try {
+                refreshTab(tabName = tabName, forceRefresh = true)
+                delay(850L)
+            } finally {
+                _uiState.update { it.copy(isReconnectingSync = false) }
+            }
+        }
+    }
 
     fun refreshAll(forceRefresh: Boolean = true, userId: String? = null) {
         val now = System.currentTimeMillis()
         val sameUser = userId == null || userId == fetchedUserId
         val hasCached = _uiState.value.triggers.isNotEmpty() || _uiState.value.rules.isNotEmpty()
         if (!forceRefresh && sameUser && hasCached && (now - lastFetchedAtMs) < OPS_TTL_MS) {
+            return
+        }
+        if (!repository.isOnlineNow()) {
+            if (forceRefresh) AppToastBus.showError("No internet connection — showing saved console.")
             return
         }
         if (refreshJob?.isActive == true && !forceRefresh) return
@@ -80,10 +250,15 @@ class OpsViewModel(
                 val bypassRes = bypassDeferred.await()
                 val eodRes = eodDeferred.await()
 
+                val fetchedNow = System.currentTimeMillis()
                 if (pipeRes is ApiResult.Success) {
                     if (userId != null) fetchedUserId = userId
-                    lastFetchedAtMs = System.currentTimeMillis()
+                    lastFetchedAtMs = fetchedNow
+                    pipelinesFetchedAtMs = fetchedNow
                 }
+                if (eodRes is ApiResult.Success) eodFetchedAtMs = fetchedNow
+                if (rulesRes is ApiResult.Success) rulesFetchedAtMs = fetchedNow
+                if (traceRes is ApiResult.Success) tracesFetchedAtMs = fetchedNow
 
                 _uiState.update { state ->
                     val nextTriggers = if (pipeRes is ApiResult.Success) {
@@ -103,7 +278,7 @@ class OpsViewModel(
                         triggers = nextTriggers,
                         allSteps = if (pipeRes is ApiResult.Success) pipeRes.data.second else state.allSteps,
                         selectedTriggerCode = resolvedSelected,
-                        error = if (pipeRes is ApiResult.Error) pipeRes else null,
+                        error = if (pipeRes is ApiResult.Error && nextTriggers.isEmpty()) pipeRes else null,
                         rules = if (rulesRes is ApiResult.Success) rulesRes.data else state.rules,
                         tracesSummary24h = if (traceRes is ApiResult.Success) traceRes.data.summary24h else state.tracesSummary24h,
                         traces = if (traceRes is ApiResult.Success) traceRes.data.traces else state.traces,
@@ -117,8 +292,14 @@ class OpsViewModel(
 
     fun clearSessionState() {
         refreshJob?.cancel()
+        tabJob?.cancel()
         fetchedUserId = ""
+        cacheHydratedUserId = ""
         lastFetchedAtMs = 0L
+        pipelinesFetchedAtMs = 0L
+        eodFetchedAtMs = 0L
+        rulesFetchedAtMs = 0L
+        tracesFetchedAtMs = 0L
         _uiState.value = OpsUiState()
     }
 

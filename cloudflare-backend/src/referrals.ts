@@ -24,13 +24,21 @@ export async function ensureUserReferralCode(
   userId: string,
   primaryRole: AppRole | string,
 ): Promise<string> {
+  const normalizedRole = String(primaryRole || 'CUSTOMER').toUpperCase() === 'VENDOR' ? 'VENDOR' : 'CUSTOMER';
+  const kvKey = `refcode:${userId}:${normalizedRole}`;
+  const cachedCode = await env.CACHE_KV.get(kvKey).catch(() => null);
+  if (cachedCode) {
+    return cachedCode;
+  }
+
   const row = await env.DB.prepare(`SELECT referral_code, primary_role FROM users WHERE id = ? LIMIT 1`)
     .bind(userId)
     .first<{ referral_code: string | null; primary_role: string }>();
 
-  const effectiveRole = String(row?.primary_role || primaryRole || 'CUSTOMER').toUpperCase();
+  const effectiveRole = String(row?.primary_role || normalizedRole).toUpperCase();
   const expectedPrefix = effectiveRole === 'VENDOR' ? 'RFVND' : 'RFUSR';
   if (row?.referral_code && row.referral_code.startsWith(expectedPrefix)) {
+    await env.CACHE_KV.put(kvKey, row.referral_code, { expirationTtl: 86400 }).catch(() => null);
     return row.referral_code;
   }
 
@@ -40,6 +48,7 @@ export async function ensureUserReferralCode(
       await env.DB.prepare(`UPDATE users SET referral_code = ?, updated_at = ? WHERE id = ?`)
         .bind(candidate, Date.now(), userId)
         .run();
+      await env.CACHE_KV.put(kvKey, candidate, { expirationTtl: 86400 }).catch(() => null);
       return candidate;
     } catch {
       // Unique collision retry
@@ -50,6 +59,7 @@ export async function ensureUserReferralCode(
     .bind(fallback, Date.now(), userId)
     .run()
     .catch(() => null);
+  await env.CACHE_KV.put(kvKey, fallback, { expirationTtl: 86400 }).catch(() => null);
   return fallback;
 }
 
@@ -474,7 +484,7 @@ export async function getReferralOverviewForUser(
   const customerMaxCoins = Number(rules.customer_referral_max_coins ?? '20');
   const now = Date.now();
 
-  const [me, existingOrder, referredCountRow, rewardsRes] = await Promise.all([
+  const [me, referredCountRow, rewardsRes] = await Promise.all([
     env.DB.prepare(
       `SELECT created_at, referred_by_code, referred_by_role, referral_reward_settled FROM users WHERE id = ? LIMIT 1`,
     )
@@ -485,9 +495,6 @@ export async function getReferralOverviewForUser(
         referred_by_role: string | null;
         referral_reward_settled: number;
       }>(),
-    env.DB.prepare(`SELECT id FROM orders WHERE customer_id = ? AND status != 'CANCELLED' LIMIT 1`)
-      .bind(userId)
-      .first<{ id: string }>(),
     env.DB.prepare(`SELECT COUNT(*) AS cnt FROM users WHERE referred_by_user_id = ?`)
       .bind(userId)
       .first<{ cnt: number }>(),
@@ -507,11 +514,16 @@ export async function getReferralOverviewForUser(
   const createdAt = Number(me?.created_at ?? now);
   const expiresAt = createdAt + windowDays * 24 * 60 * 60 * 1000;
   const myCodeExpiresAt = createdAt + codeValidityDays * 24 * 60 * 60 * 1000;
-  const canApplyCode =
+  const stillPotentiallyEligible =
     !me?.referred_by_code &&
     Number(me?.referral_reward_settled ?? 0) === 0 &&
-    now <= expiresAt &&
-    !existingOrder;
+    now <= expiresAt;
+  const existingOrder = stillPotentiallyEligible
+    ? await env.DB.prepare(`SELECT id FROM orders WHERE customer_id = ? AND status != 'CANCELLED' LIMIT 1`)
+        .bind(userId)
+        .first<{ id: string }>()
+    : null;
+  const canApplyCode = stillPotentiallyEligible && !existingOrder;
 
   const rewards = (rewardsRes.results ?? []) as Array<Record<string, unknown>>;
   const totalCashbackPaise = rewards.reduce((sum, r) => sum + Number(r.cashback_paise ?? 0), 0);

@@ -6,10 +6,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -18,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -26,6 +29,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -44,6 +48,7 @@ import com.chahsamosa.domain.model.MenuItem
 import com.chahsamosa.domain.model.VendorHistoryData
 import com.chahsamosa.domain.model.VendorHistoryOrder
 import com.chahsamosa.domain.model.formatRupees
+import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
 import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.common.RotatingRefreshIconButton
 import com.chahsamosa.ui.theme.CurrencyMonoStyle
@@ -194,9 +199,11 @@ fun VendorDailyTransactionsSection(
             }
 
             if (isLoading && historyData == null) {
-                Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
-                }
+                ChahFoodFirstLoadAnimation(
+                    title = "Loading Settlement Ledger",
+                    subtitle = "Fetching daily orders & net payouts",
+                    modifier = Modifier.fillMaxWidth(),
+                )
             } else if (!errorMessage.isNullOrBlank()) {
                 Text(errorMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             } else if (historyData != null) {

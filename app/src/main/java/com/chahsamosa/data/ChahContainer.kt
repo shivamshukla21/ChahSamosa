@@ -25,6 +25,7 @@ class ChahContainer private constructor(context: Context) {
         .build()
 
     val sessionDataStore: SessionDataStore = SessionDataStore(appContext)
+    val networkMonitor: NetworkStatusMonitor = NetworkStatusMonitor(appContext)
     private val database: ChahSamosaDatabase = ChahSamosaDatabase.getInstance(appContext)
 
     private val normalizedBaseUrl: String = run {
@@ -57,6 +58,7 @@ class ChahContainer private constructor(context: Context) {
                     sessionDataStore.clearSession()
                     database.chahCacheDao().clearAllCachedOrders()
                     database.chahCacheDao().clearAllCachedWallets()
+                    database.chahCacheDao().clearAllSnapshots()
                 },
             ),
         )
@@ -77,6 +79,7 @@ class ChahContainer private constructor(context: Context) {
         sessionStore = sessionDataStore,
         moshi = moshi,
         webSocketClient = wsClient,
+        networkMonitor = networkMonitor,
     )
 
     companion object {

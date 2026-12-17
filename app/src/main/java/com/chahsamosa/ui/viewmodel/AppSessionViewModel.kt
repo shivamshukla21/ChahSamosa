@@ -60,6 +60,15 @@ class AppSessionViewModel(
     val configuredBaseUrl: String get() = repository.configuredBaseUrl
     val isGoogleSignInConfigured: Boolean get() = repository.isGoogleSignInConfigured
     val googleWebClientId: String get() = repository.googleWebClientId
+    val isOnline: StateFlow<Boolean> = repository.isOnlineFlow
+    val reconnectEvents = repository.reconnectEvents
+
+    private val _showSplash = MutableStateFlow(true)
+    val showSplash: StateFlow<Boolean> = _showSplash.asStateFlow()
+
+    fun dismissSplash() {
+        _showSplash.value = false
+    }
 
     private val _uiState = MutableStateFlow(AppSessionUiState())
     val uiState: StateFlow<AppSessionUiState> = _uiState.asStateFlow()
@@ -106,6 +115,7 @@ class AppSessionViewModel(
 
     fun refreshAccountProfile(forceRefresh: Boolean = false) {
         val userId = session.value?.userId ?: return
+        if (!repository.isOnlineNow()) return
         val now = System.currentTimeMillis()
         if (!forceRefresh && profileFetchedUserId == userId && (now - profileFetchedAtMs) < PROFILE_TTL_MS) {
             return

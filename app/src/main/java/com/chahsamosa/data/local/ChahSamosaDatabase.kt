@@ -86,6 +86,14 @@ data class CachedWalletEntity(
     val cachedAt: Long,
 )
 
+@Entity(tableName = "cached_snapshots")
+data class CachedSnapshotEntity(
+    @PrimaryKey val cacheKey: String,
+    val userId: String,
+    val jsonPayload: String,
+    val updatedAt: Long,
+)
+
 @Dao
 interface ChahCacheDao {
     @Query("SELECT * FROM cached_vendors WHERE zoneId = :zoneId ORDER BY isSponsored DESC, rating DESC")
@@ -109,6 +117,15 @@ interface ChahCacheDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertWallet(wallet: CachedWalletEntity)
 
+    @Query("SELECT * FROM cached_snapshots WHERE cacheKey = :cacheKey LIMIT 1")
+    suspend fun getSnapshot(cacheKey: String): CachedSnapshotEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSnapshot(snapshot: CachedSnapshotEntity)
+
+    @Query("DELETE FROM cached_snapshots")
+    suspend fun clearAllSnapshots()
+
     // Multi-user device hygiene: wipe all personal cached records on logout or account switch
     @Query("DELETE FROM cached_orders")
     suspend fun clearAllCachedOrders()
@@ -118,8 +135,13 @@ interface ChahCacheDao {
 }
 
 @Database(
-    entities = [CachedVendorEntity::class, CachedOrderEntity::class, CachedWalletEntity::class],
-    version = 6,
+    entities = [
+        CachedVendorEntity::class,
+        CachedOrderEntity::class,
+        CachedWalletEntity::class,
+        CachedSnapshotEntity::class,
+    ],
+    version = 7,
     exportSchema = false,
 )
 abstract class ChahSamosaDatabase : RoomDatabase() {

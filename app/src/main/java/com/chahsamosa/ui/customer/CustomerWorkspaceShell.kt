@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -16,7 +17,9 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CardMembership
@@ -45,6 +48,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -62,7 +66,9 @@ import com.chahsamosa.domain.model.AppRole
 import com.chahsamosa.domain.model.BootstrapConfig
 import com.chahsamosa.domain.model.TapriVendor
 import com.chahsamosa.domain.model.UserSessionProfile
+import com.chahsamosa.ui.common.ChahDiscountCelebrationOverlay
 import com.chahsamosa.ui.common.ChahExpressiveScreenTransition
+import com.chahsamosa.ui.common.ConnectivityStatusBanner
 import com.chahsamosa.ui.viewmodel.AppSessionUiState
 import com.chahsamosa.ui.viewmodel.CustomerViewModel
 
@@ -107,6 +113,7 @@ fun CustomerWorkspaceShell(
     val lifecycleOwner = LocalLifecycleOwner.current
     var currentTab by rememberSaveable { mutableStateOf(CustomerTab.DISCOVER) }
     val state by customerViewModel.uiState.collectAsStateWithLifecycle()
+    val isOnline by customerViewModel.isOnline.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val discoverListState = rememberLazyListState()
     var lastOpenedVendor by remember { mutableStateOf<TapriVendor?>(null) }
@@ -122,9 +129,19 @@ fun CustomerWorkspaceShell(
         customerViewModel.syncPricingRules(bootstrap)
     }
 
+    // Lazy on-demand tab loading: only fetch tab data when first visited (or via explicit refresh)
     LaunchedEffect(currentTab) {
-        if (currentTab == CustomerTab.WALLET) {
-            customerViewModel.refreshReferrals(forceRefresh = false)
+        when (currentTab) {
+            CustomerTab.TOKENS -> customerViewModel.ensureTokensTabLoaded()
+            CustomerTab.WALLET -> customerViewModel.ensureWalletTabLoaded(selectedZoneId)
+            CustomerTab.DISCOVER, CustomerTab.PROFILE -> Unit
+        }
+    }
+
+    // Auto-refresh active screen/tab smoothly as soon as internet reconnects
+    LaunchedEffect(Unit) {
+        customerViewModel.reconnectEvents.collect {
+            customerViewModel.refreshActiveTabOnReconnect(currentTab.name, selectedZoneId)
         }
     }
 
@@ -378,8 +395,47 @@ fun CustomerWorkspaceShell(
                             )
                         }
                     }
+
+                    val hasCachedTab = when {
+                        state.activeVendor != null -> state.menuItems.isNotEmpty()
+                        currentTab == CustomerTab.DISCOVER -> state.vendors.isNotEmpty()
+                        currentTab == CustomerTab.TOKENS -> state.orders.isNotEmpty()
+                        currentTab == CustomerTab.WALLET -> state.walletLedger.isNotEmpty() || state.topCustomers.isNotEmpty() || state.referralOverview != null
+                        else -> true
+                    }
+                    ConnectivityStatusBanner(
+                        isOnline = isOnline,
+                        isSyncing = state.isReconnectingSync,
+                        hasCachedData = hasCachedTab,
+                        onRetry = {
+                            when {
+                                state.activeVendor != null -> state.activeVendor?.let {
+                                    customerViewModel.openVendorMenu(it.id, state.orderMode)
+                                }
+                                currentTab == CustomerTab.DISCOVER -> customerViewModel.refreshDiscovery(selectedZoneId, forceRefresh = true)
+                                currentTab == CustomerTab.TOKENS -> customerViewModel.refreshOrders(forceRefresh = true)
+                                currentTab == CustomerTab.WALLET -> {
+                                    customerViewModel.refreshWallet(forceRefresh = true)
+                                    customerViewModel.refreshLeaderboard(selectedZoneId, forceRefresh = true)
+                                    customerViewModel.refreshReferrals(forceRefresh = true)
+                                }
+                                else -> customerViewModel.refreshActiveTabOnReconnect(currentTab.name, selectedZoneId)
+                            }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(top = 4.dp),
+                    )
                 }
             }
         }
+
+        ChahDiscountCelebrationOverlay(
+            celebration = state.discountCelebration,
+            onDismiss = customerViewModel::dismissDiscountCelebration,
+            modifier = Modifier.fillMaxSize(),
+        )
     }
 }

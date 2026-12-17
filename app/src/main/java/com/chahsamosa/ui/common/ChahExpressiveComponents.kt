@@ -5,8 +5,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -20,6 +22,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -37,6 +40,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -66,10 +70,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -868,6 +874,193 @@ fun RoleReferralProgramCard(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+data class DiscountCelebrationData(
+    val id: Long = System.nanoTime(),
+    val headline: String,
+    val subtitle: String,
+    val badgeSymbol: String = "%",
+)
+
+/**
+ * Celebratory notched-% coupon + confetti burst overlay when ChahCoins, Referral Code,
+ * ChahPass, or combo instant discounts unlock/apply. Original ChahSamosa saffron-terracotta design.
+ */
+@Composable
+fun ChahDiscountCelebrationOverlay(
+    celebration: DiscountCelebrationData?,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LaunchedEffect(celebration?.id) {
+        if (celebration != null) {
+            delay(2300L)
+            onDismiss()
+        }
+    }
+
+    AnimatedVisibility(
+        visible = celebration != null,
+        enter = fadeIn(tween(180)) + scaleIn(
+            initialScale = 0.82f,
+            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
+        ),
+        exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.92f, animationSpec = tween(180)),
+        modifier = modifier,
+    ) {
+        val current = celebration ?: return@AnimatedVisibility
+        val confettiProgress = remember(current.id) { Animatable(0f) }
+        val ticketTilt = remember(current.id) { Animatable(-14f) }
+
+        LaunchedEffect(current.id) {
+            confettiProgress.snapTo(0f)
+            confettiProgress.animateTo(1f, tween(durationMillis = 1900, easing = FastOutSlowInEasing))
+        }
+        LaunchedEffect(current.id) {
+            ticketTilt.snapTo(-18f)
+            ticketTilt.animateTo(
+                targetValue = -6f,
+                animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+            )
+        }
+
+        val confettiSpecs = remember {
+            listOf(
+                Triple(0.14f, 0.12f, Color(0xFFFFB74D)),
+                Triple(0.26f, 0.08f, Color(0xFFD84315)),
+                Triple(0.40f, 0.10f, Color(0xFF43A047)),
+                Triple(0.55f, 0.07f, Color(0xFF42A5F5)),
+                Triple(0.70f, 0.11f, Color(0xFFAB47BC)),
+                Triple(0.84f, 0.09f, Color(0xFFFF7043)),
+                Triple(0.20f, 0.24f, Color(0xFF26A69A)),
+                Triple(0.35f, 0.20f, Color(0xFFFFCA28)),
+                Triple(0.64f, 0.22f, Color(0xFFEC407A)),
+                Triple(0.78f, 0.19f, Color(0xFF66BB6A)),
+                Triple(0.12f, 0.34f, Color(0xFF5C6BC0)),
+                Triple(0.88f, 0.32f, Color(0xFFFFA726)),
+                Triple(0.48f, 0.18f, Color(0xFFD84315)),
+                Triple(0.30f, 0.38f, Color(0xFF29B6F6)),
+                Triple(0.72f, 0.36f, Color(0xFFFFCA28)),
+            )
+        }
+
+        val interactionSource = remember { MutableInteractionSource() }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.42f))
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    onClick = onDismiss,
+                )
+                .testTag("discount_celebration_overlay"),
+            contentAlignment = Alignment.Center,
+        ) {
+            // Falling celebratory confetti ribbons
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val p = confettiProgress.value
+                val fade = if (p < 0.75f) 1f else ((1f - p) / 0.25f).coerceIn(0f, 1f)
+                confettiSpecs.forEachIndexed { idx, (rx, startYFrac, col) ->
+                    val driftX = sin(p * 7f + idx) * 24.dp.toPx()
+                    val yPos = (startYFrac * size.height * 0.45f) + (p * size.height * (0.42f + (idx % 3) * 0.08f))
+                    val xPos = (rx * size.width) + driftX
+                    rotate(degrees = p * (220f + idx * 32f), pivot = Offset(xPos, yPos)) {
+                        drawRoundRect(
+                            color = col.copy(alpha = 0.92f * fade),
+                            topLeft = Offset(xPos - 5.dp.toPx(), yPos - 3.dp.toPx()),
+                            size = androidx.compose.ui.geometry.Size(10.dp.toPx(), 6.dp.toPx()),
+                            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(26.dp),
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 14.dp,
+                border = BorderStroke(1.5.dp, Color(0xFFFFB74D).copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .padding(horizontal = 28.dp)
+                    .fillMaxWidth()
+                    .clickable(enabled = false) {},
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 26.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    // Tilted scalloped voucher badge drawn cleanly on GPU Canvas
+                    Box(
+                        modifier = Modifier
+                            .size(width = 112.dp, height = 74.dp)
+                            .graphicsLayer { rotationZ = ticketTilt.value },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val w = size.width
+                            val h = size.height
+                            val notchR = h * 0.17f
+                            val ticketPath = Path().apply {
+                                moveTo(10.dp.toPx(), 0f)
+                                lineTo(w - 10.dp.toPx(), 0f)
+                                lineTo(w, 10.dp.toPx())
+                                lineTo(w, h / 2f - notchR)
+                                lineTo(w - notchR * 0.72f, h / 2f)
+                                lineTo(w, h / 2f + notchR)
+                                lineTo(w, h - 10.dp.toPx())
+                                lineTo(w - 10.dp.toPx(), h)
+                                lineTo(10.dp.toPx(), h)
+                                lineTo(0f, h - 10.dp.toPx())
+                                lineTo(0f, h / 2f + notchR)
+                                lineTo(notchR * 0.72f, h / 2f)
+                                lineTo(0f, h / 2f - notchR)
+                                lineTo(0f, 10.dp.toPx())
+                                close()
+                            }
+                            drawPath(
+                                path = ticketPath,
+                                brush = Brush.linearGradient(
+                                    colors = listOf(Color(0xFFE65100), Color(0xFFD84315), Color(0xFFFF8F00)),
+                                ),
+                            )
+                            // Dashed perforated seam line
+                            val seamX = w * 0.28f
+                            drawLine(
+                                color = Color.White.copy(alpha = 0.55f),
+                                start = Offset(seamX, 8.dp.toPx()),
+                                end = Offset(seamX, h - 8.dp.toPx()),
+                                strokeWidth = 1.6.dp.toPx(),
+                                pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(8f, 6f)),
+                            )
+                        }
+                        Text(
+                            text = current.badgeSymbol,
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White,
+                            modifier = Modifier.padding(start = 18.dp),
+                        )
+                    }
+
+                    Text(
+                        text = current.headline,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = current.subtitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
         }

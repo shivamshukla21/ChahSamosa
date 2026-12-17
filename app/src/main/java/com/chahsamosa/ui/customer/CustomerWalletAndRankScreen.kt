@@ -45,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.chahsamosa.R
 import com.chahsamosa.domain.model.formatRupees
+import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
 import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.common.ProblemErrorCard
 import com.chahsamosa.ui.common.RoleReferralProgramCard
@@ -103,6 +104,20 @@ fun CustomerWalletAndRankScreen(
         if (state.walletError != null) {
             item { ProblemErrorCard(error = state.walletError, onRetry = onRefresh) }
         }
+
+        val isInitialUnloadedWallet = state.walletLoading &&
+            state.walletLedger.isEmpty() &&
+            state.topCustomers.isEmpty() &&
+            state.referralOverview == null
+        if (isInitialUnloadedWallet) {
+            item(key = "wallet_first_load_food_anim") {
+                ChahFoodFirstLoadAnimation(
+                    title = "Loading ChahPass & Rewards",
+                    subtitle = "Syncing ChahCoins & zone leaderboards",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        } else {
 
         // 0-RBI-Risk ChahPass Membership + ChahCoins Hero Card
         item {
@@ -404,6 +419,7 @@ fun CustomerWalletAndRankScreen(
                     }
                 }
             }
+        }
         }
     }
 }

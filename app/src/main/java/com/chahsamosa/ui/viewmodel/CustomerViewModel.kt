@@ -21,7 +21,9 @@ import com.chahsamosa.domain.model.VendorLeaderboardEntry
 import com.chahsamosa.domain.model.WalletLedgerItem
 import com.chahsamosa.domain.model.WalletSummary
 import com.chahsamosa.ui.common.AppToastBus
+import com.chahsamosa.ui.common.DiscountCelebrationData
 import com.chahsamosa.ui.common.calculateDistanceMeters
+import com.chahsamosa.domain.model.formatRupees
 import java.util.UUID
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -118,6 +120,9 @@ data class CustomerUiState(
     val chatMessages: List<SupportChatMessage> = emptyList(),
     val chatSending: Boolean = false,
     val chatError: ApiResult.Error? = null,
+    // Reconnect Sync & Celebratory Discount Overlay
+    val isReconnectingSync: Boolean = false,
+    val discountCelebration: DiscountCelebrationData? = null,
 ) {
     val cartSubtotalPaise: Int get() = cart.values.sumOf { it.lineTotalPaise }
     val cartItemCount: Int get() = cart.values.sumOf { it.quantity }
@@ -177,6 +182,8 @@ class CustomerViewModel(
     val uiState: StateFlow<CustomerUiState> = _uiState.asStateFlow()
 
     val configuredBaseUrl: String get() = repository.configuredBaseUrl
+    val isOnline: StateFlow<Boolean> = repository.isOnlineFlow
+    val reconnectEvents = repository.reconnectEvents
 
     // Room Flow collectors
     private var vendorCacheJob: Job? = null
@@ -200,6 +207,8 @@ class CustomerViewModel(
     private var walletFetchedAtMs: Long = 0L
     private var leaderboardFetchedZoneId: String = ""
     private var leaderboardFetchedAtMs: Long = 0L
+    private var referralsFetchedUserId: String = ""
+    private var referralsFetchedAtMs: Long = 0L
     private val menuCache = mutableMapOf<String, Pair<Long, Pair<TapriVendor, List<MenuItem>>>>()
 
     private var currentZoneId: String = "zone_delhi"
@@ -251,8 +260,28 @@ class CustomerViewModel(
                     }
                 }
             }
-            refreshDiscovery(zoneId, pincode = null, forceRefresh = zoneChanged)
-            refreshLeaderboard(zoneId, forceRefresh = zoneChanged)
+            // Hydrate cached zone extras (pincodes + fresh batches) & cached leaderboard immediately
+            viewModelScope.launch {
+                repository.loadCachedZoneExtras(zoneId)?.let { (batches, pins) ->
+                    _uiState.update { state ->
+                        state.copy(
+                            freshBatches = if (state.freshBatches.isEmpty()) batches else state.freshBatches,
+                            pincodes = if (state.pincodes.isEmpty()) pins else state.pincodes,
+                        )
+                    }
+                }
+                repository.loadCachedLeaderboard(zoneId)?.let { (monthKey, customers, vendors) ->
+                    _uiState.update { state ->
+                        if (state.topCustomers.isEmpty() && state.topVendors.isEmpty()) {
+                            state.copy(leaderboardMonth = monthKey, topCustomers = customers, topVendors = vendors)
+                        } else state
+                    }
+                }
+            }
+            // Fetch ONLY the active initial Discover tab on startup (lazy loading for Tokens & Wallet)
+            if (repository.isOnlineNow()) {
+                refreshDiscovery(zoneId, pincode = null, forceRefresh = zoneChanged)
+            }
         }
 
         if (userId.isNotBlank() && (userChanged || orderCacheJob == null)) {
@@ -272,18 +301,76 @@ class CustomerViewModel(
                     }
                 }
             }
-            refreshOrders(forceRefresh = userChanged)
-            refreshWallet(forceRefresh = userChanged)
-            recoverPendingPaymentIfAny()
+            // Immediately hydrate wallet ledger, referral overview & saved support chat from local Room cache
             viewModelScope.launch {
+                repository.loadCachedWalletBundle(userId)?.let { (summary, ledger) ->
+                    _uiState.update { state ->
+                        state.copy(
+                            wallet = summary,
+                            walletLedger = if (state.walletLedger.isEmpty()) ledger else state.walletLedger,
+                        )
+                    }
+                }
+                repository.loadCachedReferrals("CUSTOMER", userId)?.let { cachedRef ->
+                    _uiState.update { state ->
+                        if (state.referralOverview == null) state.copy(referralOverview = cachedRef) else state
+                    }
+                }
                 val savedChat = repository.loadSavedSupportChat()
                 if (savedChat.isNotEmpty()) {
                     _uiState.update { state ->
                         if (state.chatMessages.isEmpty()) state.copy(chatMessages = savedChat) else state
                     }
                 }
+                if (repository.hasPendingPaymentRecovery() && repository.isOnlineNow()) {
+                    recoverPendingPaymentIfAny()
+                }
             }
         }
+    }
+
+    fun ensureTokensTabLoaded() {
+        if (!repository.isOnlineNow()) return
+        refreshOrders(forceRefresh = false)
+    }
+
+    fun ensureWalletTabLoaded(zoneId: String = currentZoneId) {
+        if (!repository.isOnlineNow()) return
+        refreshWallet(forceRefresh = false)
+        refreshLeaderboard(zoneId, forceRefresh = false)
+        refreshReferrals(forceRefresh = false)
+    }
+
+    fun refreshActiveTabOnReconnect(tabName: String, zoneId: String = currentZoneId) {
+        if (!repository.isOnlineNow()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isReconnectingSync = true) }
+            try {
+                if (repository.hasPendingPaymentRecovery()) {
+                    recoverPendingPaymentIfAny()
+                }
+                when (tabName) {
+                    "DISCOVER" -> refreshDiscovery(zoneId, forceRefresh = true)
+                    "TOKENS" -> refreshOrders(forceRefresh = true)
+                    "WALLET" -> {
+                        refreshWallet(forceRefresh = true)
+                        refreshLeaderboard(zoneId, forceRefresh = true)
+                        refreshReferrals(forceRefresh = true)
+                    }
+                }
+                val openVendor = _uiState.value.activeVendor
+                if (openVendor != null) {
+                    openVendorMenu(openVendor.id, _uiState.value.orderMode, forceRefresh = true)
+                }
+                delay(850L)
+            } finally {
+                _uiState.update { it.copy(isReconnectingSync = false) }
+            }
+        }
+    }
+
+    fun dismissDiscountCelebration() {
+        _uiState.update { it.copy(discountCelebration = null) }
     }
 
     fun clearSessionState() {
@@ -307,6 +394,8 @@ class CustomerViewModel(
         walletFetchedAtMs = 0L
         leaderboardFetchedZoneId = ""
         leaderboardFetchedAtMs = 0L
+        referralsFetchedUserId = ""
+        referralsFetchedAtMs = 0L
         menuCache.clear()
         _uiState.value = CustomerUiState()
     }
@@ -403,6 +492,23 @@ class CustomerViewModel(
         ) {
             return
         }
+        if (!repository.isOnlineNow()) {
+            viewModelScope.launch {
+                repository.loadCachedZoneExtras(zoneId)?.let { (batches, pins) ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isLoadingDiscovery = false,
+                            freshBatches = if (state.freshBatches.isEmpty()) batches else state.freshBatches,
+                            pincodes = if (state.pincodes.isEmpty()) pins else state.pincodes,
+                        )
+                    }
+                }
+                if (forceRefresh) {
+                    AppToastBus.showError("No internet connection — showing saved tapris.")
+                }
+            }
+            return
+        }
         if (discoveryJob?.isActive == true && !forceRefresh && discoveryFetchedKey == cacheKey) return
         discoveryJob?.cancel()
         discoveryJob = viewModelScope.launch {
@@ -421,8 +527,10 @@ class CustomerViewModel(
                         )
                     }
                 }
-                is ApiResult.Error -> _uiState.update {
-                    it.copy(isLoadingDiscovery = false, discoveryError = res)
+                is ApiResult.Error -> _uiState.update { state ->
+                    // Keep cached vendors on screen if transient network drop occurred
+                    val suppressError = state.vendors.isNotEmpty() && res.code == "NETWORK_UNREACHABLE"
+                    state.copy(isLoadingDiscovery = false, discoveryError = if (suppressError) null else res)
                 }
             }
         }
@@ -441,8 +549,10 @@ class CustomerViewModel(
     }
 
     fun openVendorMenu(vendorId: String, mode: String = "PREORDER", forceRefresh: Boolean = false) {
-        viewModelScope.launch {
-            repository.recordEngagement(vendorId, if (mode == "WALKIN_QR") "QR_SCAN" else "MENU_VIEW", 40)
+        if (repository.isOnlineNow()) {
+            viewModelScope.launch {
+                repository.recordEngagement(vendorId, if (mode == "WALKIN_QR") "QR_SCAN" else "MENU_VIEW", 40)
+            }
         }
 
         val cached = menuCache[vendorId]
@@ -468,13 +578,44 @@ class CustomerViewModel(
 
         menuJob?.cancel()
         menuJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
+            val roomCached = repository.loadCachedVendorMenu(vendorId)
+            val fallbackVendor = roomCached?.first ?: _uiState.value.vendors.firstOrNull { it.id == vendorId }
+            val fallbackItems = roomCached?.second.orEmpty()
+
+            if (!repository.isOnlineNow()) {
+                if (fallbackVendor != null) {
+                    val resolvedMode = if (mode == "PREORDER" && !fallbackVendor.acceptsPreorders) "WALKIN_QR" else mode
+                    _uiState.update { state ->
+                        val shouldClearCart = state.activeVendor?.id != null && state.activeVendor.id != vendorId
+                        state.copy(
+                            menuLoading = false,
+                            menuError = null,
+                            orderMode = resolvedMode,
+                            activeVendor = fallbackVendor,
+                            menuItems = fallbackItems,
+                            cart = if (shouldClearCart) emptyMap() else state.cart,
+                        )
+                    }
+                    if (fallbackItems.isEmpty()) {
+                        AppToastBus.showError("No internet connection — connect to load menu items.")
+                    }
+                } else {
+                    AppToastBus.showError("No internet connection.")
+                }
+                return@launch
+            }
+
+            _uiState.update { state ->
+                val shouldClearCart = state.activeVendor?.id != null && state.activeVendor.id != vendorId
+                state.copy(
                     menuLoading = true,
                     menuError = null,
                     orderMode = mode,
                     checkoutError = null,
                     lastCreatedTokenCode = null,
+                    activeVendor = state.activeVendor?.takeIf { it.id == vendorId } ?: fallbackVendor,
+                    menuItems = if (state.activeVendor?.id == vendorId && state.menuItems.isNotEmpty()) state.menuItems else fallbackItems,
+                    cart = if (shouldClearCart) emptyMap() else state.cart,
                 )
             }
             when (val res = repository.fetchVendorMenu(vendorId)) {
@@ -545,8 +686,8 @@ class CustomerViewModel(
     }
 
     /**
-     * Reorders an exact past order by loading the vendor menu and restoring the exact
-     * items and quantities from that order (never resetting qty to 0!).
+     * Reorders a past order dynamically using LIVE menu prices & current discount/coin eligibility
+     * (never checks or locks the previous discounted paidPaise amount!).
      */
     fun repeatOrder(order: OrderToken) {
         if (_uiState.value.reorderingOrderId != null) return
@@ -554,7 +695,7 @@ class CustomerViewModel(
             _uiState.update { it.copy(reorderingOrderId = order.id) }
             // Resolve real order items if local cache snapshot did not have them populated yet
             var resolvedItems = order.items
-            if (resolvedItems.isEmpty() && currentUserId.isNotBlank()) {
+            if (resolvedItems.isEmpty() && currentUserId.isNotBlank() && repository.isOnlineNow()) {
                 val freshOrders = repository.fetchMyOrders(currentUserId)
                 if (freshOrders is ApiResult.Success) {
                     resolvedItems = freshOrders.data.firstOrNull { it.id == order.id }?.items.orEmpty()
@@ -583,20 +724,24 @@ class CustomerViewModel(
                         }
                     }
                     val targetMode = if (vendor.acceptsPreorders) "PREORDER" else "WALKIN_QR"
-                    _uiState.update {
-                        it.copy(
+                    var computedNet = 0
+                    _uiState.update { state ->
+                        val nextState = state.copy(
                             reorderingOrderId = null,
                             activeVendor = vendor,
                             menuItems = items,
                             cart = restoredCart,
+                            redeemChahCoins = false,
                             orderMode = targetMode,
                             checkoutError = null,
                             menuError = null,
                         )
+                        computedNet = nextState.netPayablePaise
+                        nextState
                     }
                     if (restoredCart.isNotEmpty()) {
                         val totalQty = restoredCart.values.sumOf { it.quantity }
-                        AppToastBus.showSuccess("Loaded $totalQty item(s) from Order #${order.tokenCode}")
+                        AppToastBus.showSuccess("Loaded $totalQty item(s) • Current payable ${formatRupees(computedNet)}")
                     } else {
                         AppToastBus.showError("Previous items are currently out of stock — pick fresh items from ${vendor.name}.")
                     }
@@ -615,13 +760,24 @@ class CustomerViewModel(
     }
 
     fun updateCartItem(item: MenuItem, delta: Int) {
+        var unlockedPromo: DiscountCelebrationData? = null
         _uiState.update { state ->
+            val hadPromo = state.instantPromoDiscountPaise > 0
             val current = state.cart[item.id]?.quantity ?: 0
             val maxAllowed = if (item.isAutoStock) 25 else item.stockQty
             val next = (current + delta).coerceIn(0, maxAllowed)
             val mutable = state.cart.toMutableMap()
             if (next == 0) mutable.remove(item.id) else mutable[item.id] = CartLine(item, next)
-            state.copy(cart = mutable, checkoutError = null)
+            val updated = state.copy(cart = mutable, checkoutError = null)
+            val newPromo = updated.instantPromoDiscountPaise
+            if (!hadPromo && newPromo > 0) {
+                unlockedPromo = DiscountCelebrationData(
+                    headline = if (updated.wallet.isChahPassActive) "ChahPass Discount Unlocked!" else "Instant Discount Applied!",
+                    subtitle = "Yay! You save ${formatRupees(newPromo)} on this order",
+                    badgeSymbol = "%",
+                )
+            }
+            updated.copy(discountCelebration = unlockedPromo ?: updated.discountCelebration)
         }
     }
 
@@ -639,7 +795,19 @@ class CustomerViewModel(
     }
 
     fun setRedeemChahCoins(enabled: Boolean) {
-        _uiState.update { it.copy(redeemChahCoins = enabled, checkoutError = null) }
+        _uiState.update { state ->
+            val nextState = state.copy(redeemChahCoins = enabled, checkoutError = null)
+            val celebration = if (enabled && nextState.chahCoinsDiscountPaise > 0) {
+                DiscountCelebrationData(
+                    headline = "ChahCoins Applied!",
+                    subtitle = "You save ${formatRupees(nextState.chahCoinsDiscountPaise)} (${nextState.chahCoinsRedeemableCount} coins) on this order",
+                    badgeSymbol = "₹",
+                )
+            } else {
+                state.discountCelebration
+            }
+            nextState.copy(discountCelebration = celebration)
+        }
     }
 
     /**
@@ -818,11 +986,25 @@ class CustomerViewModel(
     }
 
     fun refreshReferrals(forceRefresh: Boolean = false) {
-        if (!forceRefresh && _uiState.value.referralOverview != null) return
+        val now = System.currentTimeMillis()
+        if (
+            !forceRefresh &&
+            currentUserId.isNotBlank() &&
+            referralsFetchedUserId == currentUserId &&
+            _uiState.value.referralOverview != null &&
+            (now - referralsFetchedAtMs) < WALLET_TTL_MS
+        ) {
+            return
+        }
+        if (!repository.isOnlineNow()) return
         viewModelScope.launch {
             _uiState.update { it.copy(referralLoading = true) }
-            when (val res = repository.fetchMyReferrals()) {
-                is ApiResult.Success -> _uiState.update { it.copy(referralLoading = false, referralOverview = res.data) }
+            when (val res = repository.fetchMyReferrals(userId = currentUserId.ifBlank { "me" })) {
+                is ApiResult.Success -> {
+                    referralsFetchedUserId = currentUserId
+                    referralsFetchedAtMs = System.currentTimeMillis()
+                    _uiState.update { it.copy(referralLoading = false, referralOverview = res.data) }
+                }
                 is ApiResult.Error -> _uiState.update { it.copy(referralLoading = false) }
             }
         }
@@ -838,7 +1020,16 @@ class CustomerViewModel(
             _uiState.update { it.copy(referralApplying = true) }
             when (val res = repository.applyReferralCode(clean)) {
                 is ApiResult.Success -> {
-                    _uiState.update { it.copy(referralApplying = false) }
+                    _uiState.update {
+                        it.copy(
+                            referralApplying = false,
+                            discountCelebration = DiscountCelebrationData(
+                                headline = "Code ${res.data.appliedCode} Applied!",
+                                subtitle = "Linked cleanly • Valid on your 1st ₹100+ order within 30 days",
+                                badgeSymbol = "%",
+                            ),
+                        )
+                    }
                     AppToastBus.showSuccess("Code ${res.data.appliedCode} applied! Complete your first ₹100+ order within 30 days.")
                     refreshReferrals(forceRefresh = true)
                 }
@@ -934,6 +1125,11 @@ class CustomerViewModel(
                                 it.copy(
                                     walletLoading = false,
                                     walletActionMessage = "ChahPass activated for 30 days! +${res.data.bonusChahCoins} bonus ChahCoins credited.",
+                                    discountCelebration = DiscountCelebrationData(
+                                        headline = "ChahPass Activated!",
+                                        subtitle = "${it.chahPassDiscountBps / 100}% instant OFF + ${res.data.bonusChahCoins} bonus ChahCoins unlocked",
+                                        badgeSymbol = "★",
+                                    ),
                                 )
                             }
                             refreshWallet(forceRefresh = true)
@@ -1052,7 +1248,7 @@ class CustomerViewModel(
         orderId: String,
         foodRating: Int,
         hygieneScore: Int,
-        freshnessScore: Int = 90,
+        freshnessScore: Int = 100,
         reviewNote: String? = null,
     ) {
         viewModelScope.launch {
@@ -1112,6 +1308,10 @@ class CustomerViewModel(
         ) {
             return
         }
+        if (!repository.isOnlineNow()) {
+            if (forceRefresh) AppToastBus.showError("No internet connection — showing saved orders.")
+            return
+        }
         if (ordersJob?.isActive == true && !forceRefresh) return
         ordersJob?.cancel()
         ordersJob = viewModelScope.launch {
@@ -1126,7 +1326,10 @@ class CustomerViewModel(
                         repository.webSocketClient.connect(activeOrder.vendorId, "CUSTOMER")
                     }
                 }
-                is ApiResult.Error -> _uiState.update { it.copy(ordersLoading = false, ordersError = res) }
+                is ApiResult.Error -> _uiState.update { state ->
+                    val suppressError = state.orders.isNotEmpty() && res.code == "NETWORK_UNREACHABLE"
+                    state.copy(ordersLoading = false, ordersError = if (suppressError) null else res)
+                }
             }
         }
     }
@@ -1141,6 +1344,10 @@ class CustomerViewModel(
         ) {
             return
         }
+        if (!repository.isOnlineNow()) {
+            if (forceRefresh) AppToastBus.showError("No internet connection — showing saved ChahPass.")
+            return
+        }
         if (walletJob?.isActive == true && !forceRefresh) return
         walletJob?.cancel()
         walletJob = viewModelScope.launch {
@@ -1153,7 +1360,10 @@ class CustomerViewModel(
                         it.copy(walletLoading = false, wallet = res.data.first, walletLedger = res.data.second)
                     }
                 }
-                is ApiResult.Error -> _uiState.update { it.copy(walletLoading = false, walletError = res) }
+                is ApiResult.Error -> _uiState.update { state ->
+                    val suppressError = (state.walletLedger.isNotEmpty() || state.wallet.chahCoinsBalance > 0) && res.code == "NETWORK_UNREACHABLE"
+                    state.copy(walletLoading = false, walletError = if (suppressError) null else res)
+                }
             }
         }
     }
@@ -1167,6 +1377,7 @@ class CustomerViewModel(
         ) {
             return
         }
+        if (!repository.isOnlineNow()) return
         if (leaderboardJob?.isActive == true && !forceRefresh) return
         leaderboardJob?.cancel()
         leaderboardJob = viewModelScope.launch {
@@ -1204,7 +1415,7 @@ class CustomerViewModel(
                 )
             }
             repository.saveSupportChat(afterUser)
-            when (val res = repository.sendAiSupportMessage(trimmed, activeOrderId)) {
+            when (val res = repository.sendAiSupportMessage(trimmed, activeOrderId, currentZoneId)) {
                 is ApiResult.Success -> {
                     val replyMsg = SupportChatMessage(UUID.randomUUID().toString(), false, res.data, System.currentTimeMillis())
                     var afterReply: List<SupportChatMessage> = emptyList()

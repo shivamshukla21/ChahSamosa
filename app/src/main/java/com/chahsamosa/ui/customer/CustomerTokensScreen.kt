@@ -1,5 +1,6 @@
 package com.chahsamosa.ui.customer
 
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.rounded.Directions
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -45,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import com.chahsamosa.R
 import com.chahsamosa.domain.model.OrderToken
 import com.chahsamosa.domain.model.formatRupees
+import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
 import com.chahsamosa.ui.common.ChahPdfInvoiceGenerator
 import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.common.ProblemErrorCard
@@ -74,6 +78,7 @@ import com.chahsamosa.ui.common.openTapriInGoogleMaps
 import com.chahsamosa.ui.theme.CurrencyMonoStyle
 import com.chahsamosa.ui.theme.TokenDisplayStyle
 import com.chahsamosa.ui.viewmodel.CustomerUiState
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 @Composable
@@ -196,7 +201,15 @@ fun CustomerTokensScreen(
             }
         }
 
-        if (state.orders.isEmpty() && !state.ordersLoading) {
+        if (state.ordersLoading && state.orders.isEmpty()) {
+            item(key = "orders_first_load_food_anim") {
+                ChahFoodFirstLoadAnimation(
+                    title = "Loading Your Pickup Tokens",
+                    subtitle = "Syncing live counter numbers & receipts",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        } else if (state.orders.isEmpty()) {
             item {
                 EmptyStateCard(
                     title = "No Orders Yet",
@@ -545,8 +558,8 @@ private fun PastOrderCard(
             if (order.status == "SERVED") {
                 if (order.isRated) {
                     val fEmoji = foodEmojiForStars(order.foodRating ?: 5)
-                    val hScore = order.hygieneRating ?: 90
-                    val frScore = order.freshnessRating ?: 90
+                    val hScore = order.hygieneRating ?: 100
+                    val frScore = order.freshnessRating ?: 100
                     val (hEmoji, _) = hygieneMetaForScore(hScore)
                     val (frEmoji, _) = freshnessMetaForScore(frScore)
                     Surface(
@@ -592,8 +605,8 @@ private fun InteractiveEmojiOrderRatingBox(
     onSubmit: (foodRating: Int, hygieneScore: Int, freshnessScore: Int) -> Unit,
 ) {
     var selectedFoodStars by remember(orderId) { mutableIntStateOf(5) }
-    var hygieneSlider by remember(orderId) { mutableFloatStateOf(90f) }
-    var freshnessSlider by remember(orderId) { mutableFloatStateOf(90f) }
+    var hygieneSlider by remember(orderId) { mutableFloatStateOf(100f) }
+    var freshnessSlider by remember(orderId) { mutableFloatStateOf(100f) }
 
     val foodOptions = remember {
         listOf(

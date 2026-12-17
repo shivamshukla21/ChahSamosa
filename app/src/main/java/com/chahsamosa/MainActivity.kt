@@ -20,7 +20,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,9 +69,9 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                 val session by sessionVm.session.collectAsStateWithLifecycle()
                 val sessionUiState by sessionVm.uiState.collectAsStateWithLifecycle()
                 val selectedZoneId by sessionVm.selectedZoneId.collectAsStateWithLifecycle()
+                val showSplash by sessionVm.showSplash.collectAsStateWithLifecycle()
 
-                var showSplash by remember { mutableStateOf(true) }
-                var showSignOutConfirm by remember { mutableStateOf(false) }
+                var showSignOutConfirm by rememberSaveable { mutableStateOf(false) }
 
                 val activeSession = session
                 LaunchedEffect(activeSession?.userId) {
@@ -82,6 +82,15 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                         customerVm.clearSessionState()
                         vendorVm.clearSessionState()
                         opsVm.clearSessionState()
+                    }
+                }
+
+                LaunchedEffect(Unit) {
+                    sessionVm.reconnectEvents.collect {
+                        sessionVm.refreshBootstrap(forceRefresh = true)
+                        if (sessionVm.session.value != null) {
+                            sessionVm.refreshAccountProfile(forceRefresh = true)
+                        }
                     }
                 }
 
@@ -204,7 +213,7 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                     // Interactive, GPU-accelerated pure-Compose Kulhad Chai Splash Reveal (0 KB extra bloat)
                     ChahSamosaAnimatedSplash(
                         visible = showSplash,
-                        onFinished = { showSplash = false },
+                        onFinished = sessionVm::dismissSplash,
                     )
                 }
             }

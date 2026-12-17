@@ -94,10 +94,10 @@ import com.chahsamosa.domain.model.TapriVendor
 import com.chahsamosa.domain.model.UserSessionProfile
 import com.chahsamosa.domain.model.formatRupees
 import com.chahsamosa.ui.common.BackendStatusBanner
+import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
 import com.chahsamosa.ui.common.CustomerTapriQrScannerDialog
 import com.chahsamosa.ui.common.DualVerificationBanner
 import com.chahsamosa.ui.common.EmptyStateCard
-import com.chahsamosa.ui.common.ChahShimmerCardSkeleton
 import com.chahsamosa.ui.common.LivePulseDot
 import com.chahsamosa.ui.common.ProblemErrorCard
 import com.chahsamosa.ui.common.PureVegBadge
@@ -522,8 +522,9 @@ fun CustomerDiscoverScreen(
                                 color = MaterialTheme.colorScheme.secondary,
                                 fontWeight = FontWeight.Bold,
                             )
+                            val itemPreview = lastServedOrder.items.take(2).joinToString(", ") { "${it.qty}× ${it.itemName}" }
                             Text(
-                                text = "${lastServedOrder.vendorName} • ${formatRupees(lastServedOrder.paidPaise)}",
+                                text = if (itemPreview.isNotBlank()) "${lastServedOrder.vendorName} • $itemPreview (Live pricing)" else "${lastServedOrder.vendorName} • Live menu pricing",
                                 style = MaterialTheme.typography.titleSmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -619,8 +620,12 @@ fun CustomerDiscoverScreen(
         }
 
         if (state.isLoadingDiscovery && visibleVendors.isEmpty()) {
-            items(3, key = { "discover_shimmer_$it" }) {
-                ChahShimmerCardSkeleton()
+            item(key = "discover_first_load_food_anim") {
+                ChahFoodFirstLoadAnimation(
+                    title = "Spotting Fresh Tapris Nearby",
+                    subtitle = "Fetching live menus, stock & hygiene scores",
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         } else if (visibleVendors.isEmpty()) {
             item {
@@ -1145,11 +1150,13 @@ fun CustomerTapriMenuScreen(
                 }
             }
 
-            if (state.menuLoading) {
-                item {
-                    Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
-                    }
+            if (state.menuLoading && state.menuItems.isEmpty()) {
+                item(key = "menu_first_load_food_anim") {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Heating Up the Menu",
+                        subtitle = "Fetching live stock & ChahPass offers",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             } else if (!vendor.isOpen || state.menuItems.isEmpty() || availableMenuItems.isEmpty()) {
                 // Never show blank screen when all stocks are closed / 0!

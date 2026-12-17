@@ -11,6 +11,7 @@ import com.chahsamosa.domain.model.VendorDashboardData
 import com.chahsamosa.domain.model.VendorHistoryData
 import com.chahsamosa.ui.common.AppToastBus
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +44,7 @@ data class VendorUiState(
     val historyError: String? = null,
     val referralOverview: ReferralOverview? = null,
     val referralLoading: Boolean = false,
+    val isReconnectingSync: Boolean = false,
 )
 
 class VendorViewModel(
@@ -53,13 +55,17 @@ class VendorViewModel(
     val uiState: StateFlow<VendorUiState> = _uiState.asStateFlow()
 
     val configuredBaseUrl: String get() = repository.configuredBaseUrl
+    val isOnline: StateFlow<Boolean> = repository.isOnlineFlow
+    val reconnectEvents = repository.reconnectEvents
 
+    private var currentUserId: String = ""
     private var dashboardJob: Job? = null
     private var dashboardFetchedUserId: String = ""
     private var dashboardFetchedAtMs: Long = 0L
     private var historyJob: Job? = null
     private var historyFetchedDate: String = ""
     private var historyFetchedAtMs: Long = 0L
+    private var referralsFetchedAtMs: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -83,8 +89,12 @@ class VendorViewModel(
     }
 
     fun refreshDashboard(forceRefresh: Boolean = true, userId: String? = null) {
+        val resolvedUserId = userId?.takeIf { it.isNotBlank() } ?: currentUserId
+        if (!userId.isNullOrBlank()) {
+            currentUserId = userId
+        }
         val now = System.currentTimeMillis()
-        val sameUser = userId == null || userId == dashboardFetchedUserId
+        val sameUser = resolvedUserId.isBlank() || resolvedUserId == dashboardFetchedUserId
         if (
             !forceRefresh &&
             sameUser &&
@@ -96,16 +106,56 @@ class VendorViewModel(
         if (dashboardJob?.isActive == true && !forceRefresh) return
         dashboardJob?.cancel()
         dashboardJob = viewModelScope.launch {
+            // Hydrate cached vendor dashboard, history & referrals immediately BEFORE any network check
+            // so logged-in vendors NEVER fall onto onboarding when offline or reopening cold.
+            if (resolvedUserId.isNotBlank() && _uiState.value.dashboard == null) {
+                val cachedDash = repository.loadCachedVendorDashboard(resolvedUserId)
+                val cachedHist = repository.loadCachedVendorHistory(resolvedUserId)
+                val cachedRef = repository.loadCachedReferrals("VENDOR", resolvedUserId)
+                if (cachedDash != null || cachedHist != null || cachedRef != null) {
+                    _uiState.update { state ->
+                        state.copy(
+                            dashboard = state.dashboard ?: cachedDash,
+                            historyData = state.historyData ?: cachedHist,
+                            referralOverview = state.referralOverview ?: cachedRef,
+                            error = null,
+                        )
+                    }
+                }
+            }
+
+            if (!repository.isOnlineNow()) {
+                _uiState.update { state ->
+                    state.copy(
+                        isLoading = false,
+                        error = if (state.dashboard == null) {
+                            ApiResult.Error(
+                                code = "NETWORK_UNREACHABLE",
+                                title = "No Internet Connection",
+                                detail = "Connect to internet to load your Tapri Counter.",
+                            )
+                        } else null,
+                    )
+                }
+                if (forceRefresh && _uiState.value.dashboard != null) {
+                    AppToastBus.showError("No internet connection — showing saved counter.")
+                }
+                return@launch
+            }
+
             _uiState.update { it.copy(isLoading = true, error = null) }
-            when (val res = repository.fetchVendorDashboard()) {
+            when (val res = repository.fetchVendorDashboard(userId = resolvedUserId.ifBlank { "vendor" })) {
                 is ApiResult.Success -> {
-                    if (userId != null) dashboardFetchedUserId = userId
+                    if (resolvedUserId.isNotBlank()) dashboardFetchedUserId = resolvedUserId
                     dashboardFetchedAtMs = System.currentTimeMillis()
                     _uiState.update { it.copy(isLoading = false, dashboard = res.data, error = null) }
                     repository.webSocketClient.connect(res.data.vendor.id, "VENDOR")
                 }
                 is ApiResult.Error -> {
-                    _uiState.update { it.copy(isLoading = false, error = res) }
+                    _uiState.update { state ->
+                        val keepCachedOnly = state.dashboard != null && res.code == "NETWORK_UNREACHABLE"
+                        state.copy(isLoading = false, error = if (keepCachedOnly) null else res)
+                    }
                     if (res.code != "VENDOR_PROFILE_NOT_FOUND") {
                         AppToastBus.showError(res.detail)
                     }
@@ -114,12 +164,62 @@ class VendorViewModel(
         }
     }
 
+    fun ensureSettlementsLoaded() {
+        if (!repository.isOnlineNow()) {
+            if (_uiState.value.historyData == null && currentUserId.isNotBlank()) {
+                viewModelScope.launch {
+                    repository.loadCachedVendorHistory(currentUserId)?.let { cached ->
+                        _uiState.update { state -> if (state.historyData == null) state.copy(historyData = cached) else state }
+                    }
+                }
+            }
+            return
+        }
+        loadHistory(forceRefresh = false)
+    }
+
+    fun ensureHubLoaded() {
+        if (!repository.isOnlineNow()) {
+            if (_uiState.value.referralOverview == null && currentUserId.isNotBlank()) {
+                viewModelScope.launch {
+                    repository.loadCachedReferrals("VENDOR", currentUserId)?.let { cached ->
+                        _uiState.update { state -> if (state.referralOverview == null) state.copy(referralOverview = cached) else state }
+                    }
+                }
+            }
+            return
+        }
+        refreshReferrals(forceRefresh = false)
+    }
+
+    fun refreshOnReconnect(activeTabName: String) {
+        if (!repository.isOnlineNow()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isReconnectingSync = true) }
+            try {
+                refreshDashboard(forceRefresh = true)
+                when (activeTabName) {
+                    "SETTLEMENTS" -> loadHistory(forceRefresh = true)
+                    "HUB" -> refreshReferrals(forceRefresh = true)
+                }
+                delay(850L)
+            } finally {
+                _uiState.update { it.copy(isReconnectingSync = false) }
+            }
+        }
+    }
+
     fun refreshReferrals(forceRefresh: Boolean = false) {
-        if (!forceRefresh && _uiState.value.referralOverview != null) return
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && _uiState.value.referralOverview != null && (now - referralsFetchedAtMs) < DASHBOARD_TTL_MS) return
+        if (!repository.isOnlineNow()) return
         viewModelScope.launch {
             _uiState.update { it.copy(referralLoading = true) }
-            when (val res = repository.fetchMyReferrals()) {
-                is ApiResult.Success -> _uiState.update { it.copy(referralLoading = false, referralOverview = res.data) }
+            when (val res = repository.fetchMyReferrals(userId = currentUserId.ifBlank { "me" })) {
+                is ApiResult.Success -> {
+                    referralsFetchedAtMs = System.currentTimeMillis()
+                    _uiState.update { it.copy(referralLoading = false, referralOverview = res.data) }
+                }
                 is ApiResult.Error -> _uiState.update { it.copy(referralLoading = false) }
             }
         }
@@ -136,20 +236,27 @@ class VendorViewModel(
         ) {
             return
         }
+        if (!repository.isOnlineNow()) {
+            if (forceRefresh) AppToastBus.showError("No internet connection — showing saved ledger.")
+            return
+        }
         if (historyJob?.isActive == true && !forceRefresh && (key == historyFetchedDate || key.isEmpty())) {
             return
         }
         historyJob?.cancel()
         historyJob = viewModelScope.launch {
             _uiState.update { it.copy(historyLoading = true, historyError = null) }
-            when (val res = repository.fetchVendorHistory(date = date)) {
+            when (val res = repository.fetchVendorHistory(date = date, userId = currentUserId.ifBlank { "vendor" })) {
                 is ApiResult.Success -> {
                     historyFetchedDate = res.data.selectedDate
                     historyFetchedAtMs = System.currentTimeMillis()
                     _uiState.update { it.copy(historyLoading = false, historyData = res.data, historyError = null) }
                 }
                 is ApiResult.Error -> {
-                    _uiState.update { it.copy(historyLoading = false, historyError = res.detail) }
+                    _uiState.update { state ->
+                        val suppress = state.historyData != null && res.code == "NETWORK_UNREACHABLE"
+                        state.copy(historyLoading = false, historyError = if (suppress) null else res.detail)
+                    }
                     AppToastBus.showError(res.detail)
                 }
             }
@@ -159,10 +266,12 @@ class VendorViewModel(
     fun clearSessionState() {
         dashboardJob?.cancel()
         historyJob?.cancel()
+        currentUserId = ""
         dashboardFetchedUserId = ""
         dashboardFetchedAtMs = 0L
         historyFetchedDate = ""
         historyFetchedAtMs = 0L
+        referralsFetchedAtMs = 0L
         _uiState.value = VendorUiState()
     }
 

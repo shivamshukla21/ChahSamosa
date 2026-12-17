@@ -3,7 +3,9 @@ package com.chahsamosa.data.repository
 import android.os.Build
 import android.util.Log
 import com.chahsamosa.BuildConfig
+import com.chahsamosa.data.NetworkStatusMonitor
 import com.chahsamosa.data.local.CachedOrderEntity
+import com.chahsamosa.data.local.CachedSnapshotEntity
 import com.chahsamosa.data.local.CachedVendorEntity
 import com.chahsamosa.data.local.CachedWalletEntity
 import com.chahsamosa.data.local.ChahCacheDao
@@ -118,10 +120,46 @@ import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 import retrofit2.Response
+
+private data class CachedZoneVendorsExtra(
+    val freshBatches: List<FreshBatchAlert> = emptyList(),
+    val pincodes: List<PincodeMicroDivision> = emptyList(),
+)
+
+private data class CachedVendorMenuSnapshot(
+    val vendor: TapriVendor,
+    val items: List<MenuItem>,
+)
+
+private data class CachedWalletBundleSnapshot(
+    val summary: WalletSummary,
+    val ledger: List<WalletLedgerItem>,
+)
+
+private data class CachedLeaderboardSnapshot(
+    val monthKey: String,
+    val topCustomers: List<LeaderboardEntry>,
+    val topVendors: List<VendorLeaderboardEntry>,
+)
+
+private data class CachedOpsPipelinesSnapshot(
+    val triggers: List<PipelineTrigger>,
+    val steps: List<PipelineStep>,
+)
+
+private data class CachedOpsRulesSnapshot(
+    val rules: List<PlatformRuleItem>,
+)
+
+private data class CachedOpsBypassSnapshot(
+    val alerts: List<VendorBypassAlert>,
+)
 
 class ChahSamosaRepository(
     private val api: ChahApiService,
@@ -129,9 +167,17 @@ class ChahSamosaRepository(
     private val sessionStore: SessionDataStore,
     private val moshi: Moshi,
     val webSocketClient: VendorBoardWebSocketClient,
+    private val networkMonitor: NetworkStatusMonitor,
 ) {
     val sessionFlow: Flow<UserSessionProfile?> = sessionStore.sessionFlow
     val selectedZoneIdFlow: Flow<String> = sessionStore.selectedZoneIdFlow
+    val isOnlineFlow: StateFlow<Boolean> = networkMonitor.isOnline
+    val reconnectEvents: SharedFlow<Unit> = networkMonitor.reconnectEvents
+
+    fun isOnlineNow(): Boolean = networkMonitor.refreshNow()
+
+    suspend fun hasPendingPaymentRecovery(): Boolean =
+        !sessionStore.getPendingPaymentRecoveryJson().isNullOrBlank()
 
     val isBackendConfigured: Boolean
         get() {
@@ -166,6 +212,11 @@ class ChahSamosaRepository(
         val adapter = moshi.adapter(BootstrapResponseDto::class.java)
         val cachedJson = sessionStore.getCachedBootstrapJson()
         val cachedEtag = sessionStore.getBootstrapEtag()
+
+        if (!isOnlineNow() && !cachedJson.isNullOrBlank()) {
+            val parsed = runCatching { adapter.fromJson(cachedJson) }.getOrNull()
+            if (parsed != null) return ApiResult.Success(parsed.toDomain(), fromCache = true)
+        }
 
         return try {
             val resp = api.getBootstrap(ifNoneMatch = cachedEtag)
@@ -357,6 +408,7 @@ class ChahSamosaRepository(
         webSocketClient.disconnect()
         cacheDao.clearAllCachedOrders()
         cacheDao.clearAllCachedWallets()
+        cacheDao.clearAllSnapshots()
         sessionStore.saveAuthSession(
             accessToken = dto.accessToken,
             refreshToken = dto.refreshToken,
@@ -389,6 +441,7 @@ class ChahSamosaRepository(
         sessionStore.clearSession()
         cacheDao.clearAllCachedOrders()
         cacheDao.clearAllCachedWallets()
+        cacheDao.clearAllSnapshots()
     }
 
     suspend fun deleteMyAccount(): ApiResult<String> {
@@ -401,6 +454,7 @@ class ChahSamosaRepository(
             sessionStore.clearSession()
             cacheDao.clearAllCachedOrders()
             cacheDao.clearAllCachedWallets()
+            cacheDao.clearAllSnapshots()
         }
         return result
     }
@@ -451,9 +505,17 @@ class ChahSamosaRepository(
                     tapriCount = it.tapriCount,
                 )
             }
+            if (pincode.isNullOrBlank()) {
+                writeSnapshot("zone_extras:$zoneId", "public", CachedZoneVendorsExtra(alerts, pincodes), CachedZoneVendorsExtra::class.java)
+            }
             ZoneVendorsBundle(vendors = vendors, freshBatches = alerts, pincodes = pincodes)
         },
     )
+
+    suspend fun loadCachedZoneExtras(zoneId: String): Pair<List<FreshBatchAlert>, List<PincodeMicroDivision>>? {
+        val snap = readSnapshot("zone_extras:$zoneId", CachedZoneVendorsExtra::class.java) ?: return null
+        return snap.freshBatches to snap.pincodes
+    }
 
     suspend fun searchZoneItems(
         zoneId: String,
@@ -497,9 +559,17 @@ class ChahSamosaRepository(
     suspend fun fetchVendorMenu(vendorId: String): ApiResult<Pair<TapriVendor, List<MenuItem>>> = executeCall(
         call = { api.getVendorMenu(vendorId) },
         mapper = { dto ->
-            dto.vendor.toDomain(System.currentTimeMillis()) to dto.items.map { it.toDomain() }
+            val vendor = dto.vendor.toDomain(System.currentTimeMillis())
+            val items = dto.items.map { it.toDomain() }
+            writeSnapshot("vendor_menu:$vendorId", "public", CachedVendorMenuSnapshot(vendor, items), CachedVendorMenuSnapshot::class.java)
+            vendor to items
         },
     )
+
+    suspend fun loadCachedVendorMenu(vendorId: String): Pair<TapriVendor, List<MenuItem>>? {
+        val snap = readSnapshot("vendor_menu:$vendorId", CachedVendorMenuSnapshot::class.java) ?: return null
+        return snap.vendor to snap.items
+    }
 
     suspend fun recordEngagement(vendorId: String, eventType: String, distanceMeters: Int) {
         runCatching { api.recordEngagement(vendorId, EngagementRequestDto(eventType, distanceMeters)) }
@@ -536,10 +606,10 @@ class ChahSamosaRepository(
         mapper = { it },
     )
 
-    suspend fun fetchMyReferrals(): ApiResult<ReferralOverview> = executeCall(
+    suspend fun fetchMyReferrals(userId: String = "me"): ApiResult<ReferralOverview> = executeCall(
         call = { api.getMyReferrals() },
         mapper = { dto ->
-            ReferralOverview(
+            val overview = ReferralOverview(
                 myReferralCode = dto.myReferralCode,
                 myReferralCodeExpiresAt = dto.myReferralCodeExpiresAt,
                 codeValidityDays = dto.codeValidityDays,
@@ -575,8 +645,13 @@ class ChahSamosaRepository(
                     )
                 },
             )
+            writeSnapshot("referrals:${dto.role}:$userId", userId, overview, ReferralOverview::class.java)
+            overview
         },
     )
+
+    suspend fun loadCachedReferrals(role: String, userId: String): ReferralOverview? =
+        readSnapshot("referrals:$role:$userId", ReferralOverview::class.java)
 
     suspend fun applyReferralCode(code: String): ApiResult<ApplyReferralResponseDto> = executeCall(
         call = { api.applyReferralCode(ApplyReferralRequestDto(code = code.trim().uppercase())) },
@@ -762,25 +837,35 @@ class ChahSamosaRepository(
                     createdAt = it.createdAt,
                 )
             }
+            writeSnapshot("wallet_bundle:$userId", userId, CachedWalletBundleSnapshot(summary, ledger), CachedWalletBundleSnapshot::class.java)
             summary to ledger
         },
     )
+
+    suspend fun loadCachedWalletBundle(userId: String): Pair<WalletSummary, List<WalletLedgerItem>>? {
+        val snap = readSnapshot("wallet_bundle:$userId", CachedWalletBundleSnapshot::class.java) ?: return null
+        return snap.summary to snap.ledger
+    }
 
     suspend fun fetchLeaderboard(zoneId: String): ApiResult<Triple<String, List<LeaderboardEntry>, List<VendorLeaderboardEntry>>> =
         executeCall(
             call = { api.getLeaderboard(zoneId) },
             mapper = { dto ->
-                Triple(
-                    dto.monthKey,
-                    dto.topCustomers.map {
-                        LeaderboardEntry(it.userId, it.displayName, it.verifiedOrders, it.streakDays, it.points)
-                    },
-                    dto.topVendors.map {
-                        VendorLeaderboardEntry(it.vendorId, it.vendorName, it.verifiedOrders, it.hygieneScore, it.freshnessSlaPct, it.score)
-                    },
-                )
+                val customers = dto.topCustomers.map {
+                    LeaderboardEntry(it.userId, it.displayName, it.verifiedOrders, it.streakDays, it.points)
+                }
+                val vendors = dto.topVendors.map {
+                    VendorLeaderboardEntry(it.vendorId, it.vendorName, it.verifiedOrders, it.hygieneScore, it.freshnessSlaPct, it.score)
+                }
+                writeSnapshot("leaderboard:$zoneId", "public", CachedLeaderboardSnapshot(dto.monthKey, customers, vendors), CachedLeaderboardSnapshot::class.java)
+                Triple(dto.monthKey, customers, vendors)
             },
         )
+
+    suspend fun loadCachedLeaderboard(zoneId: String): Triple<String, List<LeaderboardEntry>, List<VendorLeaderboardEntry>>? {
+        val snap = readSnapshot("leaderboard:$zoneId", CachedLeaderboardSnapshot::class.java) ?: return null
+        return Triple(snap.monthKey, snap.topCustomers, snap.topVendors)
+    }
 
     suspend fun fetchActiveSessions(): ApiResult<List<ActiveSession>> = executeCall(
         call = { api.getSessions() },
@@ -802,8 +887,12 @@ class ChahSamosaRepository(
         mapper = {},
     )
 
-    suspend fun sendAiSupportMessage(message: String, activeOrderId: String?): ApiResult<String> = executeCall(
-        call = { api.sendSupportMessage(SupportChatRequestDto(message = message, activeOrderId = activeOrderId)) },
+    suspend fun sendAiSupportMessage(
+        message: String,
+        activeOrderId: String?,
+        zoneId: String? = null,
+    ): ApiResult<String> = executeCall(
+        call = { api.sendSupportMessage(SupportChatRequestDto(message = message, activeOrderId = activeOrderId, zoneId = zoneId)) },
         mapper = { it.reply },
     )
 
@@ -842,12 +931,12 @@ class ChahSamosaRepository(
     }
 
     // --- Vendor Counter Operations ---
-    suspend fun fetchVendorDashboard(): ApiResult<VendorDashboardData> = executeCall(
+    suspend fun fetchVendorDashboard(userId: String = "vendor"): ApiResult<VendorDashboardData> = executeCall(
         call = { api.getVendorDashboard() },
         mapper = { dto ->
             val now = System.currentTimeMillis()
             val vendor = dto.vendor.toDomain(now)
-            VendorDashboardData(
+            val data = VendorDashboardData(
                 vendor = vendor,
                 queue = dto.queue.map { it.toDomain() },
                 menuItems = dto.menuItems.map { it.toDomain() },
@@ -892,13 +981,18 @@ class ChahSamosaRepository(
                     kycStatus = vendor.kycStatus,
                 ),
             )
+            writeSnapshot("vendor_dashboard:$userId", userId, data, VendorDashboardData::class.java)
+            data
         },
     )
 
-    suspend fun fetchVendorHistory(date: String? = null): ApiResult<VendorHistoryData> = executeCall(
+    suspend fun loadCachedVendorDashboard(userId: String): VendorDashboardData? =
+        readSnapshot("vendor_dashboard:$userId", VendorDashboardData::class.java)
+
+    suspend fun fetchVendorHistory(date: String? = null, userId: String = "vendor"): ApiResult<VendorHistoryData> = executeCall(
         call = { api.getVendorHistory(date = date) },
         mapper = { dto ->
-            VendorHistoryData(
+            val data = VendorHistoryData(
                 selectedDate = dto.selectedDate,
                 todayIst = dto.todayIst,
                 daySummary = VendorDaySummary(
@@ -952,8 +1046,14 @@ class ChahSamosaRepository(
                     totalPendingPaise = dto.lifetimeIncome?.totalPendingPaise ?: 0,
                 ),
             )
+            val dateKey = date ?: "today"
+            writeSnapshot("vendor_history:$userId:$dateKey", userId, data, VendorHistoryData::class.java)
+            data
         },
     )
+
+    suspend fun loadCachedVendorHistory(userId: String, date: String? = null): VendorHistoryData? =
+        readSnapshot("vendor_history:$userId:${date ?: "today"}", VendorHistoryData::class.java)
 
     suspend fun updateVendorOrderStatus(orderId: String, nextStatus: String, tokenCode: String? = null): ApiResult<Unit> =
         executeCall(
@@ -1227,9 +1327,16 @@ class ChahSamosaRepository(
                     configJson = it.configJson,
                 )
             }
-            triggers to steps
+            val resultPair = triggers to steps
+            writeSnapshot("ops_pipelines", "ops", CachedOpsPipelinesSnapshot(triggers, steps), CachedOpsPipelinesSnapshot::class.java)
+            resultPair
         },
     )
+
+    suspend fun loadCachedOpsPipelines(): Pair<List<PipelineTrigger>, List<PipelineStep>>? {
+        val snap = readSnapshot("ops_pipelines", CachedOpsPipelinesSnapshot::class.java) ?: return null
+        return snap.triggers to snap.steps
+    }
 
     suspend fun saveOpsPipelineSteps(triggerCode: String, steps: List<PipelineStep>): ApiResult<Unit> = executeCall(
         call = {
@@ -1286,8 +1393,15 @@ class ChahSamosaRepository(
 
     suspend fun fetchOpsRules(): ApiResult<List<PlatformRuleItem>> = executeCall(
         call = { api.getOpsRules() },
-        mapper = { dto -> dto.rules.map { PlatformRuleItem(it.ruleKey, it.ruleValueJson, it.description) } },
+        mapper = { dto ->
+            val rules = dto.rules.map { PlatformRuleItem(it.ruleKey, it.ruleValueJson, it.description) }
+            writeSnapshot("ops_rules", "ops", CachedOpsRulesSnapshot(rules), CachedOpsRulesSnapshot::class.java)
+            rules
+        },
     )
+
+    suspend fun loadCachedOpsRules(): List<PlatformRuleItem>? =
+        readSnapshot("ops_rules", CachedOpsRulesSnapshot::class.java)?.rules
 
     suspend fun saveOpsRule(ruleKey: String, valueJson: String): ApiResult<Unit> = executeCall(
         call = { api.updateOpsRules(OpsRulesPatchRequestDto(listOf(RulePatchItemDto(ruleKey, valueJson)))) },
@@ -1299,7 +1413,7 @@ class ChahSamosaRepository(
         mapper = { dto ->
             val listType = Types.newParameterizedType(List::class.java, StepTraceDto::class.java)
             val traceAdapter = moshi.adapter<List<StepTraceDto>>(listType)
-            OpsTracesBundle(
+            val bundle = OpsTracesBundle(
                 filter = dto.filter,
                 summary24h = OpsTracesSummary24h(
                     criticalCount = dto.summary24h?.criticalCount ?: 0,
@@ -1328,8 +1442,13 @@ class ChahSamosaRepository(
                     )
                 },
             )
+            writeSnapshot("ops_traces:$severity", "ops", bundle, OpsTracesBundle::class.java)
+            bundle
         },
     )
+
+    suspend fun loadCachedOpsTraces(severity: String = "PROBLEMS"): OpsTracesBundle? =
+        readSnapshot("ops_traces:$severity", OpsTracesBundle::class.java)
 
     suspend fun dismissOpsTrace(execId: String): ApiResult<Unit> = executeCall(
         call = { api.dismissOpsTrace(execId) },
@@ -1339,7 +1458,7 @@ class ChahSamosaRepository(
     suspend fun fetchOpsEodDashboard(): ApiResult<OpsEodDashboardData> = executeCall(
         call = { api.getOpsEodDashboard() },
         mapper = { dto ->
-            OpsEodDashboardData(
+            val data = OpsEodDashboardData(
                 todayIst = dto.todayIst,
                 runs = dto.runs.map {
                     OpsEodRunLog(
@@ -1409,8 +1528,13 @@ class ChahSamosaRepository(
                     )
                 },
             )
+            writeSnapshot("ops_eod", "ops", data, OpsEodDashboardData::class.java)
+            data
         },
     )
+
+    suspend fun loadCachedOpsEod(): OpsEodDashboardData? =
+        readSnapshot("ops_eod", OpsEodDashboardData::class.java)
 
     suspend fun runOpsEodNow(vendorId: String? = null): ApiResult<String> = executeCall(
         call = { api.runOpsEod(OpsEodRunRequestDto(vendorId = vendorId)) },
@@ -1457,11 +1581,42 @@ class ChahSamosaRepository(
     suspend fun fetchOpsBypassAlerts(): ApiResult<List<VendorBypassAlert>> = executeCall(
         call = { api.getOpsBypassAlerts() },
         mapper = { dto ->
-            dto.vendors.map {
+            val alerts = dto.vendors.map {
                 VendorBypassAlert(it.id, it.name, it.zoneId, it.bypassRiskScore, it.bypassFlagStatus, it.dailyOrderCount)
             }
+            writeSnapshot("ops_bypass", "ops", CachedOpsBypassSnapshot(alerts), CachedOpsBypassSnapshot::class.java)
+            alerts
         },
     )
+
+    suspend fun loadCachedOpsBypassAlerts(): List<VendorBypassAlert>? =
+        readSnapshot("ops_bypass", CachedOpsBypassSnapshot::class.java)?.alerts
+
+    private suspend fun <T> writeSnapshot(
+        cacheKey: String,
+        userId: String,
+        value: T,
+        clazz: Class<T>,
+    ) {
+        runCatching {
+            val json = moshi.adapter(clazz).toJson(value)
+            cacheDao.upsertSnapshot(
+                CachedSnapshotEntity(
+                    cacheKey = cacheKey,
+                    userId = userId,
+                    jsonPayload = json,
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+        }.onFailure { e ->
+            Log.w("ChahCache", "Snapshot write failed for $cacheKey: ${e.message}")
+        }
+    }
+
+    private suspend fun <T> readSnapshot(cacheKey: String, clazz: Class<T>): T? = runCatching {
+        val row = cacheDao.getSnapshot(cacheKey) ?: return@runCatching null
+        moshi.adapter(clazz).fromJson(row.jsonPayload)
+    }.getOrNull()
 
     // --- Shared HTTP & RFC 7807 Error Mapper ---
     private suspend fun <DTO, T> executeCall(

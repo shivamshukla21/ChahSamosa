@@ -92,6 +92,8 @@ import com.chahsamosa.R
 import com.chahsamosa.domain.model.AppRole
 import com.chahsamosa.domain.model.UserSessionProfile
 import com.chahsamosa.ui.common.ChahExpressiveScreenTransition
+import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
+import com.chahsamosa.ui.common.ConnectivityStatusBanner
 import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.common.ProblemErrorCard
 import com.chahsamosa.ui.common.WorkspaceSwitcherChip
@@ -125,9 +127,18 @@ fun OpsWorkspaceShell(
 ) {
     var currentTab by rememberSaveable { mutableStateOf(OpsTab.PIPELINES) }
     val state by opsViewModel.uiState.collectAsStateWithLifecycle()
+    val isOnline by opsViewModel.isOnline.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    LaunchedEffect(session.userId) { opsViewModel.refreshAll(forceRefresh = false, userId = session.userId) }
+    LaunchedEffect(session.userId, currentTab) {
+        opsViewModel.bindAndLoadTab(currentTab.name, session.userId)
+    }
+
+    LaunchedEffect(Unit) {
+        opsViewModel.reconnectEvents.collect {
+            opsViewModel.refreshOnReconnect(currentTab.name)
+        }
+    }
 
     LaunchedEffect(state.bannerMessage) {
         val msg = state.bannerMessage
@@ -237,7 +248,7 @@ fun OpsWorkspaceShell(
                                 availableRoles = session.roles,
                                 onSelectRole = onSwitchWorkspace,
                             )
-                            IconButton(onClick = { opsViewModel.refreshAll(forceRefresh = true) }) {
+                            IconButton(onClick = { opsViewModel.refreshTab(currentTab.name, forceRefresh = true) }) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.cd_refresh))
                             }
                             IconButton(
@@ -253,9 +264,16 @@ fun OpsWorkspaceShell(
                         }
                     }
 
+                    ConnectivityStatusBanner(
+                        isOnline = isOnline,
+                        isSyncing = state.isReconnectingSync,
+                        hasCachedData = state.triggers.isNotEmpty() || state.rules.isNotEmpty() || state.eodDashboard.vendors.isNotEmpty() || state.traces.isNotEmpty(),
+                        onRetry = { opsViewModel.refreshTab(currentTab.name, forceRefresh = true) },
+                    )
+
                     if (state.error != null) {
                         Box(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                            ProblemErrorCard(error = state.error!!, onRetry = { opsViewModel.refreshAll(forceRefresh = true) })
+                            ProblemErrorCard(error = state.error!!, onRetry = { opsViewModel.refreshTab(currentTab.name, forceRefresh = true) })
                         }
                     }
 
@@ -430,7 +448,15 @@ private fun OpsPipelinesTab(
             }
         }
 
-        if (state.activeTriggerSteps.isEmpty()) {
+        if (state.isLoading && state.activeTriggerSteps.isEmpty()) {
+            item(key = "ops_pipelines_first_load") {
+                ChahFoodFirstLoadAnimation(
+                    title = "Loading Saga Pipelines",
+                    subtitle = "Syncing triggers & workflow steps",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        } else if (state.activeTriggerSteps.isEmpty()) {
             item {
                 EmptyStateCard(
                     title = "No Pipeline Steps Loaded",
@@ -581,7 +607,15 @@ private fun OpsRulesAndBypassTab(
             }
         }
 
-        if (safeBypassAlerts.isEmpty()) {
+        if (state.isLoading && safeBypassAlerts.isEmpty() && safeRules.isEmpty()) {
+            item(key = "ops_rules_first_load") {
+                ChahFoodFirstLoadAnimation(
+                    title = "Loading Platform Rules",
+                    subtitle = "Syncing dynamic configs & leakage alerts",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        } else if (safeBypassAlerts.isEmpty()) {
             item(key = "empty_bypass") {
                 EmptyStateCard(
                     title = "No Vendor Leakage Alerts",
@@ -628,14 +662,14 @@ private fun OpsRulesAndBypassTab(
             Text("Live Dynamic Business Rules (${safeRules.size})", style = MaterialTheme.typography.titleMedium)
         }
 
-        if (safeRules.isEmpty()) {
+        if (safeRules.isEmpty() && !state.isLoading) {
             item(key = "empty_rules") {
                 EmptyStateCard(
                     title = "No Rules Loaded Yet",
                     subtitle = "Tap Refresh in the top bar to load live platform_rules from Cloudflare D1.",
                 )
             }
-        } else {
+        } else if (safeRules.isNotEmpty()) {
             items(safeRules, key = { "rule_${it.ruleKey}" }) { rule ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -877,7 +911,15 @@ private fun OpsTracesTab(
                 }
             }
 
-            if (safeTraces.isEmpty()) {
+            if (state.isLoading && safeTraces.isEmpty()) {
+                item(key = "ops_traces_first_load") {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Loading Trigger Traces",
+                        subtitle = "Syncing recent executions & audit logs",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            } else if (safeTraces.isEmpty()) {
                 item(key = "empty_traces") {
                     EmptyStateCard(
                         title = if (state.traceFilter == "PROBLEMS") "All Systems Healthy (0 Problems)" else "No Matching Traces",

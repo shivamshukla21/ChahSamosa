@@ -1147,6 +1147,7 @@ data class OpsBypassResponseDto(
 data class SupportChatRequestDto(
     val message: String,
     val activeOrderId: String? = null,
+    val zoneId: String? = null,
 )
 
 @JsonClass(generateAdapter = true)

@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.chahsamosa.domain.model.OpsPendingEodVendor
 import com.chahsamosa.domain.model.OpsVendorDirectoryItem
 import com.chahsamosa.domain.model.formatRupees
+import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
 import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.theme.JetBrainsMonoFontFamily
 import com.chahsamosa.ui.viewmodel.OpsUiState
@@ -99,6 +100,15 @@ fun OpsEodAndAuditTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        if (state.isLoading && directoryVendors.isEmpty() && pendingVendors.isEmpty() && eodBatches.isEmpty()) {
+            item(key = "ops_eod_first_load_anim") {
+                ChahFoodFirstLoadAnimation(
+                    title = "Loading EOD Ledger",
+                    subtitle = "Syncing vendor payouts & route status",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
         // 1. EOD Control Header Card
         item {
             Card(

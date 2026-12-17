@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -46,6 +47,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -450,5 +452,280 @@ fun LivePulseDot(
                 .clip(CircleShape)
                 .background(color),
         )
+    }
+}
+
+/**
+ * Original ChahSamosa circular dial + golden samosa + steaming kulhad animation shown
+ * ONLY on a screen/tab's very first uncached load — keeps subsequent cached transitions instantaneous.
+ */
+@Composable
+fun ChahFoodFirstLoadAnimation(
+    title: String = "Brewing Fresh & Hot",
+    subtitle: String = "Fresh chai & samosa, right on time",
+    modifier: Modifier = Modifier,
+) {
+    val infinite = rememberInfiniteTransition(label = "chah_food_first_load")
+    val dialSweep by infinite.animateFloat(
+        initialValue = -90f,
+        targetValue = 270f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1650, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "dial_sweep",
+    )
+    val floatBob by infinite.animateFloat(
+        initialValue = -4f,
+        targetValue = 4f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "food_bob",
+    )
+    val steamPhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2f * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "food_steam",
+    )
+
+    Column(
+        modifier = modifier
+            .padding(horizontal = 24.dp, vertical = 28.dp)
+            .testTag("chah_food_first_load_animation"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            modifier = Modifier.size(152.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cx = size.width / 2f
+                val cy = size.height / 2f
+                val outerR = size.minDimension * 0.45f
+
+                // Soft circular dial backdrop
+                drawCircle(
+                    color = Color(0xFFF6EFE8),
+                    radius = outerR,
+                    center = Offset(cx, cy),
+                )
+
+                // Clock-style subtle radial tick marks around the edge
+                for (i in 0 until 12) {
+                    val angleRad = (i * 30.0) * PI / 180.0
+                    val innerTick = outerR * 0.84f
+                    val outerTick = outerR * 0.92f
+                    drawLine(
+                        color = Color(0xFFD7C8B8),
+                        start = Offset(
+                            cx + (innerTick * cos(angleRad)).toFloat(),
+                            cy + (innerTick * sin(angleRad)).toFloat(),
+                        ),
+                        end = Offset(
+                            cx + (outerTick * cos(angleRad)).toFloat(),
+                            cy + (outerTick * sin(angleRad)).toFloat(),
+                        ),
+                        strokeWidth = if (i % 3 == 0) 3.dp.toPx() else 1.8.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                }
+
+                // Sweeping saffron-terracotta on-time arc
+                val arcInset = outerR * 0.04f
+                drawArc(
+                    brush = Brush.sweepGradient(
+                        colors = listOf(
+                            Color(0xFFFF8A65),
+                            Color(0xFFD84315),
+                            Color(0xFFFFB74D),
+                            Color(0xFFD84315),
+                        ),
+                    ),
+                    startAngle = dialSweep,
+                    sweepAngle = 115f,
+                    useCenter = false,
+                    topLeft = Offset(cx - outerR + arcInset, cy - outerR + arcInset),
+                    size = Size((outerR - arcInset) * 2f, (outerR - arcInset) * 2f),
+                    style = Stroke(width = 4.2.dp.toPx(), cap = StrokeCap.Round),
+                )
+
+                // Gently bobbing Golden Samosa + Terracotta Kulhad pair inside dial
+                val dy = floatBob.dp.toPx()
+
+                // Steam wisps above kulhad
+                for (sIdx in 0..1) {
+                    val sx = cx + 10.dp.toPx() + sIdx * 9.dp.toPx()
+                    val phase = steamPhase + sIdx * 1.4f
+                    val steamPath = Path().apply {
+                        moveTo(sx, cy - 12.dp.toPx() + dy)
+                        cubicTo(
+                            sx - sin(phase) * 4.dp.toPx(),
+                            cy - 19.dp.toPx() + dy,
+                            sx + sin(phase) * 4.dp.toPx(),
+                            cy - 26.dp.toPx() + dy,
+                            sx,
+                            cy - 33.dp.toPx() + dy,
+                        )
+                    }
+                    drawPath(
+                        path = steamPath,
+                        color = Color(0xFFD84315).copy(alpha = 0.55f),
+                        style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
+                    )
+                }
+
+                // Golden crispy Samosa triangle (left)
+                val samosaPath = Path().apply {
+                    moveTo(cx - 16.dp.toPx(), cy - 14.dp.toPx() + dy)
+                    lineTo(cx + 2.dp.toPx(), cy + 20.dp.toPx() + dy)
+                    lineTo(cx - 34.dp.toPx(), cy + 16.dp.toPx() + dy)
+                    close()
+                }
+                drawPath(
+                    path = samosaPath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(Color(0xFFFFCA28), Color(0xFFE68A00)),
+                    ),
+                )
+                drawPath(
+                    path = samosaPath,
+                    color = Color(0xFFB35300),
+                    style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round),
+                )
+
+                // Terracotta Kulhad cup (right)
+                val kCx = cx + 14.dp.toPx()
+                val cupTop = cy - 4.dp.toPx() + dy
+                val cupBot = cy + 22.dp.toPx() + dy
+                val cupPath = Path().apply {
+                    moveTo(kCx - 13.dp.toPx(), cupTop)
+                    lineTo(kCx + 13.dp.toPx(), cupTop)
+                    lineTo(kCx + 8.dp.toPx(), cupBot)
+                    lineTo(kCx - 8.dp.toPx(), cupBot)
+                    close()
+                }
+                drawPath(
+                    path = cupPath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(Color(0xFFD85B2B), Color(0xFF9E3310)),
+                    ),
+                )
+                drawRoundRect(
+                    color = Color(0xFFFFB74D),
+                    topLeft = Offset(kCx - 14.5.dp.toPx(), cupTop - 3.dp.toPx()),
+                    size = Size(29.dp.toPx(), 4.5.dp.toPx()),
+                    cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+                )
+            }
+        }
+
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onBackground,
+        )
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+        ) {
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Slim top status banner shown when offline (while keeping cached screen intact)
+ * or briefly when internet reconnects and auto-sync runs.
+ */
+@Composable
+fun ConnectivityStatusBanner(
+    isOnline: Boolean,
+    isSyncing: Boolean,
+    hasCachedData: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = !isOnline || isSyncing,
+        modifier = modifier,
+    ) {
+        val bgColor = if (!isOnline) Color(0xFF3E2723) else Color(0xFF1B5E20)
+        Surface(
+            color = bgColor,
+            shape = RoundedCornerShape(14.dp),
+            shadowElevation = 2.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .testTag("connectivity_status_banner"),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                LivePulseDot(
+                    color = if (!isOnline) Color(0xFFFF8A65) else Color(0xFF81C784),
+                    size = 7.dp,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (!isOnline) {
+                            "No Internet Connection"
+                        } else {
+                            "Internet Connected • Syncing..."
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                    Text(
+                        text = if (!isOnline) {
+                            if (hasCachedData) "Showing your last saved screen" else "Connect to internet to load live data"
+                        } else {
+                            "Refreshing latest updates for you"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.85f),
+                    )
+                }
+                if (!isOnline) {
+                    Surface(
+                        onClick = onRetry,
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color.White.copy(alpha = 0.16f),
+                        modifier = Modifier.height(48.dp),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        ) {
+                            Text(
+                                text = "Retry",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
