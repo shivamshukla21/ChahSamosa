@@ -2,7 +2,7 @@ import { constantTimeEqual, getIstDateKey, getIstMonthKey, haversineMeters, hmac
 import { runVendorEodSettlement } from './eod';
 import { createUnifiedRefund, type PaymentProviderName } from './paymentProvider';
 import { createRazorpayRefund, ensureRazorpayPaymentCaptured } from './razorpay';
-import { sendFcmPushToUser } from './push';
+import { sendFcmPushToUser, sendFcmPushToZoneCustomers } from './push';
 import { processServedOrderMilestonesAndReferrals } from './referrals';
 import {
   AppHttpError,
@@ -530,6 +530,22 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         lineTotalPaise: number;
       }>;
 
+      const rzpPayId = ((ctx.state.razorpayPaymentId as string | undefined) ?? '').trim();
+      const rzpOrdId = ((ctx.state.razorpayOrderId as string | undefined) ?? '').trim();
+      if (rzpPayId || rzpOrdId) {
+        const existingBeforeInsert = await ctx.env.DB.prepare(
+          `SELECT id FROM orders
+           WHERE (razorpay_payment_id IS NOT NULL AND razorpay_payment_id = ?)
+              OR (razorpay_order_id IS NOT NULL AND razorpay_order_id = ?)
+           LIMIT 1`,
+        )
+          .bind(rzpPayId || '__none__', rzpOrdId || '__none__')
+          .first<{ id: string }>();
+        if (existingBeforeInsert) {
+          throw new AppHttpError(409, 'DUPLICATE_PAYMENT_PROOF', 'Payment Already Used', 'This Razorpay payment ID has already been applied to an order.');
+        }
+      }
+
       const prefixPool = String(config.prefixPool ?? 'ABCDEFGHJKLMNPQRSTUVWXYZ');
       const letter = prefixPool[Math.floor(Math.random() * prefixPool.length)];
       const num = String((Number(pricing.nextDailyCount) % 90) + 10);
@@ -686,10 +702,11 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         )
         .run();
 
-      // Non-blocking WebSocket push, high-priority FCM background push for vendor, and KV invalidation
+      // Non-blocking WebSocket push, high-priority FCM background push for vendor & customer, and KV invalidation
       const grossPaise = Number(pricing.grossPaise ?? 0);
       const itemsSummary = String(ctx.state.itemsSummary ?? 'New Prepaid Order');
       const ownerUserId = String(vendor.owner_user_id ?? '');
+      const vendorName = String(vendor.name ?? 'Tapri Counter');
       ctx.executionCtx.waitUntil(
         Promise.all([
           ctx.env.CACHE_KV.delete(`menu:${String(vendor.id)}`),
@@ -704,8 +721,8 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
           }),
           ownerUserId
             ? sendFcmPushToUser(ctx.env, ownerUserId, 'VENDOR', {
-                title: `New Order #${tokenCode} • ₹${(grossPaise / 100).toFixed(grossPaise % 100 === 0 ? 0 : 2)}`,
-                body: `${itemsSummary} • Tap to prepare`,
+                title: `Payment Received • #${tokenCode} (₹${(grossPaise / 100).toFixed(grossPaise % 100 === 0 ? 0 : 2)})`,
+                body: `${itemsSummary} • Tap to start preparing`,
                 channelId: 'chah_vendor_orders',
                 type: 'NEW_ORDER',
                 orderId,
@@ -715,6 +732,17 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
                 amountPaise: grossPaise,
               })
             : Promise.resolve(),
+          sendFcmPushToUser(ctx.env, ctx.userId, 'CUSTOMER', {
+            title: `Order #${tokenCode} Confirmed!`,
+            body: `Paid to ${vendorName} (${itemsSummary}). Live status & pickup QR active.`,
+            channelId: 'chah_customer_updates_v2',
+            type: 'ORDER_STATUS',
+            orderId,
+            tokenCode,
+            status: 'NEW',
+            vendorId: String(vendor.id),
+            amountPaise: grossPaise,
+          }),
         ]),
       );
     },
@@ -767,11 +795,12 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
   FreshBatchBroadcast: {
     async execute(ctx, config) {
       const vendorId = String(ctx.payload.vendorId ?? '');
-      const itemName = String(ctx.payload.itemName ?? 'Hot Aloo Samosa').slice(0, 60);
-      const batchQty = Math.max(1, Math.min(200, Math.floor(Number(ctx.payload.batchQty ?? 20))));
-      const vendor = await ctx.env.DB.prepare(`SELECT id, zone_id, name FROM vendors WHERE id = ? AND owner_user_id = ?`)
+      const itemName = String(ctx.payload.itemName ?? 'Fresh Samosa').trim().slice(0, 80) || 'Fresh Samosa';
+      const rawQty = ctx.payload.batchQty == null ? 0 : Math.floor(Number(ctx.payload.batchQty));
+      const batchQty = Number.isFinite(rawQty) && rawQty > 0 ? Math.min(200, rawQty) : 0;
+      const vendor = await ctx.env.DB.prepare(`SELECT id, zone_id, pincode, name FROM vendors WHERE id = ? AND owner_user_id = ?`)
         .bind(vendorId, ctx.userId)
-        .first<{ id: string; zone_id: string; name: string }>();
+        .first<{ id: string; zone_id: string; pincode: string | null; name: string }>();
       if (!vendor) {
         throw new AppHttpError(403, 'VENDOR_OWNERSHIP_REQUIRED', 'Forbidden', 'Only the verified tapri owner can broadcast a Fresh Batch.');
       }
@@ -779,7 +808,10 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       const now = Date.now();
       const ttlMin = Number(config.ttlMinutes ?? 20);
       const alertId = `fb_${crypto.randomUUID().slice(0, 12)}`;
-      const message = `${vendor.name}: ${batchQty} piping hot ${itemName} just out of the kadhai!`;
+      const message =
+        batchQty > 0
+          ? `${vendor.name}: ${batchQty} piping hot ${itemName} just out of the kadhai!`
+          : `${vendor.name}: Fresh ${itemName} available now!`;
 
       await ctx.env.DB.prepare(
         `INSERT INTO fresh_batch_alerts (id, vendor_id, zone_id, item_name, batch_qty, message, created_at, expires_at)
@@ -789,9 +821,10 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         .run();
 
       ctx.executionCtx.waitUntil(
-        (async () => {
-          await ctx.env.CACHE_KV.delete(`vendors:${vendor.zone_id}`);
-          await broadcastToVendorBoard(ctx.env, vendor.id, {
+        Promise.all([
+          ctx.env.CACHE_KV.delete(`vendors:${vendor.zone_id}`),
+          vendor.pincode ? ctx.env.CACHE_KV.delete(`vendors:${vendor.zone_id}:${vendor.pincode}`) : Promise.resolve(),
+          broadcastToVendorBoard(ctx.env, vendor.id, {
             type: 'FRESH_BATCH_ALERT',
             alertId,
             vendorId: vendor.id,
@@ -800,8 +833,15 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
             batchQty,
             message,
             createdAt: now,
-          });
-        })(),
+          }),
+          sendFcmPushToZoneCustomers(ctx.env, vendor.zone_id, {
+            title: batchQty > 0 ? `${vendor.name}: ${batchQty} Hot ${itemName}!` : `Fresh Batch at ${vendor.name}!`,
+            body: message,
+            channelId: 'chah_fresh_batches',
+            type: 'FRESH_BATCH_ALERT',
+            vendorId: vendor.id,
+          }),
+        ]),
       );
 
       ctx.state.alertId = alertId;
@@ -962,7 +1002,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
             body: refundId
               ? `${vendorName} • Instant refund (${refundId}) initiated to your UPI account.`
               : `${vendorName} • Order cancelled & coins/refund updated.`,
-            channelId: 'chah_customer_updates',
+            channelId: 'chah_customer_updates_v2',
             type: 'ORDER_CANCELLED_REFUND',
             orderId: String(order.id),
             tokenCode,

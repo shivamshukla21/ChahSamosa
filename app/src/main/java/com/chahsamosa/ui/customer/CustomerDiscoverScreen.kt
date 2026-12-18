@@ -66,7 +66,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -97,6 +96,7 @@ import com.chahsamosa.domain.model.UserSessionProfile
 import com.chahsamosa.domain.model.formatRupees
 import com.chahsamosa.ui.common.BackendStatusBanner
 import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
+import com.chahsamosa.ui.common.ChahPullToRefreshBox
 import com.chahsamosa.ui.common.CustomerTapriQrScannerDialog
 import com.chahsamosa.ui.common.DualVerificationBanner
 import com.chahsamosa.ui.common.EmptyStateCard
@@ -184,7 +184,7 @@ fun CustomerDiscoverScreen(
         }
     }
 
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = state.isPullRefreshingDiscovery,
         onRefresh = onRefresh,
         modifier = Modifier
@@ -503,7 +503,11 @@ fun CustomerDiscoverScreen(
                             ) {
                                 Column(modifier = Modifier.padding(14.dp).width(240.dp)) {
                                     Text(
-                                        text = "${alert.batchQty} HOT LEFT • ${alert.vendorName}",
+                                        text = if (alert.batchQty > 0) {
+                                            "${alert.batchQty} HOT LEFT • ${alert.vendorName}"
+                                        } else {
+                                            "FRESH BATCH • ${alert.vendorName}"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.Bold,
@@ -991,7 +995,7 @@ fun CustomerTapriMenuScreen(
             }
         }
 
-        PullToRefreshBox(
+        ChahPullToRefreshBox(
             isRefreshing = state.menuLoading && state.menuItems.isNotEmpty(),
             onRefresh = onRefreshMenu,
             modifier = Modifier.weight(1f),

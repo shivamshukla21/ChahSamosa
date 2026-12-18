@@ -35,7 +35,7 @@ import {
   type PaymentProviderName,
 } from './paymentProvider';
 import { executeTriggerPipeline, loadDynamicRules, replayTriggerExecution } from './pipeline';
-import { sendFcmPushToUser } from './push';
+import { isFirebasePushConfigured, sendFcmPushToUser } from './push';
 import {
   applyReferralCodeForUser,
   ensureUserReferralCode,
@@ -1182,36 +1182,135 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
   const activeProvider = resolveActivePaymentProvider(c.env, rules);
   const merchantTxnId = `CS${Date.now().toString(36).toUpperCase()}${crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase()}`;
 
+  const checkoutIntent = (body.checkoutPayload && typeof body.checkoutPayload === 'object')
+    ? (body.checkoutPayload as Record<string, unknown>)
+    : null;
+
   let routeTransfer: { vendorAccountId: string; vendorTransferPaise: number; vendorId: string; onHold?: boolean } | undefined;
-  if (activeProvider === 'RAZORPAY_UPI_INTENT' && purpose === 'ORDER' && vendorId) {
-    const [vendorRow, priorOrdersRow] = await Promise.all([
-      c.env.DB.prepare(`SELECT id, razorpay_account_id, kyc_status, zero_commission_until FROM vendors WHERE id = ? LIMIT 1`)
+  if (purpose === 'ORDER') {
+    if (!vendorId) {
+      throw new AppHttpError(400, 'VENDOR_REQUIRED', 'Vendor Missing', 'Select a tapri counter before starting payment.');
+    }
+
+    const [vendorRow, priorOrdersRow, vendorMenuRes] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT id, name, is_open, accepts_preorders, razorpay_account_id, kyc_status, zero_commission_until
+         FROM vendors WHERE id = ? LIMIT 1`,
+      )
         .bind(vendorId)
-        .first<{ id: string; razorpay_account_id: string | null; kyc_status: string; zero_commission_until: number }>(),
+        .first<{
+          id: string;
+          name: string;
+          is_open: number;
+          accepts_preorders: number;
+          razorpay_account_id: string | null;
+          kyc_status: string;
+          zero_commission_until: number;
+        }>(),
       c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM orders WHERE customer_id = ? AND vendor_id = ? AND status != 'CANCELLED'`)
         .bind(auth.sub, vendorId)
         .first<{ cnt: number }>(),
+      c.env.DB.prepare(
+        `SELECT id, name, stock_qty, is_available, is_available_today, is_auto_stock
+         FROM menu_items WHERE vendor_id = ?`,
+      )
+        .bind(vendorId)
+        .all<{
+          id: string;
+          name: string;
+          stock_qty: number;
+          is_available: number;
+          is_available_today: number;
+          is_auto_stock: number;
+        }>(),
     ]);
 
-    const cleanRouteAcc = vendorRow?.razorpay_account_id?.trim() ?? '';
-    if (isValidRazorpayRouteAccountId(cleanRouteAcc) && vendorRow?.kyc_status === 'VERIFIED') {
-      const now = Date.now();
-      const bps =
-        Number(vendorRow.zero_commission_until ?? 0) > now
-          ? 0
-          : (priorOrdersRow?.cnt ?? 0) > 0
-            ? Number(rules.repeat_order_commission_bps ?? '200')
-            : Number(rules.discovery_order_commission_bps ?? '800');
-      const commission = Math.round((amountPaise * bps) / 10_000);
-      const gst = Math.round((commission * 18) / 100);
-      const transferPaise = Math.max(0, amountPaise - commission - gst);
-      if (transferPaise > 0) {
-        routeTransfer = {
-          vendorAccountId: cleanRouteAcc,
-          vendorTransferPaise: transferPaise,
-          vendorId: vendorRow.id,
-          onHold: false,
-        };
+    if (!vendorRow || Number(vendorRow.is_open ?? 0) !== 1) {
+      throw new AppHttpError(
+        409,
+        'VENDOR_CLOSED',
+        'Tapri Closed',
+        `${vendorRow?.name ?? 'This tapri'} is currently closed and not accepting orders right now.`,
+      );
+    }
+
+    const requestedMode = String(checkoutIntent?.orderMode ?? 'PREORDER').toUpperCase();
+    if (requestedMode === 'PREORDER' && Number(vendorRow.accepts_preorders ?? 1) !== 1) {
+      throw new AppHttpError(
+        409,
+        'PREORDERS_DISABLED',
+        'Walk-In Only',
+        `${vendorRow.name} is currently only accepting Walk-In orders.`,
+      );
+    }
+
+    const menuRows = vendorMenuRes.results ?? [];
+    const activeTodayItems = menuRows.filter((m) => Number(m.is_available ?? 0) === 1 && Number(m.is_available_today ?? 0) === 1);
+    if (menuRows.length > 0 && activeTodayItems.length === 0) {
+      throw new AppHttpError(
+        409,
+        'VENDOR_UNAVAILABLE',
+        'Not Accepting Orders',
+        `${vendorRow.name} has paused incoming orders right now (Not Available).`,
+      );
+    }
+
+    const requestedItems = Array.isArray(checkoutIntent?.items)
+      ? (checkoutIntent!.items as Array<Record<string, unknown>>)
+      : [];
+    if (requestedItems.length === 0) {
+      throw new AppHttpError(400, 'EMPTY_CART', 'Cart Empty', 'Add at least one item before proceeding to payment.');
+    }
+
+    const menuById = new Map(menuRows.map((m) => [m.id, m]));
+    for (const line of requestedItems) {
+      const itemId = String(line.menuItemId ?? '').trim();
+      const qty = Math.max(0, Math.floor(Number(line.qty ?? 0)));
+      if (!itemId || qty <= 0) {
+        throw new AppHttpError(400, 'INVALID_CART_ITEM', 'Invalid Item', 'Invalid item quantity in cart.');
+      }
+      const liveItem = menuById.get(itemId);
+      if (!liveItem || Number(liveItem.is_available ?? 0) !== 1) {
+        throw new AppHttpError(409, 'ITEM_UNAVAILABLE', 'Item Removed', 'An item in your cart was removed by the vendor. Refreshing live menu.');
+      }
+      if (Number(liveItem.is_available_today ?? 0) !== 1) {
+        throw new AppHttpError(409, 'ITEM_UNAVAILABLE', 'Item Paused', `${liveItem.name} is currently unavailable at ${vendorRow.name}.`);
+      }
+      const isAuto = Number(liveItem.is_auto_stock ?? 0) === 1;
+      const liveStock = Number(liveItem.stock_qty ?? 0);
+      if (!isAuto && liveStock < qty) {
+        throw new AppHttpError(
+          409,
+          'INSUFFICIENT_STOCK',
+          liveStock <= 0 ? 'Out of Stock' : 'Low Live Stock',
+          liveStock <= 0
+            ? `${liveItem.name} just sold out at ${vendorRow.name}!`
+            : `Only ${liveStock} left for ${liveItem.name} (you requested ${qty}).`,
+        );
+      }
+    }
+
+    if (activeProvider === 'RAZORPAY_UPI_INTENT') {
+      const cleanRouteAcc = vendorRow.razorpay_account_id?.trim() ?? '';
+      if (isValidRazorpayRouteAccountId(cleanRouteAcc) && vendorRow.kyc_status === 'VERIFIED') {
+        const now = Date.now();
+        const bps =
+          Number(vendorRow.zero_commission_until ?? 0) > now
+            ? 0
+            : (priorOrdersRow?.cnt ?? 0) > 0
+              ? Number(rules.repeat_order_commission_bps ?? '200')
+              : Number(rules.discovery_order_commission_bps ?? '800');
+        const commission = Math.round((amountPaise * bps) / 10_000);
+        const gst = Math.round((commission * 18) / 100);
+        const transferPaise = Math.max(0, amountPaise - commission - gst);
+        if (transferPaise > 0) {
+          routeTransfer = {
+            vendorAccountId: cleanRouteAcc,
+            vendorTransferPaise: transferPaise,
+            vendorId: vendorRow.id,
+            onHold: false,
+          };
+        }
       }
     }
   }
@@ -1237,9 +1336,6 @@ app.post('/api/v1/payments/razorpay/order', authGuardMiddleware, requireIdempote
 
   // Save checkout intent before UPI app / checkout opens so if the user closes the app or presses Back
   // right after UPI payment succeeds, webhook or /orders/me automatically recovers the paid order!
-  const checkoutIntent = (body.checkoutPayload && typeof body.checkoutPayload === 'object')
-    ? (body.checkoutPayload as Record<string, unknown>)
-    : null;
   if (checkoutIntent || purpose === 'CHAHPASS') {
     const now = Date.now();
     await c.env.DB.prepare(
@@ -1513,6 +1609,14 @@ app.post('/api/v1/orders/:orderId/rate', authGuardMiddleware, async (c) => {
 });
 
 const CHECKOUT_STALE_WINDOW_MS = 15 * 60 * 1000;
+const CHECKOUT_REFUNDABLE_FAILURE_CODES = new Set([
+  'INSUFFICIENT_STOCK',
+  'ITEM_NOT_FOUND',
+  'VENDOR_UNAVAILABLE',
+  'PREORDERS_DISABLED',
+  'OUTSIDE_TAPRI_RADIUS',
+  'INSUFFICIENT_CHAHCOINS',
+]);
 
 async function handleFailedPaidCheckoutAutoCancel(params: {
   env: Env;
@@ -1531,7 +1635,7 @@ async function handleFailedPaidCheckoutAutoCancel(params: {
   const now = Date.now();
 
   const existingOrder = await env.DB.prepare(
-    `SELECT id, token_code, refund_id, customer_paid_paise, gross_paise, instant_discount_paise
+    `SELECT id, token_code, status, refund_id, customer_paid_paise, gross_paise, instant_discount_paise
      FROM orders
      WHERE (razorpay_order_id IS NOT NULL AND razorpay_order_id = ?) OR (razorpay_payment_id IS NOT NULL AND razorpay_payment_id = ?)
      LIMIT 1`,
@@ -1540,6 +1644,7 @@ async function handleFailedPaidCheckoutAutoCancel(params: {
     .first<{
       id: string;
       token_code: string;
+      status: string;
       refund_id: string | null;
       customer_paid_paise: number;
       gross_paise: number;
@@ -1549,11 +1654,12 @@ async function handleFailedPaidCheckoutAutoCancel(params: {
 
   if (existingOrder) {
     if (razorpayOrderId) {
+      const targetCheckoutStatus = existingOrder.status === 'CANCELLED' ? 'FAILED_REFUNDED' : 'COMPLETED';
       await env.DB.prepare(
-        `UPDATE pending_razorpay_checkouts SET status = 'FAILED_REFUNDED', recovered_order_id = ?, updated_at = ?
+        `UPDATE pending_razorpay_checkouts SET status = ?, recovered_order_id = ?, updated_at = ?
          WHERE razorpay_order_id = ? AND status = 'PENDING'`,
       )
-        .bind(existingOrder.id, now, razorpayOrderId)
+        .bind(targetCheckoutStatus, existingOrder.id, now, razorpayOrderId)
         .run()
         .catch(() => null);
     }
@@ -1569,19 +1675,30 @@ async function handleFailedPaidCheckoutAutoCancel(params: {
 
   const pendingRow = razorpayOrderId
     ? await env.DB.prepare(
-        `SELECT vendor_id, amount_paise, payment_provider, payload_json, idempotency_key
+        `SELECT vendor_id, amount_paise, status, recovered_order_id, payment_provider, payload_json, idempotency_key
          FROM pending_razorpay_checkouts WHERE razorpay_order_id = ? LIMIT 1`,
       )
         .bind(razorpayOrderId)
         .first<{
           vendor_id: string | null;
           amount_paise: number;
+          status: string;
+          recovered_order_id: string | null;
           payment_provider: string | null;
           payload_json: string | null;
           idempotency_key: string;
         }>()
         .catch(() => null)
     : null;
+
+  if (pendingRow?.status === 'COMPLETED') {
+    return {
+      orderId: pendingRow.recovered_order_id ?? '',
+      tokenCode: '',
+      refundId: null,
+      refundedPaise: 0,
+    };
+  }
 
   let mergedPayload = savedPayload;
   if ((!mergedPayload.items || !Array.isArray(mergedPayload.items)) && pendingRow?.payload_json) {
@@ -1733,7 +1850,7 @@ async function handleFailedPaidCheckoutAutoCancel(params: {
     sendFcmPushToUser(env, userId, 'CUSTOMER', {
       title: `Order #${tokenCode} Auto-Cancelled & Refunded`,
       body: `${vendor?.name ?? 'Tapri'} stock ran out right before confirmation. ${refundId ? `Refund ${refundId}` : 'Instant refund'} initiated for ₹${(refundedPaise / 100).toFixed(0)}.`,
-      channelId: 'chah_customer_updates',
+      channelId: 'chah_customer_updates_v2',
       type: 'ORDER_CANCELLED_REFUND',
       orderId,
       tokenCode,
@@ -1877,11 +1994,25 @@ async function recoverPendingCheckoutForRazorpayOrder(
     return true;
   } catch (err) {
     // If order already created concurrently by client, mark completed
-    const after = await env.DB.prepare(
+    let after = await env.DB.prepare(
       `SELECT id FROM orders WHERE razorpay_order_id = ? OR razorpay_payment_id = ? LIMIT 1`,
     )
       .bind(razorpayOrderId, razorpayPaymentId)
       .first<{ id: string }>();
+    if (!after && err instanceof AppHttpError && err.code === 'TRIGGER_CONFLICT_WAITING') {
+      // Another concurrent checkout request holds the wallet lock right now — wait briefly and re-check orders.
+      // NEVER auto-cancel/refund on lock contention!
+      await new Promise((r) => setTimeout(r, 750));
+      after = await env.DB.prepare(
+        `SELECT id FROM orders WHERE razorpay_order_id = ? OR razorpay_payment_id = ? LIMIT 1`,
+      )
+        .bind(razorpayOrderId, razorpayPaymentId)
+        .first<{ id: string }>();
+      if (!after) {
+        console.warn('[CheckoutRecovery] Skipping auto-cancel during concurrent TRIGGER_CONFLICT_WAITING:', razorpayOrderId);
+        return false;
+      }
+    }
     if (after) {
       await env.DB.prepare(
         `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', recovered_order_id = ?, updated_at = ? WHERE razorpay_order_id = ?`,
@@ -1892,8 +2023,12 @@ async function recoverPendingCheckoutForRazorpayOrder(
       return true;
     }
 
-    if (pending.purpose !== 'CHAHPASS') {
-      const reason = err instanceof AppHttpError ? `${err.code}: ${err.detail}` : 'Auto-cancelled after stock/counter failure';
+    if (
+      pending.purpose !== 'CHAHPASS' &&
+      err instanceof AppHttpError &&
+      CHECKOUT_REFUNDABLE_FAILURE_CODES.has(err.code)
+    ) {
+      const reason = `${err.code}: ${err.detail}`;
       await handleFailedPaidCheckoutAutoCancel({
         env,
         executionCtx,
@@ -2078,15 +2213,57 @@ app.post('/api/v1/triggers/execute', authGuardMiddleware, rateLimitMiddleware(40
       const rzpOrdId = String(body.payload?.razorpayOrderId ?? '').trim();
       const rzpPayId = String(body.payload?.razorpayPaymentId ?? '').trim();
       const rzpSig = String(body.payload?.razorpaySignature ?? '').trim();
-      const refundableCodes = new Set([
-        'INSUFFICIENT_STOCK',
-        'ITEM_NOT_FOUND',
-        'VENDOR_UNAVAILABLE',
-        'PREORDERS_DISABLED',
-        'OUTSIDE_TAPRI_RADIUS',
-        'INSUFFICIENT_CHAHCOINS',
-      ]);
-      if (rzpOrdId && rzpPayId && refundableCodes.has(err.code)) {
+
+      if (err.code === 'TRIGGER_CONFLICT_WAITING' || err.code === 'DUPLICATE_PAYMENT_PROOF') {
+        if (err.code === 'TRIGGER_CONFLICT_WAITING') {
+          await new Promise((r) => setTimeout(r, 750));
+        }
+        const concurrentOrder = await c.env.DB.prepare(
+          `SELECT id, token_code, status, payment_status, refund_id, gross_paise, instant_discount_paise, chahcoins_earned, chahcoins_redeemed
+           FROM orders
+           WHERE customer_id = ? AND (idempotency_key = ? OR (razorpay_payment_id IS NOT NULL AND razorpay_payment_id = ?) OR (razorpay_order_id IS NOT NULL AND razorpay_order_id = ?))
+           LIMIT 1`,
+        )
+          .bind(auth.sub, idempotencyKey, rzpPayId || '__none__', rzpOrdId || '__none__')
+          .first<Record<string, unknown>>();
+        if (concurrentOrder) {
+          if (String(concurrentOrder.status ?? '') === 'CANCELLED') {
+            throw new AppHttpError(
+              409,
+              'STOCK_FAILED_AUTO_REFUNDED',
+              'Order Auto-Cancelled & Refunded',
+              `Item stock ran out before confirmation. Order #${String(concurrentOrder.token_code ?? '')} is in your Order History as Cancelled with refund ${String(concurrentOrder.refund_id ?? 'initiated')}.`,
+            );
+          }
+          if (rzpOrdId) {
+            await c.env.DB.prepare(
+              `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', recovered_order_id = ?, updated_at = ? WHERE razorpay_order_id = ?`,
+            )
+              .bind(String(concurrentOrder.id), Date.now(), rzpOrdId)
+              .run()
+              .catch(() => null);
+          }
+          return c.json({
+            execId: `exec_idemp_${String(concurrentOrder.id).slice(-8)}`,
+            status: 'SUCCESS',
+            totalMs: 1,
+            traces: [],
+            idempotentReplay: true,
+            result: {
+              orderId: concurrentOrder.id,
+              tokenCode: concurrentOrder.token_code,
+              status: concurrentOrder.status,
+              grossPaise: concurrentOrder.gross_paise,
+              instantDiscountPaise: concurrentOrder.instant_discount_paise,
+              chahCoinsEarned: concurrentOrder.chahcoins_earned,
+              chahCoinsRedeemed: concurrentOrder.chahcoins_redeemed,
+            },
+            order: concurrentOrder,
+          });
+        }
+      }
+
+      if (rzpOrdId && rzpPayId && CHECKOUT_REFUNDABLE_FAILURE_CODES.has(err.code)) {
         const secret = c.env.RAZORPAY_KEY_SECRET ?? '';
         const sigValid = secret && rzpSig
           ? constantTimeEqual(await hmacSha256Hex(secret, `${rzpOrdId}|${rzpPayId}`), rzpSig)
@@ -2396,8 +2573,8 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
     c.env.DB.prepare(
       `SELECT o.id, o.vendor_id, o.order_mode, o.pickup_slot_minutes, o.token_code, o.status,
               o.payment_method, o.payment_status, o.gross_paise, 0 AS instant_discount_paise,
-              o.commission_slab_bps, o.vendor_net_payable_paise, o.created_at,
-              u.full_name AS customer_name
+              o.commission_slab_bps, o.vendor_net_payable_paise, o.vendor_prep_minutes, o.vendor_note,
+              o.created_at, u.full_name AS customer_name
        FROM orders o
        JOIN users u ON u.id = o.customer_id
        WHERE o.vendor_id = ? AND o.status IN ('NEW', 'FRYING', 'READY')
@@ -3218,13 +3395,31 @@ app.delete('/api/v1/vendor/menu/:itemId', authGuardMiddleware, requireRole('VEND
 app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
   const auth = c.get('auth')!;
   const orderId = c.req.param('orderId');
-  const body = (await c.req.json()) as { status?: string; tokenCode?: string };
-  const nextStatus = String(body.status ?? '').toUpperCase();
-  if (!['FRYING', 'READY', 'SERVED', 'CANCELLED'].includes(nextStatus)) {
+  const body = (await c.req.json()) as {
+    status?: string | null;
+    tokenCode?: string | null;
+    vendorPrepMinutes?: number | null;
+    vendorNote?: string | null;
+  };
+  const rawStatus = String(body.status ?? '').trim().toUpperCase();
+  const hasStatusUpdate = rawStatus.length > 0;
+  if (hasStatusUpdate && !['FRYING', 'READY', 'SERVED', 'CANCELLED'].includes(rawStatus)) {
     throw new AppHttpError(400, 'INVALID_STATUS', 'Bad Request', 'Status must be FRYING, READY, SERVED, or CANCELLED.');
   }
 
-  if (nextStatus === 'SERVED') {
+  const hasPrepMinutesField = body.vendorPrepMinutes !== undefined;
+  const parsedPrepMinutes =
+    body.vendorPrepMinutes == null || Number(body.vendorPrepMinutes) <= 0
+      ? null
+      : Math.max(1, Math.min(180, Math.round(Number(body.vendorPrepMinutes))));
+  const hasVendorNoteField = body.vendorNote !== undefined;
+  const parsedVendorNote = body.vendorNote == null ? null : String(body.vendorNote).trim().slice(0, 140) || null;
+
+  if (!hasStatusUpdate && !hasPrepMinutesField && !hasVendorNoteField) {
+    throw new AppHttpError(400, 'NOTHING_TO_UPDATE', 'Bad Request', 'Provide status, vendorPrepMinutes, or vendorNote.');
+  }
+
+  if (rawStatus === 'SERVED') {
     const rules = await loadDynamicRules(c.env);
     const execResult = await executeTriggerPipeline({
       env: c.env,
@@ -3249,21 +3444,51 @@ app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireR
   }
 
   const order = await c.env.DB.prepare(
-    `SELECT o.id, o.customer_id, o.vendor_id, o.token_code, v.owner_user_id, v.name AS vendor_name
+    `SELECT o.id, o.customer_id, o.vendor_id, o.token_code, o.status, o.vendor_prep_minutes, o.vendor_note,
+            v.owner_user_id, v.name AS vendor_name
      FROM orders o JOIN vendors v ON v.id = o.vendor_id
      WHERE o.id = ?`,
   )
     .bind(orderId)
-    .first<{ id: string; customer_id: string; vendor_id: string; token_code: string; owner_user_id: string; vendor_name: string }>();
+    .first<{
+      id: string;
+      customer_id: string;
+      vendor_id: string;
+      token_code: string;
+      status: string;
+      vendor_prep_minutes: number | null;
+      vendor_note: string | null;
+      owner_user_id: string;
+      vendor_name: string;
+    }>();
 
   if (!order || (order.owner_user_id !== auth.sub && !auth.roles.includes('OPS_ADMIN'))) {
     throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot modify this order.');
   }
 
+  const effectiveStatus = hasStatusUpdate ? rawStatus : order.status;
+  const effectivePrepMinutes = hasPrepMinutesField ? parsedPrepMinutes : order.vendor_prep_minutes ?? null;
+  const effectiveNote = hasVendorNoteField ? parsedVendorNote : order.vendor_note ?? null;
   const now = Date.now();
-  await c.env.DB.prepare(`UPDATE orders SET status = ?, updated_at = ? WHERE id = ?`).bind(nextStatus, now, orderId).run();
 
-  const isReady = nextStatus === 'READY';
+  await c.env.DB.prepare(
+    `UPDATE orders SET status = ?, vendor_prep_minutes = ?, vendor_note = ?, updated_at = ? WHERE id = ?`,
+  )
+    .bind(effectiveStatus, effectivePrepMinutes, effectiveNote, now, orderId)
+    .run();
+
+  const isReady = effectiveStatus === 'READY';
+  const etaPart = effectivePrepMinutes ? `Available in ~${effectivePrepMinutes} mins` : '';
+  const notePart = effectiveNote ? effectiveNote : '';
+  const combinedHint = [etaPart, notePart].filter(Boolean).join(' • ');
+
+  const pushTitle = whenStatusTitle(effectiveStatus, order.token_code, effectivePrepMinutes);
+  const pushBody = isReady
+    ? `${order.vendor_name} — Your hot order is ready for pickup at the counter!${notePart ? ` (${notePart})` : ''}`
+    : combinedHint
+      ? `${order.vendor_name}: ${combinedHint}`
+      : `${order.vendor_name} started preparing your fresh batch.`;
+
   c.executionCtx.waitUntil(
     Promise.all([
       c.env.VENDOR_BOARD_DO.get(c.env.VENDOR_BOARD_DO.idFromName(order.vendor_id)).fetch('https://vendor-board.internal/broadcast', {
@@ -3272,27 +3497,42 @@ app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireR
           type: 'ORDER_STATUS_CHANGED',
           orderId,
           tokenCode: order.token_code,
-          status: nextStatus,
+          status: effectiveStatus,
+          vendorPrepMinutes: effectivePrepMinutes,
+          vendorNote: effectiveNote,
           updatedAt: now,
         }),
       }),
       sendFcmPushToUser(c.env, order.customer_id, 'CUSTOMER', {
-        title: isReady ? `Order #${order.token_code} is Ready!` : `Order #${order.token_code} is Preparing`,
-        body: isReady
-          ? `${order.vendor_name} — Your hot order is ready for pickup at the counter!`
-          : `${order.vendor_name} started preparing your fresh batch.`,
-        channelId: isReady ? 'chah_customer_ready' : 'chah_customer_updates',
+        title: pushTitle,
+        body: pushBody,
+        channelId: isReady ? 'chah_customer_ready' : 'chah_customer_updates_v2',
         type: isReady ? 'ORDER_READY' : 'ORDER_STATUS',
         orderId,
         tokenCode: order.token_code,
-        status: nextStatus,
+        status: effectiveStatus,
         vendorId: order.vendor_id,
+        vendorPrepMinutes: effectivePrepMinutes,
+        vendorNote: effectiveNote,
       }),
     ]),
   );
 
-  return c.json({ orderId, status: nextStatus, tokenCode: order.token_code });
+  return c.json({
+    orderId,
+    status: effectiveStatus,
+    tokenCode: order.token_code,
+    vendorPrepMinutes: effectivePrepMinutes,
+    vendorNote: effectiveNote,
+  });
 });
+
+function whenStatusTitle(status: string, tokenCode: string, prepMinutes: number | null): string {
+  if (status === 'READY') return `Order #${tokenCode} is Ready!`;
+  if (prepMinutes && prepMinutes > 0) return `Order #${tokenCode} • Ready in ~${prepMinutes} mins`;
+  if (status === 'FRYING') return `Order #${tokenCode} is Preparing`;
+  return `Order #${tokenCode} Update`;
+}
 
 // 1-Tap Close Active Fresh Batch Alert (immediately hides alert from customer Discover)
 app.post('/api/v1/vendor/fresh-batch/:alertId/close', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
@@ -3338,23 +3578,100 @@ app.post('/api/v1/vendor/fresh-batch/:alertId/close', authGuardMiddleware, requi
 // Background FCM Device Push Token Registration (delivered even when app closed / screen off)
 app.post('/api/v1/devices/push-token', authGuardMiddleware, async (c) => {
   const auth = c.get('auth')!;
-  const body = (await c.req.json()) as { fcmToken?: string; role?: string; platform?: string };
+  const body = (await c.req.json()) as { fcmToken?: string; role?: string; platform?: string; zoneId?: string | null };
   const fcmToken = String(body.fcmToken ?? '').trim();
   const role = String(body.role ?? auth.roles[0] ?? 'CUSTOMER').toUpperCase();
   const normalizedRole = role === 'VENDOR' ? 'VENDOR' : role === 'OPS_ADMIN' ? 'OPS_ADMIN' : 'CUSTOMER';
+  const zoneId = body.zoneId ? String(body.zoneId).trim().slice(0, 64) : null;
   if (fcmToken.length < 20 || fcmToken.length > 512) {
     throw new AppHttpError(400, 'INVALID_FCM_TOKEN', 'Bad Request', 'Valid FCM device token is required.');
   }
   const now = Date.now();
-  await c.env.DB.prepare(
-    `INSERT INTO device_push_tokens (id, user_id, role, fcm_token, platform, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id, fcm_token) DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at`,
-  )
-    .bind(`dpt_${crypto.randomUUID().slice(0, 12)}`, auth.sub, normalizedRole, fcmToken, 'ANDROID', now)
-    .run();
+  try {
+    await c.env.DB.prepare(
+      `INSERT INTO device_push_tokens (id, user_id, role, fcm_token, platform, zone_id, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, fcm_token) DO UPDATE SET role = excluded.role, zone_id = COALESCE(excluded.zone_id, device_push_tokens.zone_id), updated_at = excluded.updated_at`,
+    )
+      .bind(`dpt_${crypto.randomUUID().slice(0, 12)}`, auth.sub, normalizedRole, fcmToken, 'ANDROID', zoneId, now)
+      .run();
+  } catch {
+    // Fallback if migration 0017 hasn't added zone_id column yet
+    await c.env.DB.prepare(
+      `INSERT INTO device_push_tokens (id, user_id, role, fcm_token, platform, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, fcm_token) DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at`,
+    )
+      .bind(`dpt_${crypto.randomUUID().slice(0, 12)}`, auth.sub, normalizedRole, fcmToken, 'ANDROID', now)
+      .run();
+  }
 
-  return c.json({ registered: true, role: normalizedRole });
+  return c.json({ registered: true, role: normalizedRole, zoneId });
+});
+
+app.get('/api/v1/devices/push-status', authGuardMiddleware, async (c) => {
+  const auth = c.get('auth')!;
+  const fcmStatus = isFirebasePushConfigured(c.env);
+  const tokensRes = await c.env.DB.prepare(
+    `SELECT role, COUNT(*) AS cnt, MAX(updated_at) AS last_updated_at FROM device_push_tokens WHERE user_id = ? GROUP BY role`,
+  )
+    .bind(auth.sub)
+    .all<{ role: string; cnt: number; last_updated_at: number }>()
+    .catch(() => ({ results: [] as Array<{ role: string; cnt: number; last_updated_at: number }> }));
+  return c.json({
+    serverFcmConfigured: fcmStatus.configured,
+    serverFcmProjectId: fcmStatus.projectId,
+    serverFcmReason: fcmStatus.reason,
+    registeredTokensByRole: tokensRes.results ?? [],
+  });
+});
+
+app.post('/api/v1/devices/test-push', authGuardMiddleware, rateLimitMiddleware(10, 'test_push'), async (c) => {
+  const auth = c.get('auth')!;
+  const fcmStatus = isFirebasePushConfigured(c.env);
+  if (!fcmStatus.configured) {
+    throw new AppHttpError(
+      503,
+      'FCM_NOT_CONFIGURED',
+      'Server Push Secret Missing',
+      fcmStatus.reason,
+    );
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as { role?: string };
+  const rawRole = String(body.role ?? auth.roles[0] ?? 'CUSTOMER').toUpperCase();
+  const roleFilter: 'CUSTOMER' | 'VENDOR' | 'ANY' =
+    rawRole === 'VENDOR' ? 'VENDOR' : rawRole === 'CUSTOMER' ? 'CUSTOMER' : 'ANY';
+
+  const result = await sendFcmPushToUser(c.env, auth.sub, roleFilter, {
+    title: 'ChahSamosa Notifications Active!',
+    body: `Live background push (${roleFilter}) verified with heads-up chime.`,
+    channelId: roleFilter === 'VENDOR' ? 'chah_vendor_orders' : 'chah_customer_ready',
+    type: 'TEST_PUSH',
+  });
+
+  if (result.tokenCount === 0) {
+    throw new AppHttpError(
+      400,
+      'NO_DEVICE_PUSH_TOKEN',
+      'Device Not Registered for Push',
+      result.errorDetail ?? 'This device has not registered an FCM token yet. Ensure google-services.json is bundled in the APK and notification permission is allowed.',
+    );
+  }
+  if (result.sent === 0) {
+    throw new AppHttpError(
+      502,
+      'FCM_SEND_FAILED',
+      'Push Delivery Failed',
+      result.errorDetail ?? 'Cloudflare Worker could not send FCM push. Check FIREBASE_SERVICE_ACCOUNT_JSON secret.',
+    );
+  }
+
+  return c.json({
+    delivered: true,
+    sent: result.sent,
+    tokenCount: result.tokenCount,
+  });
 });
 
 app.delete('/api/v1/devices/push-token', authGuardMiddleware, async (c) => {
@@ -3906,12 +4223,15 @@ app.get('/api/v1/ops/eod', authGuardMiddleware, requireRole('OPS_ADMIN'), async 
     c.env.DB.prepare(`SELECT * FROM ops_audit_logs ORDER BY created_at DESC LIMIT 35`).all(),
     c.env.DB.prepare(
       `SELECT COUNT(*) AS total_orders,
+              COALESCE(SUM(CASE WHEN status = 'SERVED' THEN 1 ELSE 0 END), 0) AS served_orders,
               COALESCE(SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS cancelled_orders,
               COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN (CASE WHEN customer_paid_paise > 0 THEN customer_paid_paise ELSE MAX(0, gross_paise - instant_discount_paise) END) ELSE 0 END), 0) AS total_customer_paid_paise,
               COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN gross_paise ELSE 0 END), 0) AS total_gross_paise,
               COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN vendor_net_payable_paise ELSE 0 END), 0) AS total_vendor_payable_paise,
               COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN commission_paise ELSE 0 END), 0) AS total_commission_paise,
               COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN gst_on_commission_paise ELSE 0 END), 0) AS total_gst_paise,
+              COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN (CASE WHEN COALESCE(instant_promo_paise, 0) > 0 THEN instant_promo_paise ELSE MAX(0, instant_discount_paise - COALESCE(chahcoins_discount_paise, 0)) END) ELSE 0 END), 0) AS total_promo_cost_paise,
+              COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN COALESCE(chahcoins_discount_paise, CASE WHEN chahcoins_redeemed > 0 THEN MIN(instant_discount_paise, chahcoins_redeemed * 100) ELSE 0 END) ELSE 0 END), 0) AS total_coins_cost_paise,
               COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN instant_discount_paise ELSE 0 END), 0) AS total_discounts_paise,
               COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN reward_pool_paise ELSE 0 END), 0) AS total_reward_pool_paise,
               COALESCE(SUM(gateway_fee_paise), 0) AS total_gateway_fee_paise,
@@ -3923,11 +4243,13 @@ app.get('/api/v1/ops/eod', authGuardMiddleware, requireRole('OPS_ADMIN'), async 
       .bind(todayIst)
       .first<Record<string, unknown>>(),
     c.env.DB.prepare(
-      `SELECT o.id AS order_id, o.token_code, v.name AS vendor_name, o.status, o.payment_status,
+      `SELECT o.id AS id, o.id AS order_id, o.token_code, v.name AS vendor_name, o.status, o.payment_status,
               o.gross_paise,
               (CASE WHEN o.customer_paid_paise > 0 THEN o.customer_paid_paise ELSE MAX(0, o.gross_paise - o.instant_discount_paise) END) AS customer_paid_paise,
               o.instant_discount_paise,
-              o.commission_paise, o.gst_on_commission_paise, o.vendor_net_payable_paise,
+              (CASE WHEN COALESCE(o.instant_promo_paise, 0) > 0 THEN o.instant_promo_paise ELSE MAX(0, o.instant_discount_paise - COALESCE(o.chahcoins_discount_paise, 0)) END) AS instant_promo_paise,
+              COALESCE(o.chahcoins_discount_paise, CASE WHEN o.chahcoins_redeemed > 0 THEN MIN(o.instant_discount_paise, o.chahcoins_redeemed * 100) ELSE 0 END) AS chahcoins_discount_paise,
+              o.commission_slab_bps, o.commission_paise, o.gst_on_commission_paise, o.vendor_net_payable_paise,
               o.reward_pool_paise, o.gateway_fee_paise, COALESCE(o.referral_cost_paise, 0) AS referral_cost_paise,
               o.platform_net_profit_paise, o.cancel_reason, o.settlement_date, o.created_at
        FROM orders o
@@ -3946,6 +4268,9 @@ app.get('/api/v1/ops/eod', authGuardMiddleware, requireRole('OPS_ADMIN'), async 
     return { ...row, blocker };
   });
 
+  const totalCommissionPaise = Number(pnlAggRow?.total_commission_paise ?? 0);
+  const totalGstPaise = Number(pnlAggRow?.total_gst_paise ?? 0);
+
   return c.json({
     todayIst,
     runs: runsRes.results ?? [],
@@ -3955,17 +4280,20 @@ app.get('/api/v1/ops/eod', authGuardMiddleware, requireRole('OPS_ADMIN'), async 
     auditLogs: auditRes.results ?? [],
     profitLossSummary: {
       totalOrders: Number(pnlAggRow?.total_orders ?? 0),
+      servedOrders: Number(pnlAggRow?.served_orders ?? 0),
       cancelledOrders: Number(pnlAggRow?.cancelled_orders ?? 0),
-      totalCustomerPaidPaise: Number(pnlAggRow?.total_customer_paid_paise ?? 0),
-      totalGrossPaise: Number(pnlAggRow?.total_gross_paise ?? 0),
-      totalVendorPayablePaise: Number(pnlAggRow?.total_vendor_payable_paise ?? 0),
-      totalCommissionPaise: Number(pnlAggRow?.total_commission_paise ?? 0),
-      totalGstPaise: Number(pnlAggRow?.total_gst_paise ?? 0),
-      totalDiscountsPaise: Number(pnlAggRow?.total_discounts_paise ?? 0),
-      totalRewardPoolPaise: Number(pnlAggRow?.total_reward_pool_paise ?? 0),
-      totalGatewayFeePaise: Number(pnlAggRow?.total_gateway_fee_paise ?? 0),
-      totalReferralCostPaise: Number(pnlAggRow?.total_referral_cost_paise ?? 0),
-      netPlatformProfitPaise: Number(pnlAggRow?.net_platform_profit_paise ?? 0),
+      customerPaidPaise: Number(pnlAggRow?.total_customer_paid_paise ?? 0),
+      vendorGrossPaise: Number(pnlAggRow?.total_gross_paise ?? 0),
+      vendorNetPayablePaise: Number(pnlAggRow?.total_vendor_payable_paise ?? 0),
+      platformFeesPaise: totalCommissionPaise + totalGstPaise,
+      commissionPaise: totalCommissionPaise,
+      gstOnCommissionPaise: totalGstPaise,
+      promoCostPaise: Number(pnlAggRow?.total_promo_cost_paise ?? 0),
+      coinsCostPaise: Number(pnlAggRow?.total_coins_cost_paise ?? 0),
+      rewardPoolPaise: Number(pnlAggRow?.total_reward_pool_paise ?? 0),
+      gatewayFeePaise: Number(pnlAggRow?.total_gateway_fee_paise ?? 0),
+      referralCostPaise: Number(pnlAggRow?.total_referral_cost_paise ?? 0),
+      netProfitPaise: Number(pnlAggRow?.net_platform_profit_paise ?? 0),
     },
     orderProfitLedger: orderLedgerRes.results ?? [],
   });

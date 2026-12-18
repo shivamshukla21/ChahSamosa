@@ -521,6 +521,8 @@ data class OrderDto(
     @Json(name = "rated_at") val ratedAt: Long? = null,
     @Json(name = "pickup_slot_minutes") val pickupSlotMinutes: Int = 0,
     @Json(name = "cancel_reason") val cancelReason: String? = null,
+    @Json(name = "vendor_prep_minutes") val vendorPrepMinutes: Int? = null,
+    @Json(name = "vendor_note") val vendorNote: String? = null,
     val items: List<OrderItemLineDto> = emptyList(),
     @Json(name = "created_at") val createdAt: Long = 0L,
 )
@@ -649,8 +651,10 @@ data class VendorDashboardResponseDto(
 
 @JsonClass(generateAdapter = true)
 data class UpdateOrderStatusRequestDto(
-    val status: String,
+    val status: String? = null,
     val tokenCode: String? = null,
+    val vendorPrepMinutes: Int? = null,
+    val vendorNote: String? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -1020,8 +1024,12 @@ data class OpsProfitLossSummaryDto(
     val vendorGrossPaise: Int = 0,
     val vendorNetPayablePaise: Int = 0,
     val platformFeesPaise: Int = 0,
+    val commissionPaise: Int = 0,
+    val gstOnCommissionPaise: Int = 0,
     val promoCostPaise: Int = 0,
     val coinsCostPaise: Int = 0,
+    val rewardPoolPaise: Int = 0,
+    val gatewayFeePaise: Int = 0,
     val referralCostPaise: Int = 0,
     val netProfitPaise: Int = 0,
 )
@@ -1029,6 +1037,7 @@ data class OpsProfitLossSummaryDto(
 @JsonClass(generateAdapter = true)
 data class OpsOrderProfitRowDto(
     val id: String = "",
+    @Json(name = "order_id") val orderId: String = "",
     @Json(name = "token_code") val tokenCode: String = "",
     @Json(name = "vendor_name") val vendorName: String = "",
     val status: String = "",
@@ -1037,9 +1046,12 @@ data class OpsOrderProfitRowDto(
     @Json(name = "gross_paise") val grossPaise: Int = 0,
     @Json(name = "instant_promo_paise") val instantPromoPaise: Int = 0,
     @Json(name = "chahcoins_discount_paise") val chahCoinsDiscountPaise: Int = 0,
+    @Json(name = "commission_slab_bps") val commissionSlabBps: Int = 0,
     @Json(name = "commission_paise") val commissionPaise: Int = 0,
     @Json(name = "gst_on_commission_paise") val gstOnCommissionPaise: Int = 0,
     @Json(name = "vendor_net_payable_paise") val vendorNetPayablePaise: Int = 0,
+    @Json(name = "reward_pool_paise") val rewardPoolPaise: Int = 0,
+    @Json(name = "gateway_fee_paise") val gatewayFeePaise: Int = 0,
     @Json(name = "referral_cost_paise") val referralCostPaise: Int = 0,
     @Json(name = "platform_net_profit_paise") val platformNetProfitPaise: Int = 0,
     @Json(name = "cancel_reason") val cancelReason: String? = null,
@@ -1201,4 +1213,32 @@ data class PushTokenRegisterRequestDto(
     val fcmToken: String,
     val role: String,
     val platform: String = "ANDROID",
+    val zoneId: String? = null,
+)
+
+@JsonClass(generateAdapter = true)
+data class PushStatusRoleDto(
+    val role: String = "",
+    val cnt: Int = 0,
+    @Json(name = "last_updated_at") val lastUpdatedAt: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class PushStatusResponseDto(
+    val serverFcmConfigured: Boolean = false,
+    val serverFcmProjectId: String? = null,
+    val serverFcmReason: String = "",
+    val registeredTokensByRole: List<PushStatusRoleDto> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class TestPushRequestDto(
+    val role: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class TestPushResponseDto(
+    val delivered: Boolean = false,
+    val sent: Int = 0,
+    val tokenCount: Int = 0,
 )

@@ -22,7 +22,22 @@ import com.google.firebase.messaging.FirebaseMessaging
 object ChahNotificationManager {
     const val CHANNEL_VENDOR_ORDERS = "chah_vendor_orders"
     const val CHANNEL_CUSTOMER_READY = "chah_customer_ready"
-    const val CHANNEL_CUSTOMER_UPDATES = "chah_customer_updates"
+    const val CHANNEL_CUSTOMER_UPDATES = "chah_customer_updates_v2"
+    const val CHANNEL_CUSTOMER_UPDATES_LEGACY = "chah_customer_updates"
+    const val CHANNEL_FRESH_BATCH = "chah_fresh_batches"
+
+    fun isFirebaseMessagingConfigured(context: Context): Boolean =
+        runCatching { FirebaseApp.getApps(context).isNotEmpty() }.getOrDefault(false)
+
+    fun hasNotificationPermission(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
 
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -61,14 +76,28 @@ object ChahNotificationManager {
         val updatesChannel = NotificationChannel(
             CHANNEL_CUSTOMER_UPDATES,
             context.getString(R.string.notif_channel_customer_updates_name),
-            NotificationManager.IMPORTANCE_DEFAULT,
+            NotificationManager.IMPORTANCE_HIGH,
         ).apply {
             description = context.getString(R.string.notif_channel_customer_updates_desc)
             enableVibration(true)
+            vibrationPattern = longArrayOf(0L, 180L, 100L, 180L)
             lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+            setSound(soundUri, audioAttributes)
         }
 
-        manager.createNotificationChannels(listOf(vendorChannel, readyChannel, updatesChannel))
+        val freshBatchChannel = NotificationChannel(
+            CHANNEL_FRESH_BATCH,
+            context.getString(R.string.notif_channel_fresh_batches_name),
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = context.getString(R.string.notif_channel_fresh_batches_desc)
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0L, 200L, 100L, 220L)
+            lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+            setSound(soundUri, audioAttributes)
+        }
+
+        manager.createNotificationChannels(listOf(vendorChannel, readyChannel, updatesChannel, freshBatchChannel))
     }
 
     fun showPushNotification(
@@ -77,17 +106,11 @@ object ChahNotificationManager {
         title: String,
         body: String,
         notificationId: Int,
-        highPriorityWithSound: Boolean = channelId == CHANNEL_CUSTOMER_READY || channelId == CHANNEL_VENDOR_ORDERS,
+        highPriorityWithSound: Boolean = true,
     ) {
         createChannels(context)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
-        }
+        if (!hasNotificationPermission(context)) return
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -100,7 +123,12 @@ object ChahNotificationManager {
         )
 
         val resolvedChannel = when (channelId) {
-            CHANNEL_VENDOR_ORDERS, CHANNEL_CUSTOMER_READY, CHANNEL_CUSTOMER_UPDATES -> channelId
+            CHANNEL_VENDOR_ORDERS,
+            CHANNEL_CUSTOMER_READY,
+            CHANNEL_CUSTOMER_UPDATES,
+            CHANNEL_FRESH_BATCH,
+            -> channelId
+            CHANNEL_CUSTOMER_UPDATES_LEGACY -> CHANNEL_CUSTOMER_UPDATES
             else -> CHANNEL_CUSTOMER_UPDATES
         }
 
@@ -139,7 +167,8 @@ object ChahNotificationManager {
         onToken: (String) -> Unit,
     ) {
         try {
-            if (FirebaseApp.getApps(context).isEmpty()) {
+            if (!isFirebaseMessagingConfigured(context)) {
+                Log.w("ChahPush", "FirebaseApp not initialized — check app/google-services.json")
                 return
             }
             FirebaseMessaging.getInstance().token

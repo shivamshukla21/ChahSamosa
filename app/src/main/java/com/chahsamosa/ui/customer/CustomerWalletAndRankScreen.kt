@@ -35,7 +35,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -49,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import com.chahsamosa.R
 import com.chahsamosa.domain.model.formatRupees
 import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
+import com.chahsamosa.ui.common.ChahPullToRefreshBox
 import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.common.ProblemErrorCard
 import com.chahsamosa.ui.common.RoleReferralProgramCard
@@ -74,7 +74,7 @@ fun CustomerWalletAndRankScreen(
     val passActive = state.wallet.isChahPassActive
     val expiryLabel = if (passActive) dateFormatter.format(Date(state.wallet.chahPassExpiresAt)) else null
 
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = state.isPullRefreshingWallet,
         onRefresh = onRefresh,
         modifier = Modifier

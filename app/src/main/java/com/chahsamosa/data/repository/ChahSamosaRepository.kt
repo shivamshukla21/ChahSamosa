@@ -1,5 +1,6 @@
 package com.chahsamosa.data.repository
 
+import android.content.Context
 import android.os.Build
 import android.util.Log
 import com.chahsamosa.BuildConfig
@@ -35,6 +36,7 @@ import com.chahsamosa.data.remote.RazorpayOrderResponseDto
 import com.chahsamosa.data.remote.RulePatchItemDto
 import com.chahsamosa.data.remote.StepTraceDto
 import com.chahsamosa.data.remote.SupportChatRequestDto
+import com.chahsamosa.data.remote.TestPushRequestDto
 import com.chahsamosa.data.remote.TriggerExecuteRequestDto
 import com.chahsamosa.data.remote.TriggerExecuteResponseDto
 import com.chahsamosa.data.remote.UpdateMenuItemRequestDto
@@ -85,6 +87,8 @@ import com.chahsamosa.domain.model.PendingGoogleSignup
 import com.chahsamosa.domain.model.PincodeMicroDivision
 import com.chahsamosa.domain.model.PincodeValidationInfo
 import com.chahsamosa.domain.model.PipelineStep
+import com.chahsamosa.domain.model.PushDiagnosticsStatus
+import com.chahsamosa.domain.model.PushTestResult
 import com.chahsamosa.domain.model.SupportChatMessage
 import com.chahsamosa.domain.model.VendorDailyIncomeRow
 import com.chahsamosa.domain.model.VendorDaySummary
@@ -117,14 +121,17 @@ import com.chahsamosa.domain.model.VendorPayoutBatch
 import com.chahsamosa.domain.model.WalletLedgerItem
 import com.chahsamosa.domain.model.WalletSummary
 import com.chahsamosa.domain.model.ZoneVendorsBundle
+import com.chahsamosa.notifications.ChahNotificationManager
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
@@ -165,6 +172,7 @@ private data class CachedOpsBypassSnapshot(
 )
 
 class ChahSamosaRepository(
+    private val appContext: Context,
     private val api: ChahApiService,
     private val cacheDao: ChahCacheDao,
     private val sessionStore: SessionDataStore,
@@ -176,6 +184,36 @@ class ChahSamosaRepository(
     val selectedZoneIdFlow: Flow<String> = sessionStore.selectedZoneIdFlow
     val isOnlineFlow: StateFlow<Boolean> = networkMonitor.isOnline
     val reconnectEvents: SharedFlow<Unit> = networkMonitor.reconnectEvents
+
+    private val _activeWorkspaceRole = MutableStateFlow<AppRole?>(null)
+
+    fun setActiveWorkspaceRole(role: AppRole?) {
+        val prev = _activeWorkspaceRole.value
+        if (prev != null && prev != role) {
+            webSocketClient.disconnect()
+        }
+        _activeWorkspaceRole.value = role
+    }
+
+    fun activeWorkspaceRoleNow(): AppRole? = _activeWorkspaceRole.value
+
+    fun notifySystem(
+        channelId: String,
+        title: String,
+        body: String,
+        seedKey: String,
+        highPriority: Boolean = true,
+    ) {
+        val notificationId = (seedKey.hashCode() and 0x7FFFFFFF).coerceAtLeast(1001)
+        ChahNotificationManager.showPushNotification(
+            context = appContext,
+            channelId = channelId,
+            title = title,
+            body = body,
+            notificationId = notificationId,
+            highPriorityWithSound = highPriority,
+        )
+    }
 
     fun isOnlineNow(): Boolean = networkMonitor.refreshNow()
 
@@ -207,7 +245,10 @@ class ChahSamosaRepository(
     fun observeCachedWallet(userId: String): Flow<WalletSummary?> =
         cacheDao.observeWalletForUser(userId).map { it?.toDomain() }
 
-    suspend fun setActiveWorkspace(role: AppRole) = sessionStore.setActiveWorkspace(role)
+    suspend fun setActiveWorkspace(role: AppRole) {
+        setActiveWorkspaceRole(role)
+        sessionStore.setActiveWorkspace(role)
+    }
 
     suspend fun setSelectedZone(zoneId: String) = sessionStore.setSelectedZone(zoneId)
 
@@ -424,6 +465,7 @@ class ChahSamosaRepository(
             phoneVerified = dto.user.phoneVerified,
             roles = roles,
         )
+        _activeWorkspaceRole.value = strictRole
         Log.d("ChahAuth", "Session persisted to DataStore: userId=${dto.user.id}, role=$strictRole, emailVerified=${dto.user.emailVerified}, phoneVerified=${dto.user.phoneVerified}")
         return UserSessionProfile(
             userId = dto.user.id,
@@ -438,13 +480,22 @@ class ChahSamosaRepository(
         )
     }
 
-    suspend fun registerDevicePushToken(fcmToken: String, role: String) {
+    suspend fun registerDevicePushToken(fcmToken: String, role: String, zoneId: String? = null) {
         val clean = fcmToken.trim()
         if (clean.isBlank()) return
         sessionStore.saveFcmToken(clean)
         if (!isOnlineNow()) return
+        val resolvedZoneId = zoneId?.takeIf { it.isNotBlank() } ?: runCatching {
+            sessionStore.selectedZoneIdFlow.first()
+        }.getOrNull()
         runCatching {
-            api.registerPushToken(PushTokenRegisterRequestDto(fcmToken = clean, role = role))
+            api.registerPushToken(
+                PushTokenRegisterRequestDto(
+                    fcmToken = clean,
+                    role = role,
+                    zoneId = resolvedZoneId,
+                ),
+            )
         }.onFailure { err ->
             Log.w("ChahPush", "Failed to register push token: ${err.message}")
         }
@@ -456,19 +507,52 @@ class ChahSamosaRepository(
         sessionStore.saveFcmToken(clean)
         val access = sessionStore.getAccessToken()
         if (access.isNullOrBlank()) return
-        val session = runCatching {
-            // Read active workspace role from api/me or stored roles; fallback via sessionFlow not needed if passed on UI launch
-            api.getMe()
-        }.getOrNull()?.body() ?: return
-        val role = when {
-            "OPS_ADMIN" in session.roles -> "OPS_ADMIN"
-            "VENDOR" in session.roles -> "VENDOR"
-            else -> "CUSTOMER"
+        val localSession = runCatching { sessionStore.sessionFlow.first() }.getOrNull()
+        val role = localSession?.activeWorkspace?.wireValue ?: run {
+            val remote = runCatching { api.getMe() }.getOrNull()?.body() ?: return
+            when {
+                "OPS_ADMIN" in remote.roles -> "OPS_ADMIN"
+                "VENDOR" in remote.roles -> "VENDOR"
+                else -> "CUSTOMER"
+            }
         }
+        val zoneId = runCatching { sessionStore.selectedZoneIdFlow.first() }.getOrNull()
         runCatching {
-            api.registerPushToken(PushTokenRegisterRequestDto(fcmToken = clean, role = role))
+            api.registerPushToken(
+                PushTokenRegisterRequestDto(
+                    fcmToken = clean,
+                    role = role,
+                    zoneId = zoneId,
+                ),
+            )
         }
     }
+
+    suspend fun fetchPushDiagnostics(role: String): ApiResult<PushDiagnosticsStatus> = executeCall(
+        call = { api.getPushStatus() },
+        mapper = { dto ->
+            val roleCount = dto.registeredTokensByRole
+                .firstOrNull { it.role.equals(role, ignoreCase = true) }
+                ?.cnt ?: 0
+            PushDiagnosticsStatus(
+                serverFcmConfigured = dto.serverFcmConfigured,
+                serverFcmReason = dto.serverFcmReason,
+                registeredTokenCountForRole = roleCount,
+                registeredRoles = dto.registeredTokensByRole.map { "${it.role} (${it.cnt})" },
+            )
+        },
+    )
+
+    suspend fun sendTestPush(role: String): ApiResult<PushTestResult> = executeCall(
+        call = { api.sendTestPush(TestPushRequestDto(role = role)) },
+        mapper = { dto ->
+            PushTestResult(
+                delivered = dto.delivered,
+                sent = dto.sent,
+                tokenCount = dto.tokenCount,
+            )
+        },
+    )
 
     suspend fun unregisterDevicePushToken() {
         val savedToken = sessionStore.getFcmToken()
@@ -479,6 +563,7 @@ class ChahSamosaRepository(
     suspend fun logout() {
         unregisterDevicePushToken()
         runCatching { api.logout() }
+        _activeWorkspaceRole.value = null
         webSocketClient.disconnect()
         sessionStore.clearSession()
         cacheDao.clearAllCachedOrders()
@@ -493,6 +578,7 @@ class ChahSamosaRepository(
             mapper = { it.message.ifBlank { "Account deleted." } },
         )
         if (result is ApiResult.Success) {
+            _activeWorkspaceRole.value = null
             webSocketClient.disconnect()
             sessionStore.clearSession()
             cacheDao.clearAllCachedOrders()
@@ -1122,9 +1208,25 @@ class ChahSamosaRepository(
     suspend fun loadCachedVendorHistory(userId: String, date: String? = null): VendorHistoryData? =
         readSnapshot("vendor_history:$userId:${date ?: "today"}", VendorHistoryData::class.java)
 
-    suspend fun updateVendorOrderStatus(orderId: String, nextStatus: String, tokenCode: String? = null): ApiResult<Unit> =
+    suspend fun updateVendorOrderStatus(
+        orderId: String,
+        nextStatus: String? = null,
+        tokenCode: String? = null,
+        vendorPrepMinutes: Int? = null,
+        vendorNote: String? = null,
+    ): ApiResult<Unit> =
         executeCall(
-            call = { api.updateVendorOrderStatus(orderId, UpdateOrderStatusRequestDto(nextStatus, tokenCode)) },
+            call = {
+                api.updateVendorOrderStatus(
+                    orderId,
+                    UpdateOrderStatusRequestDto(
+                        status = nextStatus,
+                        tokenCode = tokenCode,
+                        vendorPrepMinutes = vendorPrepMinutes,
+                        vendorNote = vendorNote,
+                    ),
+                )
+            },
             mapper = {},
         )
 
@@ -1358,13 +1460,17 @@ class ChahSamosaRepository(
         mapper = {},
     )
 
-    suspend fun broadcastFreshBatch(vendorId: String, itemName: String, batchQty: Int): ApiResult<String> = executeCall(
+    suspend fun broadcastFreshBatch(vendorId: String, itemName: String, batchQty: Int?): ApiResult<String> = executeCall(
         call = {
             api.executeTrigger(
                 idempotencyKey = UUID.randomUUID().toString(),
                 body = TriggerExecuteRequestDto(
                     triggerCode = "TRG_FRESH_BATCH_ALERT",
-                    payload = mapOf("vendorId" to vendorId, "itemName" to itemName, "batchQty" to batchQty),
+                    payload = mapOf(
+                        "vendorId" to vendorId,
+                        "itemName" to itemName,
+                        "batchQty" to (batchQty?.takeIf { it > 0 } ?: 0),
+                    ),
                 ),
             )
         },
@@ -1608,15 +1714,20 @@ class ChahSamosaRepository(
                         vendorGrossPaise = pl.vendorGrossPaise,
                         vendorNetPayablePaise = pl.vendorNetPayablePaise,
                         platformFeesPaise = pl.platformFeesPaise,
+                        commissionPaise = pl.commissionPaise,
+                        gstOnCommissionPaise = pl.gstOnCommissionPaise,
                         promoCostPaise = pl.promoCostPaise,
                         coinsCostPaise = pl.coinsCostPaise,
+                        rewardPoolPaise = pl.rewardPoolPaise,
+                        gatewayFeePaise = pl.gatewayFeePaise,
                         referralCostPaise = pl.referralCostPaise,
                         netProfitPaise = pl.netProfitPaise,
                     )
                 } ?: OpsProfitLossSummary(),
-                orderProfitLedger = dto.orderProfitLedger.map { row ->
+                orderProfitLedger = dto.orderProfitLedger.mapIndexed { idx, row ->
+                    val resolvedId = row.id.ifBlank { row.orderId }.ifBlank { "${row.tokenCode}_${row.createdAt}_$idx" }
                     OpsOrderProfitRow(
-                        id = row.id,
+                        id = resolvedId,
                         tokenCode = row.tokenCode,
                         vendorName = row.vendorName,
                         status = row.status,
@@ -1625,9 +1736,12 @@ class ChahSamosaRepository(
                         grossPaise = row.grossPaise,
                         instantPromoPaise = row.instantPromoPaise,
                         chahCoinsDiscountPaise = row.chahCoinsDiscountPaise,
+                        commissionSlabBps = row.commissionSlabBps,
                         commissionPaise = row.commissionPaise,
                         gstOnCommissionPaise = row.gstOnCommissionPaise,
                         vendorNetPayablePaise = row.vendorNetPayablePaise,
+                        rewardPoolPaise = row.rewardPoolPaise,
+                        gatewayFeePaise = row.gatewayFeePaise,
                         referralCostPaise = row.referralCostPaise,
                         platformNetProfitPaise = row.platformNetProfitPaise,
                         cancelReason = row.cancelReason,
@@ -1750,8 +1864,8 @@ class ChahSamosaRepository(
         val rawDetail = problem?.detail ?: ""
         val sanitizedDetail = when {
             rawDetail.contains("D1_ERROR", ignoreCase = true) ||
-                rawDetail.contains("SQLITE", ignoreCase = true) ||
-                resp.code() >= 500 -> "Something went wrong on our side. Please try again in a moment."
+                    rawDetail.contains("SQLITE", ignoreCase = true) ||
+                    resp.code() >= 500 -> "Something went wrong on our side. Please try again in a moment."
             rawDetail.isNotBlank() -> rawDetail
             resp.code() == 401 -> "Your session expired. Please sign in again."
             resp.code() == 403 -> "You don't have permission for this action."
@@ -1967,6 +2081,8 @@ class ChahSamosaRepository(
         ratedAt = ratedAt,
         pickupSlotMinutes = pickupSlotMinutes,
         cancelReason = cancelReason,
+        vendorPrepMinutes = vendorPrepMinutes,
+        vendorNote = vendorNote,
         items = items.map {
             OrderItemLine(
                 menuItemId = it.menuItemId,
@@ -2041,6 +2157,8 @@ class ChahSamosaRepository(
         freshnessRating = freshnessRating,
         ratedAt = ratedAt,
         pickupSlotMinutes = pickupSlotMinutes,
+        vendorPrepMinutes = vendorPrepMinutes,
+        vendorNote = vendorNote,
         itemsJson = serializeOrderItems(items),
         createdAt = createdAt,
     )
@@ -2069,6 +2187,8 @@ class ChahSamosaRepository(
         freshnessRating = freshnessRating,
         ratedAt = ratedAt,
         pickupSlotMinutes = pickupSlotMinutes,
+        vendorPrepMinutes = vendorPrepMinutes,
+        vendorNote = vendorNote,
         items = deserializeOrderItems(itemsJson),
         createdAt = createdAt,
     )

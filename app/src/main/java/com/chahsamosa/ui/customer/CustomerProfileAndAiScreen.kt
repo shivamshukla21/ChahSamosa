@@ -59,6 +59,7 @@ import com.chahsamosa.ui.common.GeminiGlowPillInput
 import com.chahsamosa.ui.common.GoogleGeminiAnimatedStar
 import com.chahsamosa.ui.common.LegalComplianceCard
 import com.chahsamosa.ui.common.ProblemErrorCard
+import com.chahsamosa.ui.common.PushNotificationStatusCard
 import com.chahsamosa.ui.common.RotatingRefreshIconButton
 import com.chahsamosa.ui.common.WorkspaceSwitcherChip
 import com.chahsamosa.ui.viewmodel.AppSessionUiState
@@ -75,6 +76,9 @@ fun CustomerProfileAndAiScreen(
     onClearAllChat: () -> Unit,
     onSendContactOtp: (channel: String, target: String) -> Unit,
     onVerifyAndLinkContact: (channel: String, target: String, otpCode: String) -> Unit,
+    onRequestPushPermission: () -> Unit,
+    onReSyncPush: () -> Unit,
+    onSendTestPush: () -> Unit,
     onSwitchWorkspace: (AppRole) -> Unit,
     onLogout: () -> Unit,
     onDeleteAccount: () -> Unit,
@@ -148,6 +152,19 @@ fun CustomerProfileAndAiScreen(
                 errorMessage = sessionUiState.profileVerifyError,
                 onSendContactOtp = onSendContactOtp,
                 onVerifyAndLinkContact = onVerifyAndLinkContact,
+            )
+        }
+
+        // Background Push Notifications Status & 1-Tap Test Push
+        item {
+            PushNotificationStatusCard(
+                roleLabel = "Customer",
+                diagnostics = customerState.pushDiagnostics,
+                diagnosticsLoading = customerState.pushDiagnosticsLoading,
+                testPushBusy = customerState.testPushBusy,
+                onRequestPermission = onRequestPushPermission,
+                onReSyncToken = onReSyncPush,
+                onSendTestPush = onSendTestPush,
             )
         }
 

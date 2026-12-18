@@ -73,7 +73,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -96,6 +95,7 @@ import com.chahsamosa.domain.model.AppRole
 import com.chahsamosa.domain.model.UserSessionProfile
 import com.chahsamosa.ui.common.ChahExpressiveScreenTransition
 import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
+import com.chahsamosa.ui.common.ChahPullToRefreshBox
 import com.chahsamosa.ui.common.ConnectivityStatusBanner
 import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.common.ProblemErrorCard
@@ -360,7 +360,7 @@ private fun OpsPipelinesTab(
         com.chahsamosa.ui.viewmodel.sortOpsTriggers(state.triggers)
     }
 
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = state.isPullRefreshing,
         onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
@@ -625,7 +625,7 @@ private fun OpsRulesAndBypassTab(
     val safeRules = remember(state.rules) { state.rules.distinctBy { it.ruleKey } }
     var editingRule by remember { mutableStateOf<com.chahsamosa.domain.model.PlatformRuleItem?>(null) }
 
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = state.isPullRefreshing,
         onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
@@ -841,7 +841,7 @@ private fun OpsTracesTab(
     val safeTraces = remember(state.traces) { state.traces.distinctBy { it.execId } }
     val safeAuditLogs = remember(state.eodDashboard.auditLogs) { state.eodDashboard.auditLogs.distinctBy { it.id } }
 
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = state.isPullRefreshing,
         onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
@@ -1148,7 +1148,7 @@ private fun OpsProfileTab(
     onRefresh: () -> Unit,
     onLogout: () -> Unit,
 ) {
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = state.isPullRefreshing,
         onRefresh = onRefresh,
         modifier = Modifier.fillMaxSize(),

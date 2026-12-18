@@ -134,7 +134,7 @@ fun CustomerWorkspaceShell(
     ) { granted ->
         if (granted) {
             ChahNotificationManager.fetchFcmTokenIfConfigured(context) { token ->
-                customerViewModel.syncPushToken(token, session.activeWorkspace.wireValue)
+                customerViewModel.syncPushToken(token, session.activeWorkspace.wireValue, selectedZoneId)
             }
         }
     }
@@ -152,7 +152,7 @@ fun CustomerWorkspaceShell(
             }
         }
         ChahNotificationManager.fetchFcmTokenIfConfigured(context) { token ->
-            customerViewModel.syncPushToken(token, session.activeWorkspace.wireValue)
+            customerViewModel.syncPushToken(token, session.activeWorkspace.wireValue, selectedZoneId)
         }
         customerViewModel.bindCustomerContext(session.userId, selectedZoneId)
     }
@@ -166,7 +166,8 @@ fun CustomerWorkspaceShell(
         when (currentTab) {
             CustomerTab.TOKENS -> customerViewModel.ensureTokensTabLoaded()
             CustomerTab.WALLET -> customerViewModel.ensureWalletTabLoaded(selectedZoneId)
-            CustomerTab.DISCOVER, CustomerTab.PROFILE -> Unit
+            CustomerTab.PROFILE -> customerViewModel.refreshPushDiagnostics()
+            CustomerTab.DISCOVER -> Unit
         }
     }
 
@@ -382,6 +383,18 @@ fun CustomerWorkspaceShell(
                                 onClearAllChat = customerViewModel::clearAllSupportChat,
                                 onSendContactOtp = onSendContactOtp,
                                 onVerifyAndLinkContact = onVerifyAndLinkContact,
+                                onRequestPushPermission = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                },
+                                onReSyncPush = {
+                                    ChahNotificationManager.fetchFcmTokenIfConfigured(context) { token ->
+                                        customerViewModel.syncPushToken(token, session.activeWorkspace.wireValue, selectedZoneId)
+                                    }
+                                    customerViewModel.refreshPushDiagnostics()
+                                },
+                                onSendTestPush = customerViewModel::sendTestPush,
                                 onSwitchWorkspace = onSwitchWorkspace,
                                 onLogout = onLogout,
                                 onDeleteAccount = onDeleteAccount,

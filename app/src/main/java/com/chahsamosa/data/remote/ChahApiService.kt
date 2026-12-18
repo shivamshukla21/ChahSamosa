@@ -142,6 +142,12 @@ interface ChahApiService {
     @DELETE("api/v1/devices/push-token")
     suspend fun unregisterPushToken(@Query("fcmToken") fcmToken: String? = null): Response<ResponseBody>
 
+    @GET("api/v1/devices/push-status")
+    suspend fun getPushStatus(): Response<PushStatusResponseDto>
+
+    @POST("api/v1/devices/test-push")
+    suspend fun sendTestPush(@Body body: TestPushRequestDto): Response<TestPushResponseDto>
+
     // Vendor Counter Portal
     @GET("api/v1/vendor/dashboard")
     suspend fun getVendorDashboard(): Response<VendorDashboardResponseDto>

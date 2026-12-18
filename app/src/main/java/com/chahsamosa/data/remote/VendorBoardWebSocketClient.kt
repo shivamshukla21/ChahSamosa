@@ -20,6 +20,8 @@ data class VendorBoardEvent(
     val paidPaise: Int? = null,
     val grossPaise: Int? = null,
     val alertId: String? = null,
+    val vendorPrepMinutes: Int? = null,
+    val vendorNote: String? = null,
 )
 
 class VendorBoardWebSocketClient(
@@ -44,6 +46,12 @@ class VendorBoardWebSocketClient(
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     runCatching {
                         val json = JSONObject(text)
+                        val prepMins = if (json.has("vendorPrepMinutes") && !json.isNull("vendorPrepMinutes")) {
+                            json.optInt("vendorPrepMinutes").takeIf { it > 0 }
+                        } else null
+                        val vNote = if (json.has("vendorNote") && !json.isNull("vendorNote")) {
+                            json.optString("vendorNote").takeIf { it.isNotBlank() }
+                        } else null
                         _events.tryEmit(
                             VendorBoardEvent(
                                 type = json.optString("type"),
@@ -55,6 +63,8 @@ class VendorBoardWebSocketClient(
                                 paidPaise = if (json.has("paidPaise")) json.optInt("paidPaise") else null,
                                 grossPaise = if (json.has("grossPaise")) json.optInt("grossPaise") else null,
                                 alertId = json.optString("alertId").ifBlank { null },
+                                vendorPrepMinutes = prepMins,
+                                vendorNote = vNote,
                             ),
                         )
                     }

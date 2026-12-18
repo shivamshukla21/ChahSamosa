@@ -48,7 +48,6 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -73,6 +72,7 @@ import com.chahsamosa.domain.model.OrderToken
 import com.chahsamosa.domain.model.formatRupees
 import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
 import com.chahsamosa.ui.common.ChahPdfInvoiceGenerator
+import com.chahsamosa.ui.common.ChahPullToRefreshBox
 import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.common.ProblemErrorCard
 import com.chahsamosa.ui.common.RotatingRefreshIconButton
@@ -102,7 +102,7 @@ fun CustomerTokensScreen(
     val readyTokens = activeTokens.filter { it.status == "READY" }
     val pastOrders = state.orders.filter { it.status !in listOf("NEW", "FRYING", "PREPARING", "READY") }
 
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = state.isPullRefreshingOrders,
         onRefresh = onRefresh,
         modifier = Modifier
@@ -973,6 +973,32 @@ private fun DigitalPickupTokenCard(
                     zoomTitle = "Order #${order.tokenCode}",
                     zoomSubtitle = "${order.vendorName} • Show at counter to collect",
                 )
+            }
+
+            if (order.vendorPrepMinutes != null || !order.vendorNote.isNullOrBlank()) {
+                val etaMsg = buildString {
+                    if (order.vendorPrepMinutes != null && order.vendorPrepMinutes > 0) {
+                        append("Available in ~${order.vendorPrepMinutes} mins")
+                    }
+                    if (!order.vendorNote.isNullOrBlank()) {
+                        if (isNotEmpty()) append(" • ")
+                        append(order.vendorNote)
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth().testTag("customer_order_vendor_eta_${order.id}"),
+                ) {
+                    Text(
+                        text = "Tapri Update: $etaMsg",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
             }
 
             if (order.items.isNotEmpty() || order.instantDiscountPaise > 0) {

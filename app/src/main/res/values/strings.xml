@@ -27,6 +27,8 @@
     <string name="notif_channel_customer_ready_desc">High-priority chime and heads-up alert when your order is ready for pickup</string>
     <string name="notif_channel_customer_updates_name">Order Status Updates</string>
     <string name="notif_channel_customer_updates_desc">Live order preparation and refund updates</string>
+    <string name="notif_channel_fresh_batches_name">Fresh Batch Alerts</string>
+    <string name="notif_channel_fresh_batches_desc">Heads-up alerts when nearby counters announce fresh hot batches</string>
     <string name="referral_rewards_label">Rewards</string>
     <string name="vendor_close_fresh_batch_alert">Close Alert</string>
 </resources>

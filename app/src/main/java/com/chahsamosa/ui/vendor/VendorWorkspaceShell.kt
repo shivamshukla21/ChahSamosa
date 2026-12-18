@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
@@ -53,7 +54,10 @@ import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Whatshot
@@ -95,7 +99,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -111,8 +114,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.chahsamosa.R
@@ -127,6 +132,7 @@ import com.chahsamosa.notifications.ChahNotificationManager
 import com.chahsamosa.ui.common.AccountVerificationCard
 import com.chahsamosa.ui.common.ChahExpressiveScreenTransition
 import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
+import com.chahsamosa.ui.common.ChahPullToRefreshBox
 import com.chahsamosa.ui.common.CollapsibleSectionCard
 import com.chahsamosa.ui.common.ConnectivityStatusBanner
 import com.chahsamosa.ui.common.DualVerificationBanner
@@ -134,9 +140,11 @@ import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.common.LegalComplianceCard
 import com.chahsamosa.ui.common.ProblemErrorCard
 import com.chahsamosa.ui.common.PureVegBadge
+import com.chahsamosa.ui.common.PushNotificationStatusCard
 import com.chahsamosa.ui.common.RoleReferralProgramCard
 import com.chahsamosa.ui.common.RotatingRefreshIconButton
 import com.chahsamosa.ui.common.TokenQrMatrix
+import com.chahsamosa.ui.common.VendorOrderQrScannerDialog
 import com.chahsamosa.ui.common.WorkspaceSwitcherChip
 import com.chahsamosa.ui.common.openTapriInGoogleMaps
 import com.chahsamosa.ui.theme.CurrencyMonoStyle
@@ -212,7 +220,10 @@ fun VendorWorkspaceShell(
         if (state.dashboard != null) {
             when (currentTab) {
                 VendorTab.SETTLEMENTS -> vendorViewModel.ensureSettlementsLoaded()
-                VendorTab.HUB -> vendorViewModel.ensureHubLoaded()
+                VendorTab.HUB -> {
+                    vendorViewModel.ensureHubLoaded()
+                    vendorViewModel.refreshPushDiagnostics()
+                }
                 VendorTab.QUEUE, VendorTab.BATCH -> Unit
             }
         }
@@ -510,7 +521,9 @@ fun VendorWorkspaceShell(
                                     },
                                     onQuickRestock = { itemId, delta -> vendorViewModel.updateStock(itemId, delta = delta) },
                                     onMarkSoldOut = { itemId -> vendorViewModel.updateStock(itemId, setQty = 0) },
-                                    onAdvanceStatus = vendorViewModel::advanceOrderStatus,
+                                    onAdvanceStatus = { orderId, nextStatus, tokenCode, prepMins, note ->
+                                        vendorViewModel.advanceOrderStatus(orderId, nextStatus, tokenCode, prepMins, note)
+                                    },
                                 )
                                 VendorTab.BATCH -> VendorBatchAndStockTab(
                                     dashboard = dashboard,
@@ -568,6 +581,18 @@ fun VendorWorkspaceShell(
                                     onUploadFoodBanner = vendorViewModel::uploadFoodBanner,
                                     onSendContactOtp = onSendContactOtp,
                                     onVerifyAndLinkContact = onVerifyAndLinkContact,
+                                    onRequestPushPermission = {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                    },
+                                    onReSyncPush = {
+                                        ChahNotificationManager.fetchFcmTokenIfConfigured(context) { token ->
+                                            vendorViewModel.syncPushToken(token, session.activeWorkspace.wireValue)
+                                        }
+                                        vendorViewModel.refreshPushDiagnostics()
+                                    },
+                                    onSendTestPush = vendorViewModel::sendTestPush,
                                     onValidatePincode = vendorViewModel::validatePincode,
                                     onClearPincodeValidation = vendorViewModel::clearPincodeValidation,
                                     onUpdateProfile = vendorViewModel::updateTapriProfile,
@@ -602,10 +627,12 @@ private fun VendorQueueTab(
     onTestSoundbox: () -> Unit,
     onQuickRestock: (itemId: String, delta: Int) -> Unit,
     onMarkSoldOut: (itemId: String) -> Unit,
-    onAdvanceStatus: (orderId: String, nextStatus: String, tokenCode: String?) -> Unit,
+    onAdvanceStatus: (orderId: String, nextStatus: String?, tokenCode: String?, vendorPrepMinutes: Int?, vendorNote: String?) -> Unit,
 ) {
     var verifyServeOrder by remember { mutableStateOf<OrderToken?>(null) }
     var enteredToken by remember { mutableStateOf("") }
+    var qrScanServeOrder by remember { mutableStateOf<OrderToken?>(null) }
+    var etaEditOrder by remember { mutableStateOf<OrderToken?>(null) }
     val vendor = dashboard.vendor
     val isOpen = vendor.isOpen
     val isPausedByMenu = isOpen && dashboard.menuItems.isNotEmpty() && dashboard.menuItems.none { it.isAvailableToday }
@@ -614,7 +641,7 @@ private fun VendorQueueTab(
         dashboard.menuItems.filter { it.isAvailableToday && !it.isAutoStock && it.stockQty <= 3 }
     }
 
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = isPullRefreshing,
         onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
@@ -743,12 +770,14 @@ private fun VendorQueueTab(
                                 )
                             }
                         }
-                        Switch(
-                            checked = isAcceptingLive,
-                            onCheckedChange = { checked -> onPauseCounterOrders(!checked) },
-                            enabled = !isMutating && isOpen,
-                            modifier = Modifier.testTag("vendor_queue_open_switch"),
-                        )
+                        if (isOpen) {
+                            Switch(
+                                checked = isAcceptingLive,
+                                onCheckedChange = { checked -> onPauseCounterOrders(!checked) },
+                                enabled = !isMutating,
+                                modifier = Modifier.testTag("vendor_queue_open_switch"),
+                            )
+                        }
                     }
                 }
             }
@@ -879,7 +908,7 @@ private fun VendorQueueTab(
                 val (nextStatus, ctaLabel, ctaColor) = when (order.status) {
                     "NEW" -> Triple("FRYING", "Start Preparing", MaterialTheme.colorScheme.secondary)
                     "FRYING", "PREPARING" -> Triple("READY", "Mark Ready", MaterialTheme.colorScheme.primary)
-                    else -> Triple("SERVED", "Serve Order #${order.tokenCode}", MaterialTheme.colorScheme.tertiary)
+                    else -> Triple("SERVED", "Serve #${order.tokenCode}", MaterialTheme.colorScheme.tertiary)
                 }
                 val modePill = if (order.orderMode == "PREORDER") {
                     "Pre-Order • Pickup in ${order.pickupSlotMinutes ?: 10}m"
@@ -894,35 +923,49 @@ private fun VendorQueueTab(
                     border = BorderStroke(1.5.dp, ctaColor.copy(alpha = 0.5f)),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = modePill,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "Order #${order.tokenCode}",
+                                style = TokenDisplayStyle.copy(
+                                    fontSize = 30.sp,
+                                    lineHeight = 36.sp,
+                                    letterSpacing = 1.2.sp,
+                                ),
+                                color = ctaColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Surface(color = ctaColor.copy(alpha = 0.14f), shape = CircleShape) {
+                                    Text(
+                                        text = order.status,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = ctaColor,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                    )
+                                }
                                 Text(
-                                    text = modePill,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                Text("Order #${order.tokenCode}", style = TokenDisplayStyle, color = ctaColor, maxLines = 1, softWrap = false)
-                                Text(
-                                    "${order.customerName.ifBlank { "Customer" }} • Order ${formatRupees(order.grossPaise)}",
+                                    text = "${order.customerName.ifBlank { "Customer" }} • ${formatRupees(order.grossPaise)}",
                                     style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Surface(color = ctaColor.copy(alpha = 0.14f), shape = CircleShape) {
-                                Text(
-                                    text = order.status,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = ctaColor,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                         }
@@ -962,34 +1005,200 @@ private fun VendorQueueTab(
                             }
                         }
 
-                        Button(
-                            onClick = {
-                                if (nextStatus == "SERVED") {
-                                    verifyServeOrder = order
-                                    enteredToken = order.tokenCode
-                                } else {
-                                    onAdvanceStatus(order.id, nextStatus, null)
+                        if (order.vendorPrepMinutes != null || !order.vendorNote.isNullOrBlank()) {
+                            val currentEtaSummary = buildString {
+                                if (order.vendorPrepMinutes != null && order.vendorPrepMinutes > 0) {
+                                    append("ETA ~${order.vendorPrepMinutes} mins")
                                 }
-                            },
-                            enabled = !isMutating,
-                            colors = ButtonDefaults.buttonColors(containerColor = ctaColor),
-                            modifier = Modifier.fillMaxWidth().height(56.dp),
-                        ) {
-                            Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = ctaLabel,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                                if (!order.vendorNote.isNullOrBlank()) {
+                                    if (isNotEmpty()) append(" • ")
+                                    append(order.vendorNote)
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "Customer sees: $currentEtaSummary",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+
+                        if (nextStatus == "SERVED") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { qrScanServeOrder = order },
+                                    enabled = !isMutating,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(0.42f)
+                                        .height(54.dp)
+                                        .testTag("vendor_scan_qr_serve_${order.id}"),
+                                ) {
+                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Scan QR", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                }
+                                Button(
+                                    onClick = {
+                                        verifyServeOrder = order
+                                        enteredToken = order.tokenCode
+                                    },
+                                    enabled = !isMutating,
+                                    colors = ButtonDefaults.buttonColors(containerColor = ctaColor),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(0.58f)
+                                        .height(54.dp)
+                                        .testTag("vendor_manual_serve_${order.id}"),
+                                ) {
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = ctaLabel,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { etaEditOrder = order },
+                                    enabled = !isMutating,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(0.42f)
+                                        .height(54.dp)
+                                        .testTag("vendor_order_eta_btn_${order.id}"),
+                                ) {
+                                    Icon(Icons.Rounded.Schedule, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("ETA / Note", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                }
+                                Button(
+                                    onClick = { onAdvanceStatus(order.id, nextStatus, null, null, null) },
+                                    enabled = !isMutating,
+                                    colors = ButtonDefaults.buttonColors(containerColor = ctaColor),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(0.58f)
+                                        .height(54.dp)
+                                        .testTag("vendor_advance_status_${order.id}"),
+                                ) {
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = ctaLabel,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
         }
+    }
+
+    qrScanServeOrder?.let { target ->
+        VendorOrderQrScannerDialog(
+            expectedOrderId = target.id,
+            expectedTokenCode = target.tokenCode,
+            onDismiss = { qrScanServeOrder = null },
+            onVerifiedMatch = {
+                qrScanServeOrder = null
+                onAdvanceStatus(target.id, "SERVED", target.tokenCode, null, null)
+            },
+        )
+    }
+
+    etaEditOrder?.let { target ->
+        var prepMinsText by remember(target.id) {
+            mutableStateOf(target.vendorPrepMinutes?.toString().orEmpty())
+        }
+        var noteText by remember(target.id) {
+            mutableStateOf(target.vendorNote.orEmpty())
+        }
+        AlertDialog(
+            onDismissRequest = { etaEditOrder = null },
+            title = { Text("Update ETA & Note • #${target.tokenCode}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Customer immediately sees this on their live Order Token screen (e.g. Available in 15 mins).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf("5", "10", "15", "20", "30").forEach { mins ->
+                            FilterChip(
+                                selected = prepMinsText == mins,
+                                onClick = { prepMinsText = if (prepMinsText == mins) "" else mins },
+                                label = { Text("${mins}m", maxLines = 1, softWrap = false) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = prepMinsText,
+                        onValueChange = { raw -> prepMinsText = raw.filter(Char::isDigit).take(3) },
+                        label = { Text("Available in (minutes)") },
+                        placeholder = { Text("e.g. 15") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth().testTag("vendor_eta_minutes_input"),
+                    )
+                    OutlinedTextField(
+                        value = noteText,
+                        onValueChange = { noteText = it.take(140) },
+                        label = { Text("Comment for customer (optional)") },
+                        placeholder = { Text("e.g. Fresh batch frying, pickup at side window") },
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth().testTag("vendor_eta_note_input"),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val parsedMins = prepMinsText.toIntOrNull()?.takeIf { it > 0 }
+                        val cleanNote = noteText.trim().takeIf { it.isNotBlank() }
+                        etaEditOrder = null
+                        onAdvanceStatus(target.id, null, null, parsedMins, cleanNote)
+                    },
+                    modifier = Modifier.testTag("vendor_eta_save_button"),
+                ) {
+                    Text("Send Update", maxLines = 1, softWrap = false)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { etaEditOrder = null }) {
+                    Text("Cancel", maxLines = 1, softWrap = false)
+                }
+            },
+        )
     }
 
     verifyServeOrder?.let { target ->
@@ -1010,7 +1219,7 @@ private fun VendorQueueTab(
             confirmButton = {
                 Button(
                     onClick = {
-                        onAdvanceStatus(target.id, "SERVED", enteredToken)
+                        onAdvanceStatus(target.id, "SERVED", enteredToken, null, null)
                         verifyServeOrder = null
                     },
                 ) { Text("Confirm Served", maxLines = 1, softWrap = false) }
@@ -1030,14 +1239,15 @@ private fun VendorBatchAndStockTab(
     isPullRefreshing: Boolean,
     onManualRefresh: () -> Unit,
     onUpdateStock: (itemId: String, delta: Int?, setQty: Int?, isAutoStock: Boolean?) -> Unit,
-    onAnnounceBatch: (itemName: String, qty: Int) -> Unit,
+    onAnnounceBatch: (itemName: String, qty: Int?) -> Unit,
     onCloseFreshBatch: (alertId: String) -> Unit,
     onDailyToggleMenu: (mode: String, itemId: String?, isAvailableToday: Boolean?, resetStockToDefault: Boolean) -> Unit,
     onAddMenuItem: (name: String, category: String, description: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean, comboSavingsRupees: Int, isAutoStock: Boolean) -> Unit,
     onUpdateMenuItem: (itemId: String, name: String, category: String, description: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean, comboSavingsRupees: Int, isAutoStock: Boolean) -> Unit,
     onDeleteMenuItem: (itemId: String) -> Unit,
 ) {
-    var batchItemName by rememberSaveable { mutableStateOf("Fresh Hot Batch Ready!") }
+    var batchItemName by rememberSaveable { mutableStateOf("Fresh Samosa available") }
+    var batchQtyInput by rememberSaveable { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
     var editingItem by remember { mutableStateOf<MenuItem?>(null) }
     var deletingItem by remember { mutableStateOf<MenuItem?>(null) }
@@ -1045,7 +1255,7 @@ private fun VendorBatchAndStockTab(
     val openTodayCount = dashboard.menuItems.count { it.isAvailableToday }
     val totalSavedCount = dashboard.menuItems.size
 
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = isPullRefreshing,
         onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
@@ -1134,19 +1344,58 @@ private fun VendorBatchAndStockTab(
                         OutlinedTextField(
                             value = batchItemName,
                             onValueChange = { batchItemName = it },
-                            label = { Text("Fresh Batch Item Name") },
+                            label = { Text("Fresh Batch Message / Item") },
+                            placeholder = { Text("e.g. Fresh Samosa available") },
                             singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("vendor_fresh_batch_name_input"),
+                        )
+                        val parsedBatchQty = batchQtyInput.toIntOrNull()?.takeIf { it > 0 }
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf("" to "No Qty", "15" to "15 pcs", "25" to "25 pcs", "50" to "50 pcs").forEach { (qtyVal, label) ->
+                                FilterChip(
+                                    selected = batchQtyInput == qtyVal,
+                                    onClick = { batchQtyInput = qtyVal },
+                                    label = {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = batchQtyInput,
+                            onValueChange = { raw -> batchQtyInput = raw.filter(Char::isDigit).take(4) },
+                            label = { Text("Qty (optional — leave blank for no qty)") },
+                            placeholder = { Text("e.g. 25 or leave empty") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth().testTag("vendor_fresh_batch_qty_input"),
                         )
                         Button(
-                            onClick = { onAnnounceBatch(batchItemName, 25) },
+                            onClick = { onAnnounceBatch(batchItemName.trim(), parsedBatchQty) },
                             enabled = !isMutating && batchItemName.isNotBlank(),
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
                             modifier = Modifier.fillMaxWidth().height(52.dp).testTag("vendor_fresh_batch_button"),
                         ) {
                             Icon(Icons.Rounded.LocalFireDepartment, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Announce 25 Hot Pieces", maxLines = 1, softWrap = false)
+                            Text(
+                                text = if (parsedBatchQty != null) {
+                                    "Announce $parsedBatchQty Hot Pieces"
+                                } else {
+                                    "Broadcast Fresh Batch Alert"
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
 
                         if (dashboard.activeFreshBatches.isNotEmpty()) {
@@ -1176,7 +1425,11 @@ private fun VendorBatchAndStockTab(
                                             verticalArrangement = Arrangement.spacedBy(2.dp),
                                         ) {
                                             Text(
-                                                text = "${alert.batchQty} pcs • ${alert.itemName}",
+                                                text = if (alert.batchQty > 0) {
+                                                    "${alert.batchQty} pcs • ${alert.itemName}"
+                                                } else {
+                                                    "Fresh Alert • ${alert.itemName}"
+                                                },
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.Bold,
                                                 maxLines = 1,
@@ -1462,7 +1715,7 @@ private fun VendorSettlementTab(
     val s = dashboard.todaySettlement
     val kycVerified = dashboard.kyc.isVerified
 
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = isPullRefreshing,
         onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
@@ -1667,6 +1920,9 @@ private fun VendorGrowthHubTab(
     onUploadFoodBanner: (mimeType: String, imageBase64: String) -> Unit,
     onSendContactOtp: (channel: String, target: String) -> Unit,
     onVerifyAndLinkContact: (channel: String, target: String, otpCode: String) -> Unit,
+    onRequestPushPermission: () -> Unit,
+    onReSyncPush: () -> Unit,
+    onSendTestPush: () -> Unit,
     onValidatePincode: (pincode: String, zoneId: String) -> Unit,
     onClearPincodeValidation: () -> Unit,
     onUpdateProfile: (String, String, String, String, String, Double, Double, String, Boolean, Boolean?, Boolean?, () -> Unit) -> Unit,
@@ -1693,7 +1949,7 @@ private fun VendorGrowthHubTab(
         label = "kulhad_high_value_progress",
     )
 
-    PullToRefreshBox(
+    ChahPullToRefreshBox(
         isRefreshing = isPullRefreshing,
         onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
@@ -1730,6 +1986,33 @@ private fun VendorGrowthHubTab(
                     errorMessage = sessionUiState.profileVerifyError,
                     onSendContactOtp = onSendContactOtp,
                     onVerifyAndLinkContact = onVerifyAndLinkContact,
+                )
+            }
+        }
+
+        // 1B. Background Order Alerts & Push Notification Setup Check
+        item(key = "hub_section_push") {
+            val pushConfigured = state.pushDiagnostics?.serverFcmConfigured == true &&
+                (state.pushDiagnostics?.registeredTokenCountForRole ?: 0) > 0 &&
+                ChahNotificationManager.isFirebaseMessagingConfigured(context) &&
+                ChahNotificationManager.hasNotificationPermission(context)
+            CollapsibleSectionCard(
+                title = "Order & Background Notifications",
+                subtitle = if (pushConfigured) "Active even when app is closed" else "Check FCM setup & send a test notification",
+                icon = Icons.Rounded.NotificationsActive,
+                badgeText = if (pushConfigured) "ACTIVE" else "CHECK",
+                badgeColor = if (pushConfigured) Color(0xFF1B7A3E) else Color(0xFFE65100),
+                initiallyExpanded = !pushConfigured,
+                modifier = Modifier.testTag("vendor_hub_section_push"),
+            ) {
+                PushNotificationStatusCard(
+                    roleLabel = "Vendor",
+                    diagnostics = state.pushDiagnostics,
+                    diagnosticsLoading = state.pushDiagnosticsLoading,
+                    testPushBusy = state.testPushBusy,
+                    onRequestPermission = onRequestPushPermission,
+                    onReSyncToken = onReSyncPush,
+                    onSendTestPush = onSendTestPush,
                 )
             }
         }

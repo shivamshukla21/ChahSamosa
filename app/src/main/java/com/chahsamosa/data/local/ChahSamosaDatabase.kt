@@ -71,6 +71,8 @@ data class CachedOrderEntity(
     val freshnessRating: Int? = null,
     val ratedAt: Long? = null,
     val pickupSlotMinutes: Int = 0,
+    val vendorPrepMinutes: Int? = null,
+    val vendorNote: String? = null,
     val itemsJson: String = "[]",
     val createdAt: Long,
 )
@@ -141,7 +143,7 @@ interface ChahCacheDao {
         CachedWalletEntity::class,
         CachedSnapshotEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class ChahSamosaDatabase : RoomDatabase() {

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.chahsamosa.data.remote.RazorpayPaymentProof
 import com.chahsamosa.data.repository.ChahSamosaRepository
 import com.chahsamosa.domain.model.ApiResult
+import com.chahsamosa.domain.model.AppRole
 import com.chahsamosa.domain.model.BootstrapConfig
 import com.chahsamosa.domain.model.CartLine
 import com.chahsamosa.domain.model.FoodSearchResult
@@ -14,12 +15,14 @@ import com.chahsamosa.domain.model.LeaderboardEntry
 import com.chahsamosa.domain.model.MenuItem
 import com.chahsamosa.domain.model.OrderToken
 import com.chahsamosa.domain.model.PincodeMicroDivision
+import com.chahsamosa.domain.model.PushDiagnosticsStatus
 import com.chahsamosa.domain.model.ReferralOverview
 import com.chahsamosa.domain.model.SupportChatMessage
 import com.chahsamosa.domain.model.TapriVendor
 import com.chahsamosa.domain.model.VendorLeaderboardEntry
 import com.chahsamosa.domain.model.WalletLedgerItem
 import com.chahsamosa.domain.model.WalletSummary
+import com.chahsamosa.notifications.ChahNotificationManager
 import com.chahsamosa.ui.common.AppToastBus
 import com.chahsamosa.ui.common.DiscountCelebrationData
 import com.chahsamosa.ui.common.calculateDistanceMeters
@@ -126,6 +129,9 @@ data class CustomerUiState(
     val isPullRefreshingOrders: Boolean = false,
     val isPullRefreshingWallet: Boolean = false,
     val discountCelebration: DiscountCelebrationData? = null,
+    val pushDiagnostics: PushDiagnosticsStatus? = null,
+    val pushDiagnosticsLoading: Boolean = false,
+    val testPushBusy: Boolean = false,
 ) {
     val cartSubtotalPaise: Int get() = cart.values.sumOf { it.lineTotalPaise }
     val cartItemCount: Int get() = cart.values.sumOf { it.quantity }
@@ -224,21 +230,49 @@ class CustomerViewModel(
     init {
         viewModelScope.launch {
             repository.webSocketClient.events.collect { event ->
+                if (repository.activeWorkspaceRoleNow() != AppRole.CUSTOMER) return@collect
                 when (event.type) {
                     "ORDER_STATUS_CHANGED" -> {
-                        val banner = "Token #${event.tokenCode} is now ${event.status}!"
+                        val code = event.tokenCode.orEmpty()
+                        val etaText = event.vendorPrepMinutes?.takeIf { it > 0 }?.let { " • Available in ~$it mins" }.orEmpty()
+                        val noteText = event.vendorNote?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                        val banner = when (event.status) {
+                            "READY" -> "Order #$code is READY for pickup!$noteText"
+                            else -> "Order #$code (${event.status ?: "UPDATED"})$etaText$noteText"
+                        }
                         _uiState.update { state ->
                             state.copy(
                                 liveWebSocketBanner = banner,
                                 orders = state.orders.map { o ->
-                                    if (o.id == event.orderId && !event.status.isNullOrBlank()) o.copy(status = event.status) else o
+                                    if (o.id == event.orderId) {
+                                        o.copy(
+                                            status = event.status?.takeIf { s -> s.isNotBlank() } ?: o.status,
+                                            vendorPrepMinutes = event.vendorPrepMinutes ?: o.vendorPrepMinutes,
+                                            vendorNote = event.vendorNote ?: o.vendorNote,
+                                        )
+                                    } else o
                                 },
                             )
                         }
+                        val isReady = event.status == "READY"
+                        repository.notifySystem(
+                            channelId = if (isReady) ChahNotificationManager.CHANNEL_CUSTOMER_READY else ChahNotificationManager.CHANNEL_CUSTOMER_UPDATES,
+                            title = if (isReady) "Order #$code is Ready!" else "Order #$code Update",
+                            body = banner,
+                            seedKey = event.orderId ?: code.ifBlank { "order_status" },
+                            highPriority = true,
+                        )
                     }
                     "FRESH_BATCH_ALERT" -> {
                         if (!event.message.isNullOrBlank()) {
                             _uiState.update { it.copy(liveWebSocketBanner = event.message) }
+                            repository.notifySystem(
+                                channelId = ChahNotificationManager.CHANNEL_FRESH_BATCH,
+                                title = "Fresh Hot Batch Ready!",
+                                body = event.message,
+                                seedKey = event.alertId ?: event.vendorId ?: "fresh_batch",
+                                highPriority = true,
+                            )
                             refreshDiscovery(currentZoneId, forceRefresh = true, serverBypassCache = true)
                         }
                     }
@@ -985,6 +1019,13 @@ class CustomerViewModel(
                 is ApiResult.Error -> {
                     AppToastBus.showError(rzpRes.detail)
                     _uiState.update { it.copy(checkoutLoading = false, checkoutError = null) }
+                    openVendorMenu(
+                        vendorId = vendor.id,
+                        mode = state.orderMode,
+                        forceRefresh = true,
+                        serverBypassCache = true,
+                    )
+                    refreshDiscovery(currentZoneId, forceRefresh = true, serverBypassCache = true)
                 }
                 is ApiResult.Success -> _uiState.update {
                     it.copy(
@@ -1607,10 +1648,48 @@ class CustomerViewModel(
         _uiState.update { it.copy(liveWebSocketBanner = null, walletActionMessage = null) }
     }
 
-    fun syncPushToken(fcmToken: String, role: String = "CUSTOMER") {
+    fun syncPushToken(fcmToken: String, role: String = "CUSTOMER", zoneId: String = currentZoneId) {
         if (fcmToken.isBlank()) return
         viewModelScope.launch {
-            repository.registerDevicePushToken(fcmToken, role)
+            repository.registerDevicePushToken(fcmToken, role, zoneId)
+            refreshPushDiagnostics()
+        }
+    }
+
+    fun refreshPushDiagnostics() {
+        if (!repository.isOnlineNow()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(pushDiagnosticsLoading = true) }
+            when (val res = repository.fetchPushDiagnostics("CUSTOMER")) {
+                is ApiResult.Success -> _uiState.update {
+                    it.copy(pushDiagnosticsLoading = false, pushDiagnostics = res.data)
+                }
+                is ApiResult.Error -> _uiState.update {
+                    it.copy(pushDiagnosticsLoading = false)
+                }
+            }
+        }
+    }
+
+    fun sendTestPush() {
+        if (!repository.isOnlineNow()) {
+            AppToastBus.showError("Connect to internet to test push notifications.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(testPushBusy = true) }
+            when (val res = repository.sendTestPush("CUSTOMER")) {
+                is ApiResult.Success -> {
+                    _uiState.update { it.copy(testPushBusy = false) }
+                    AppToastBus.showSuccess("Test push sent to ${res.data.sent}/${res.data.tokenCount} device(s)!")
+                    refreshPushDiagnostics()
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(testPushBusy = false) }
+                    AppToastBus.showError(res.detail)
+                    refreshPushDiagnostics()
+                }
+            }
         }
     }
 

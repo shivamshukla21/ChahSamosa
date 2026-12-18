@@ -835,13 +835,6 @@ fun RoleReferralProgramCard(
                                 maxLines = 1,
                                 softWrap = false,
                             )
-                            Text(
-                                text = "Tap for breakdown",
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = MaterialTheme.colorScheme.tertiary,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
                         }
                     }
                 }

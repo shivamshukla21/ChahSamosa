@@ -74,6 +74,7 @@ class ChahContainer private constructor(context: Context) {
     private val wsClient: VendorBoardWebSocketClient = VendorBoardWebSocketClient(okHttpClient, normalizedBaseUrl)
 
     val repository: ChahSamosaRepository = ChahSamosaRepository(
+        appContext = appContext,
         api = apiService,
         cacheDao = database.chahCacheDao(),
         sessionStore = sessionDataStore,

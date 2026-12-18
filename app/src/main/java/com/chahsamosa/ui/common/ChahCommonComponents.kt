@@ -25,7 +25,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -46,7 +48,9 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -54,17 +58,23 @@ import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +85,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -96,7 +107,9 @@ import coil.request.ImageRequest
 import com.chahsamosa.R
 import com.chahsamosa.domain.model.ApiResult
 import com.chahsamosa.domain.model.AppRole
+import com.chahsamosa.domain.model.PushDiagnosticsStatus
 import com.chahsamosa.domain.model.UserSessionProfile
+import com.chahsamosa.notifications.ChahNotificationManager
 import com.chahsamosa.ui.theme.JetBrainsMonoFontFamily
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
@@ -889,4 +902,215 @@ fun calculateDistanceMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Doub
 fun formatDistanceLabel(meters: Int): String = when {
     meters < 1000 -> "${meters}m"
     else -> "${"%.1f".format(meters / 1000.0)} km"
+}
+
+/**
+ * Drop-in Material 3 PullToRefreshBox wrapper that immediately hides and dissolves the spinner
+ * when a pull gesture triggers a cooldown/offline early-return (without toggling `isRefreshing`).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChahPullToRefreshBox(
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    contentAlignment: Alignment = Alignment.TopStart,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val pullState = rememberPullToRefreshState()
+    val scope = rememberCoroutineScope()
+    val latestIsRefreshing by rememberUpdatedState(isRefreshing)
+    val latestOnRefresh by rememberUpdatedState(onRefresh)
+
+    LaunchedEffect(isRefreshing) {
+        if (!isRefreshing) {
+            pullState.animateToHidden()
+        }
+    }
+
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = {
+            latestOnRefresh()
+            scope.launch {
+                delay(60L)
+                if (!latestIsRefreshing) {
+                    pullState.animateToHidden()
+                }
+            }
+        },
+        state = pullState,
+        modifier = modifier,
+        contentAlignment = contentAlignment,
+        content = content,
+    )
+}
+
+@Composable
+fun PushNotificationStatusCard(
+    roleLabel: String,
+    diagnostics: PushDiagnosticsStatus?,
+    diagnosticsLoading: Boolean,
+    testPushBusy: Boolean,
+    onRequestPermission: () -> Unit,
+    onReSyncToken: () -> Unit,
+    onSendTestPush: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val permissionGranted = ChahNotificationManager.hasNotificationPermission(context)
+    val firebaseSdkBundled = ChahNotificationManager.isFirebaseMessagingConfigured(context)
+    val serverReady = diagnostics?.serverFcmConfigured == true
+    val registeredCount = diagnostics?.registeredTokenCountForRole ?: 0
+    val allReady = permissionGranted && firebaseSdkBundled && serverReady && registeredCount > 0
+
+    Card(
+        modifier = modifier.fillMaxWidth().testTag("push_diagnostics_card"),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(
+            1.dp,
+            if (allReady) Color(0xFF1B7A3E).copy(alpha = 0.4f) else MaterialTheme.colorScheme.outlineVariant,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.NotificationsActive,
+                        contentDescription = null,
+                        tint = if (allReady) Color(0xFF1B7A3E) else MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = "Background Push & Heads-Up Alerts",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = if (allReady) Color(0xFFE8F5E9) else Color(0xFFFFF3E0),
+                ) {
+                    Text(
+                        text = if (allReady) "ACTIVE" else "CHECK SETUP",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (allReady) Color(0xFF1B7A3E) else Color(0xFFE65100),
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            PushCheckLine(
+                label = "Android Notification Permission",
+                ok = permissionGranted,
+                detail = if (permissionGranted) "Allowed (Heads-up + Sound)" else "Blocked — allow permission",
+            )
+            PushCheckLine(
+                label = "App Firebase Config (google-services.json)",
+                ok = firebaseSdkBundled,
+                detail = if (firebaseSdkBundled) "Bundled in APK" else "Missing in build — add app/google-services.json",
+            )
+            PushCheckLine(
+                label = "Server FCM Delivery",
+                ok = serverReady,
+                detail = when {
+                    diagnosticsLoading && diagnostics == null -> "Checking Cloudflare Worker..."
+                    diagnostics == null -> "Tap Sync to check server"
+                    serverReady -> "Ready (${registeredCount} $roleLabel device token)"
+                    else -> diagnostics.serverFcmReason.ifBlank { "FIREBASE_SERVICE_ACCOUNT_JSON missing" }
+                },
+            )
+
+            if (!permissionGranted) {
+                Button(
+                    onClick = onRequestPermission,
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("push_grant_permission_button"),
+                ) {
+                    Text("Allow Notifications", maxLines = 1, softWrap = false)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onReSyncToken,
+                    enabled = !diagnosticsLoading && !testPushBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("push_sync_status_button"),
+                ) {
+                    if (diagnosticsLoading) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text("Sync Status", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+                Button(
+                    onClick = onSendTestPush,
+                    enabled = !testPushBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("push_send_test_button"),
+                ) {
+                    if (testPushBusy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    } else {
+                        Icon(Icons.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text("Send Test Push", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PushCheckLine(
+    label: String,
+    ok: Boolean,
+    detail: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = detail,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (ok) Color(0xFF1B7A3E) else MaterialTheme.colorScheme.error,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }

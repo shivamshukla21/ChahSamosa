@@ -5,10 +5,13 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.chahsamosa.data.repository.ChahSamosaRepository
 import com.chahsamosa.domain.model.ApiResult
+import com.chahsamosa.domain.model.AppRole
 import com.chahsamosa.domain.model.PincodeValidationInfo
+import com.chahsamosa.domain.model.PushDiagnosticsStatus
 import com.chahsamosa.domain.model.ReferralOverview
 import com.chahsamosa.domain.model.VendorDashboardData
 import com.chahsamosa.domain.model.VendorHistoryData
+import com.chahsamosa.notifications.ChahNotificationManager
 import com.chahsamosa.ui.common.AppToastBus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -46,6 +49,9 @@ data class VendorUiState(
     val referralLoading: Boolean = false,
     val isReconnectingSync: Boolean = false,
     val isPullRefreshing: Boolean = false,
+    val pushDiagnostics: PushDiagnosticsStatus? = null,
+    val pushDiagnosticsLoading: Boolean = false,
+    val testPushBusy: Boolean = false,
 )
 
 class VendorViewModel(
@@ -72,6 +78,7 @@ class VendorViewModel(
     init {
         viewModelScope.launch {
             repository.webSocketClient.events.collect { event ->
+                if (repository.activeWorkspaceRoleNow() != AppRole.VENDOR) return@collect
                 if (event.type == "NEW_ORDER_TOKEN" || event.type == "ORDER_STATUS_CHANGED") {
                     val code = event.tokenCode.orEmpty()
                     val speech = if (event.type == "NEW_ORDER_TOKEN" && code.isNotBlank()) {
@@ -80,6 +87,16 @@ class VendorViewModel(
                             amountPaise = event.grossPaise ?: event.paidPaise ?: 0,
                         )
                     } else null
+                    if (event.type == "NEW_ORDER_TOKEN" && code.isNotBlank()) {
+                        val orderAmt = (event.grossPaise ?: event.paidPaise ?: 0) / 100
+                        repository.notifySystem(
+                            channelId = ChahNotificationManager.CHANNEL_VENDOR_ORDERS,
+                            title = "New Order #$code (₹$orderAmt)",
+                            body = "Payment received! Tap to start preparing in queue.",
+                            seedKey = event.orderId ?: code,
+                            highPriority = true,
+                        )
+                    }
                     AppToastBus.showSuccess("Live Counter Update: Order #$code (${event.status ?: "NEW"})")
                     _uiState.update {
                         it.copy(soundboxAnnouncement = speech ?: it.soundboxAnnouncement)
@@ -121,6 +138,8 @@ class VendorViewModel(
     }
 
     fun refreshDashboard(forceRefresh: Boolean = true, userId: String? = null) {
+        val activeRole = repository.activeWorkspaceRoleNow()
+        if (activeRole != null && activeRole != AppRole.VENDOR) return
         val resolvedUserId = userId?.takeIf { it.isNotBlank() } ?: currentUserId
         if (!userId.isNullOrBlank()) {
             currentUserId = userId
@@ -188,7 +207,8 @@ class VendorViewModel(
                         val keepCachedOnly = state.dashboard != null && res.code == "NETWORK_UNREACHABLE"
                         state.copy(isLoading = false, error = if (keepCachedOnly) null else res)
                     }
-                    if (res.code != "VENDOR_PROFILE_NOT_FOUND") {
+                    val roleNow = repository.activeWorkspaceRoleNow()
+                    if (res.code != "VENDOR_PROFILE_NOT_FOUND" && (roleNow == null || roleNow == AppRole.VENDOR)) {
                         AppToastBus.showError(res.detail)
                     }
                 }
@@ -331,13 +351,32 @@ class VendorViewModel(
         _uiState.update { it.copy(pincodeValidation = null, pincodeError = null) }
     }
 
-    fun advanceOrderStatus(orderId: String, nextStatus: String, tokenCode: String? = null) {
+    fun advanceOrderStatus(
+        orderId: String,
+        nextStatus: String? = null,
+        tokenCode: String? = null,
+        vendorPrepMinutes: Int? = null,
+        vendorNote: String? = null,
+    ) {
         viewModelScope.launch {
             _uiState.update { it.copy(isMutating = true, error = null) }
-            when (val res = repository.updateVendorOrderStatus(orderId, nextStatus, tokenCode)) {
+            when (
+                val res = repository.updateVendorOrderStatus(
+                    orderId = orderId,
+                    nextStatus = nextStatus,
+                    tokenCode = tokenCode,
+                    vendorPrepMinutes = vendorPrepMinutes,
+                    vendorNote = vendorNote,
+                )
+            ) {
                 is ApiResult.Success -> {
                     _uiState.update { it.copy(isMutating = false) }
-                    AppToastBus.showSuccess("Order moved to $nextStatus")
+                    val msg = if (!nextStatus.isNullOrBlank()) {
+                        "Order moved to $nextStatus"
+                    } else {
+                        "Customer ETA & note updated"
+                    }
+                    AppToastBus.showSuccess(msg)
                     refreshDashboard(forceRefresh = true)
                 }
                 is ApiResult.Error -> {
@@ -850,7 +889,7 @@ class VendorViewModel(
         }
     }
 
-    fun announceFreshBatch(itemName: String, qty: Int) {
+    fun announceFreshBatch(itemName: String, qty: Int?) {
         val vendorId = _uiState.value.dashboard?.vendor?.id ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(isMutating = true, error = null) }
@@ -902,8 +941,47 @@ class VendorViewModel(
 
     fun syncPushToken(fcmToken: String, role: String = "VENDOR") {
         if (fcmToken.isBlank()) return
+        val vendorZone = _uiState.value.dashboard?.vendor?.zoneId
         viewModelScope.launch {
-            repository.registerDevicePushToken(fcmToken, role)
+            repository.registerDevicePushToken(fcmToken, role, vendorZone)
+            refreshPushDiagnostics()
+        }
+    }
+
+    fun refreshPushDiagnostics() {
+        if (!repository.isOnlineNow()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(pushDiagnosticsLoading = true) }
+            when (val res = repository.fetchPushDiagnostics("VENDOR")) {
+                is ApiResult.Success -> _uiState.update {
+                    it.copy(pushDiagnosticsLoading = false, pushDiagnostics = res.data)
+                }
+                is ApiResult.Error -> _uiState.update {
+                    it.copy(pushDiagnosticsLoading = false)
+                }
+            }
+        }
+    }
+
+    fun sendTestPush() {
+        if (!repository.isOnlineNow()) {
+            AppToastBus.showError("Connect to internet to test push notifications.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(testPushBusy = true) }
+            when (val res = repository.sendTestPush("VENDOR")) {
+                is ApiResult.Success -> {
+                    _uiState.update { it.copy(testPushBusy = false) }
+                    AppToastBus.showSuccess("Test push sent to ${res.data.sent}/${res.data.tokenCount} device(s)!")
+                    refreshPushDiagnostics()
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(testPushBusy = false) }
+                    AppToastBus.showError(res.detail)
+                    refreshPushDiagnostics()
+                }
+            }
         }
     }
 

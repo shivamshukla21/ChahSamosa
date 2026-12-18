@@ -251,12 +251,27 @@ data class OrderToken(
     val ratedAt: Long? = null,
     val pickupSlotMinutes: Int = 0,
     val cancelReason: String? = null,
+    val vendorPrepMinutes: Int? = null,
+    val vendorNote: String? = null,
     val items: List<OrderItemLine> = emptyList(),
     val createdAt: Long,
 ) {
     val paidPaise: Int get() = (grossPaise - instantDiscountPaise).coerceAtLeast(0)
     val isRated: Boolean get() = ratedAt != null && ratedAt > 0L
 }
+
+data class PushDiagnosticsStatus(
+    val serverFcmConfigured: Boolean,
+    val serverFcmReason: String,
+    val registeredTokenCountForRole: Int,
+    val registeredRoles: List<String>,
+)
+
+data class PushTestResult(
+    val delivered: Boolean,
+    val sent: Int,
+    val tokenCount: Int,
+)
 
 data class OrderRatingSummary(
     val orderId: String,
@@ -565,8 +580,12 @@ data class OpsProfitLossSummary(
     val vendorGrossPaise: Int = 0,
     val vendorNetPayablePaise: Int = 0,
     val platformFeesPaise: Int = 0,
+    val commissionPaise: Int = 0,
+    val gstOnCommissionPaise: Int = 0,
     val promoCostPaise: Int = 0,
     val coinsCostPaise: Int = 0,
+    val rewardPoolPaise: Int = 0,
+    val gatewayFeePaise: Int = 0,
     val referralCostPaise: Int = 0,
     val netProfitPaise: Int = 0,
 )
@@ -581,9 +600,12 @@ data class OpsOrderProfitRow(
     val grossPaise: Int,
     val instantPromoPaise: Int,
     val chahCoinsDiscountPaise: Int,
+    val commissionSlabBps: Int = 0,
     val commissionPaise: Int,
     val gstOnCommissionPaise: Int,
     val vendorNetPayablePaise: Int,
+    val rewardPoolPaise: Int = 0,
+    val gatewayFeePaise: Int = 0,
     val referralCostPaise: Int,
     val platformNetProfitPaise: Int,
     val cancelReason: String? = null,

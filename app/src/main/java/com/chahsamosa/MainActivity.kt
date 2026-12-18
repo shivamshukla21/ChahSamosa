@@ -74,7 +74,8 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                 var showSignOutConfirm by rememberSaveable { mutableStateOf(false) }
 
                 val activeSession = session
-                LaunchedEffect(activeSession?.userId) {
+                LaunchedEffect(activeSession?.userId, activeSession?.activeWorkspace) {
+                    container.repository.setActiveWorkspaceRole(activeSession?.activeWorkspace)
                     Log.d("ChahAuth", "Session state changed: userId=${activeSession?.userId}, workspace=${activeSession?.activeWorkspace}")
                     if (activeSession != null) {
                         sessionVm.refreshAccountProfile(forceRefresh = false)
