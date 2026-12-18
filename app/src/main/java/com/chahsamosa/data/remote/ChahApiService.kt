@@ -61,6 +61,7 @@ interface ChahApiService {
     suspend fun getZoneVendors(
         @Path("zoneId") zoneId: String,
         @Query("pincode") pincode: String? = null,
+        @Query("fresh") fresh: Int? = null,
     ): Response<ZoneVendorsResponseDto>
 
     @GET("api/v1/zones/{zoneId}/search-items")
@@ -71,7 +72,10 @@ interface ChahApiService {
     ): Response<FoodSearchResponseDto>
 
     @GET("api/v1/vendors/{vendorId}/menu")
-    suspend fun getVendorMenu(@Path("vendorId") vendorId: String): Response<VendorMenuResponseDto>
+    suspend fun getVendorMenu(
+        @Path("vendorId") vendorId: String,
+        @Query("fresh") fresh: Int? = null,
+    ): Response<VendorMenuResponseDto>
 
     @POST("api/v1/vendors/{vendorId}/engagement")
     suspend fun recordEngagement(
@@ -127,7 +131,16 @@ interface ChahApiService {
     suspend fun applyReferralCode(@Body body: ApplyReferralRequestDto): Response<ApplyReferralResponseDto>
 
     @GET("api/v1/leaderboard/{zoneId}")
-    suspend fun getLeaderboard(@Path("zoneId") zoneId: String): Response<LeaderboardResponseDto>
+    suspend fun getLeaderboard(
+        @Path("zoneId") zoneId: String,
+        @Query("fresh") fresh: Int? = null,
+    ): Response<LeaderboardResponseDto>
+
+    @POST("api/v1/devices/push-token")
+    suspend fun registerPushToken(@Body body: PushTokenRegisterRequestDto): Response<ResponseBody>
+
+    @DELETE("api/v1/devices/push-token")
+    suspend fun unregisterPushToken(@Query("fcmToken") fcmToken: String? = null): Response<ResponseBody>
 
     // Vendor Counter Portal
     @GET("api/v1/vendor/dashboard")
@@ -176,6 +189,9 @@ interface ChahApiService {
         @Path("itemId") itemId: String,
         @Body body: UpdateStockRequestDto,
     ): Response<ResponseBody>
+
+    @POST("api/v1/vendor/fresh-batch/{alertId}/close")
+    suspend fun closeFreshBatch(@Path("alertId") alertId: String): Response<ResponseBody>
 
     // Automated Vendor e-KYC (PAN + Aadhaar OTP)
     @GET("api/v1/vendor/kyc")

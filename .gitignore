@@ -30,6 +30,8 @@ cloudflare-backend/dist/
 .env.example
 /untracked
 
-
-
-
+# Firebase configs & service account keys
+google-services.json
+app/google-services.json
+*firebase-adminsdk*.json
+service-account*.json

@@ -1,5 +1,6 @@
 package com.chahsamosa.ui.ops
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -20,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountBalance
+import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.History
@@ -32,6 +34,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -41,6 +44,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +59,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.chahsamosa.domain.model.OpsOrderProfitRow
 import com.chahsamosa.domain.model.OpsPendingEodVendor
 import com.chahsamosa.domain.model.OpsVendorDirectoryItem
 import com.chahsamosa.domain.model.formatRupees
@@ -66,49 +71,68 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OpsEodAndAuditTab(
     state: OpsUiState,
     onRunEodNow: (vendorId: String?) -> Unit,
     onManualSettleVendor: (vendorId: String, utrNumber: String, paymentMode: String) -> Unit,
     onUpdateVendorRouteAndKyc: (vendorId: String, razorpayAccountId: String?, kycStatus: String?) -> Unit,
+    onManualRefresh: () -> Unit = {},
 ) {
     val eod = state.eodDashboard
     val pendingVendors = remember(eod.pendingVendors) { eod.pendingVendors.distinctBy { it.vendorId } }
     val eodBatches = remember(eod.batches) { eod.batches.take(15).distinctBy { it.batchId } }
     val directoryVendors = remember(eod.vendors) { eod.vendors.distinctBy { it.id } }
     val auditLogs = remember(eod.auditLogs) { eod.auditLogs.take(20).distinctBy { it.id } }
+    val profitLedger = remember(eod.orderProfitLedger) { eod.orderProfitLedger.take(25).distinctBy { it.id } }
 
     // Conditional dropdown state — ONLY collapsible when section has > 4 entries
     var pendingExpanded by remember { mutableStateOf(false) }
     var batchesExpanded by remember { mutableStateOf(false) }
     var vendorsExpanded by remember { mutableStateOf(false) }
     var auditExpanded by remember { mutableStateOf(false) }
+    var ledgerExpanded by remember { mutableStateOf(false) }
 
     val showPendingItems = pendingVendors.size <= 4 || pendingExpanded
     val showBatchItems = eodBatches.size <= 4 || batchesExpanded
     val showVendorItems = directoryVendors.size <= 4 || vendorsExpanded
     val showAuditItems = auditLogs.size <= 4 || auditExpanded
+    val showLedgerItems = profitLedger.size <= 4 || ledgerExpanded
 
     var showConfirmRunAll by remember { mutableStateOf(false) }
     var manualSettleTarget by remember { mutableStateOf<OpsPendingEodVendor?>(null) }
     var editVendorTarget by remember { mutableStateOf<OpsVendorDirectoryItem?>(null) }
     val dateFmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
 
-    LazyColumn(
+    PullToRefreshBox(
+        isRefreshing = state.isPullRefreshing,
+        onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        if (state.isLoading && directoryVendors.isEmpty() && pendingVendors.isEmpty() && eodBatches.isEmpty()) {
-            item(key = "ops_eod_first_load_anim") {
-                ChahFoodFirstLoadAnimation(
-                    title = "Loading EOD Ledger",
-                    subtitle = "Syncing vendor payouts & route status",
-                    modifier = Modifier.fillMaxWidth(),
-                )
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = "ops_eod_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = state.isPullRefreshing) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Refreshing EOD & P&L Ledger",
+                        subtitle = "Fetching latest settlements & unit economics",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
-        }
+            if (state.isLoading && !state.isPullRefreshing && directoryVendors.isEmpty() && pendingVendors.isEmpty() && eodBatches.isEmpty()) {
+                item(key = "ops_eod_first_load_anim") {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Loading EOD Ledger",
+                        subtitle = "Syncing vendor payouts & route status",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
         // 1. EOD Control Header Card
         item {
             Card(
@@ -196,6 +220,178 @@ fun OpsEodAndAuditTab(
                             maxLines = 1,
                             softWrap = false,
                         )
+                    }
+                }
+            }
+        }
+
+        // 1B. Platform Unit Economics & P&L Summary + Per-Order Profit Ledger
+        item(key = "platform_pnl_summary") {
+            val pnl = eod.profitLossSummary
+            val isProfit = pnl.netProfitPaise >= 0
+            Card(
+                modifier = Modifier.fillMaxWidth().testTag("ops_platform_pnl_card"),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(
+                    1.dp,
+                    if (isProfit) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
+                    else MaterialTheme.colorScheme.error.copy(alpha = 0.45f),
+                ),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.Analytics, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Column {
+                                Text("Platform Unit Economics (P&L)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "Orders: ${pnl.totalOrders} • Served: ${pnl.servedOrders} • Cancelled: ${pnl.cancelledOrders}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Surface(
+                            color = if (isProfit) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text(
+                                text = (if (isProfit) "+" else "-") + formatRupees(kotlin.math.abs(pnl.netProfitPaise)),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isProfit) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Customer Paid", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(formatRupees(pnl.customerPaidPaise), style = MaterialTheme.typography.labelMedium, fontFamily = JetBrainsMonoFontFamily)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Vendor Gross / Net Payable", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            "${formatRupees(pnl.vendorGrossPaise)} / ${formatRupees(pnl.vendorNetPayablePaise)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = JetBrainsMonoFontFamily,
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Platform Fees (Comm + GST)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
+                        Text("+${formatRupees(pnl.platformFeesPaise)}", style = MaterialTheme.typography.labelMedium, fontFamily = JetBrainsMonoFontFamily, color = MaterialTheme.colorScheme.tertiary)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Subsidies (Promo + Coins + Ref)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        Text(
+                            "-${formatRupees(pnl.promoCostPaise + pnl.coinsCostPaise + pnl.referralCostPaise)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+        }
+
+        item(key = "header_profit_ledger") {
+            OpsConditionalSectionHeader(
+                title = "Per-Order Profit Ledger (${profitLedger.size})",
+                icon = Icons.Rounded.Analytics,
+                iconTint = MaterialTheme.colorScheme.primary,
+                isCollapsible = profitLedger.size > 4,
+                isExpanded = ledgerExpanded,
+                onToggle = { ledgerExpanded = !ledgerExpanded },
+                testTag = "ops_eod_toggle_profit_ledger",
+            )
+        }
+
+        if (profitLedger.isEmpty()) {
+            item(key = "empty_profit_ledger") {
+                EmptyStateCard(
+                    title = "No Order P&L Records Yet",
+                    subtitle = "Each paid, served, or stock-refunded order logs customer paid, vendor gross/payable, promo/coin costs, and net margin here.",
+                )
+            }
+        } else if (showLedgerItems) {
+            items(profitLedger, key = { "pnl_${it.id}" }) { row: OpsOrderProfitRow ->
+                val netPos = row.platformNetProfitPaise >= 0
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(
+                        1.dp,
+                        if (!row.cancelReason.isNullOrBlank()) MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                        else MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "#${row.tokenCode} • ${row.vendorName}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    "${row.status} • ${row.paymentStatus} • ${dateFmt.format(Date(row.createdAt))}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                text = (if (netPos) "+" else "-") + formatRupees(kotlin.math.abs(row.platformNetProfitPaise)),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                color = if (netPos) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        Text(
+                            "Paid ${formatRupees(row.customerPaidPaise)} • Gross ${formatRupees(row.grossPaise)} • Vendor Net ${formatRupees(row.vendorNetPayablePaise)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = JetBrainsMonoFontFamily,
+                        )
+                        Text(
+                            "Fees +${formatRupees(row.commissionPaise + row.gstOnCommissionPaise)} • Promo -${formatRupees(row.instantPromoPaise)} • Coins -${formatRupees(row.chahCoinsDiscountPaise)} • Ref -${formatRupees(row.referralCostPaise)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (!row.cancelReason.isNullOrBlank()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "Cancel / Auto-Refund: ${row.cancelReason}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -473,6 +669,7 @@ fun OpsEodAndAuditTab(
                 }
             }
         }
+    }
     }
 
     // Confirm Manual EOD Run All Dialog

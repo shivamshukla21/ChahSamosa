@@ -53,6 +53,38 @@ class VendorSoundboxController(
     private val tts: TextToSpeech,
     val isReady: () -> Boolean,
 ) {
+    private fun selectBestVoice(locale: Locale) {
+        val available = runCatching { tts.voices }.getOrNull().orEmpty()
+        if (available.isEmpty()) return
+        val matching = available.filter { v ->
+            v.locale.language.equals(locale.language, ignoreCase = true) &&
+                (locale.country.isBlank() || v.locale.country.equals(locale.country, ignoreCase = true)) &&
+                !v.name.contains("espeak", ignoreCase = true)
+        }.ifEmpty {
+            available.filter { v ->
+                v.locale.language.equals(locale.language, ignoreCase = true) &&
+                    !v.name.contains("espeak", ignoreCase = true)
+            }
+        }
+        val best = matching.maxWithOrNull(
+            compareBy<android.speech.tts.Voice>(
+                { !it.isNetworkConnectionRequired },
+                {
+                    val n = it.name.lowercase()
+                    when {
+                        n.contains("wavenet") || n.contains("neural") -> 3
+                        n.contains("local") || n.contains("x-sfb") || n.contains("hi-in-x") -> 2
+                        else -> 1
+                    }
+                },
+                { it.quality },
+            ),
+        )
+        if (best != null) {
+            runCatching { tts.voice = best }
+        }
+    }
+
     fun announceOrderPayment(
         amountPaise: Int,
         tokenCode: String,
@@ -74,30 +106,40 @@ class VendorSoundboxController(
 
             val textToSpeak = when {
                 language == SoundboxLanguage.HINDI && targetAvailable -> {
+                    selectBestVoice(targetLocale)
+                    tts.setPitch(1.02f)
+                    tts.setSpeechRate(0.96f)
                     val amountText = when {
-                        amountPaise <= 0 -> "नया प्रीपेड ऑर्डर"
-                        paise == 0 -> "$rupees रुपये प्राप्त हुए"
-                        else -> "$rupees रुपये $paise पैसे प्राप्त हुए"
+                        amountPaise <= 0 -> "नया प्रीपेड ऑर्डर आया है"
+                        paise == 0 -> "$rupees रुपये का नया ऑर्डर प्राप्त हुआ"
+                        else -> "$rupees रुपये $paise पैसे का नया ऑर्डर प्राप्त हुआ"
                     }
-                    "चाह समोसा पर $amountText। ऑर्डर नंबर $spokenToken।"
+                    "चाह समोसा पर $amountText। ऑर्डर नंबर, $spokenToken।"
                 }
                 else -> {
-                    if (!targetAvailable) {
+                    val resolvedLocale = if (!targetAvailable) {
                         val enIn = Locale.Builder().setLanguage("en").setRegion("IN").build()
                         val enRes = tts.setLanguage(enIn)
                         if (enRes == TextToSpeech.LANG_MISSING_DATA || enRes == TextToSpeech.LANG_NOT_SUPPORTED) {
                             tts.setLanguage(Locale.US)
+                            Locale.US
+                        } else {
+                            enIn
                         }
+                    } else {
+                        targetLocale
                     }
+                    selectBestVoice(resolvedLocale)
+                    tts.setPitch(1.0f)
+                    tts.setSpeechRate(0.95f)
                     val amountText = when {
                         amountPaise <= 0 -> "New prepaid order received"
-                        paise == 0 -> "Received $rupees rupees"
-                        else -> "Received $rupees rupees and $paise paise"
+                        paise == 0 -> "New order of $rupees rupees"
+                        else -> "New order of $rupees rupees and $paise paise"
                     }
-                    "$amountText on ChahSamosa. Order number $spokenToken."
+                    "$amountText on ChahSamosa. Order number, $spokenToken."
                 }
             }
-            tts.setSpeechRate(0.92f)
             tts.speak(textToSpeak, TextToSpeech.QUEUE_ADD, null, "chah_soundbox_${System.currentTimeMillis()}")
         }
     }
@@ -184,7 +226,7 @@ fun VendorVoiceSoundboxCard(
                         )
                         Text(
                             text = if (enabled) {
-                                "Announces paid ₹ amount & Order Number aloud automatically"
+                                "Announces gross ₹ order total & Order Number aloud automatically"
                             } else {
                                 "Soundbox muted — toggle on for hands-free spoken alerts"
                             },

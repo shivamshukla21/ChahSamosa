@@ -55,6 +55,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -65,6 +66,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -114,6 +116,7 @@ import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CustomerDiscoverScreen(
     session: UserSessionProfile,
@@ -181,16 +184,30 @@ fun CustomerDiscoverScreen(
         }
     }
 
-    LazyColumn(
-        state = listState,
+    PullToRefreshBox(
+        isRefreshing = state.isPullRefreshingDiscovery,
+        onRefresh = onRefresh,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = "discover_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = state.isPullRefreshingDiscovery) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Syncing Fresh Tapris",
+                        subtitle = "Fetching live menus, stock & fresh batches",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -243,7 +260,7 @@ fun CustomerDiscoverScreen(
                         Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Scan Tapri Counter QR")
                     }
                     RotatingRefreshIconButton(
-                        isRefreshing = state.isLoadingDiscovery,
+                        isRefreshing = state.isLoadingDiscovery || state.isPullRefreshingDiscovery,
                         onClick = onRefresh,
                         contentDescription = stringResource(R.string.cd_refresh),
                         modifier = Modifier.testTag("discover_refresh_button"),
@@ -653,6 +670,7 @@ fun CustomerDiscoverScreen(
                 )
             }
         }
+        }
     }
 
     if (showQrScanner) {
@@ -890,6 +908,7 @@ private fun TapriVendorCard(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CustomerTapriMenuScreen(
     session: UserSessionProfile,
@@ -904,6 +923,7 @@ fun CustomerTapriMenuScreen(
     onSelectPickupSlot: (Int) -> Unit,
     onToggleRedeemChahCoins: (Boolean) -> Unit,
     onPlaceOrder: (lat: Double?, lng: Double?) -> Unit,
+    onRefreshMenu: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var locationGranted by remember { mutableStateOf(false) }
@@ -957,6 +977,12 @@ fun CustomerTapriMenuScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            RotatingRefreshIconButton(
+                isRefreshing = state.menuLoading,
+                onClick = onRefreshMenu,
+                contentDescription = stringResource(R.string.cd_refresh),
+                modifier = Modifier.testTag("menu_refresh_button"),
+            )
             IconButton(
                 onClick = { openTapriInGoogleMaps(context, vendor.lat, vendor.lng, vendor.name) },
                 modifier = Modifier.testTag("menu_directions_button"),
@@ -965,12 +991,26 @@ fun CustomerTapriMenuScreen(
             }
         }
 
-        LazyColumn(
+        PullToRefreshBox(
+            isRefreshing = state.menuLoading && state.menuItems.isNotEmpty(),
+            onRefresh = onRefreshMenu,
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item(key = "menu_pull_food_anim") {
+                    androidx.compose.animation.AnimatedVisibility(visible = state.menuLoading && state.menuItems.isNotEmpty()) {
+                        ChahFoodFirstLoadAnimation(
+                            title = "Refreshing Live Menu",
+                            subtitle = "Checking live stock & item availability",
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                item {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1249,6 +1289,7 @@ fun CustomerTapriMenuScreen(
                         }
                     }
                 }
+            }
             }
         }
 

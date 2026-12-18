@@ -45,6 +45,7 @@ data class VendorUiState(
     val referralOverview: ReferralOverview? = null,
     val referralLoading: Boolean = false,
     val isReconnectingSync: Boolean = false,
+    val isPullRefreshing: Boolean = false,
 )
 
 class VendorViewModel(
@@ -66,6 +67,7 @@ class VendorViewModel(
     private var historyFetchedDate: String = ""
     private var historyFetchedAtMs: Long = 0L
     private var referralsFetchedAtMs: Long = 0L
+    private var lastManualRefreshMs: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -75,7 +77,7 @@ class VendorViewModel(
                     val speech = if (event.type == "NEW_ORDER_TOKEN" && code.isNotBlank()) {
                         SoundboxAnnouncement(
                             tokenCode = code,
-                            amountPaise = event.paidPaise ?: event.grossPaise ?: 0,
+                            amountPaise = event.grossPaise ?: event.paidPaise ?: 0,
                         )
                     } else null
                     AppToastBus.showSuccess("Live Counter Update: Order #$code (${event.status ?: "NEW"})")
@@ -84,6 +86,36 @@ class VendorViewModel(
                     }
                     refreshDashboard(forceRefresh = true)
                 }
+            }
+        }
+    }
+
+    fun manualRefresh(activeTabName: String) {
+        if (!repository.isOnlineNow()) {
+            AppToastBus.showError("No internet connection — showing saved counter.")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastManualRefreshMs
+        if (lastManualRefreshMs > 0L && elapsed < MANUAL_REFRESH_COOLDOWN_MS) {
+            val remSec = ((MANUAL_REFRESH_COOLDOWN_MS - elapsed + 999L) / 1000L).coerceAtLeast(1L)
+            AppToastBus.showSuccess("Synced recently — next manual refresh in ${remSec}s")
+            return
+        }
+        lastManualRefreshMs = now
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPullRefreshing = true) }
+            val startMs = System.currentTimeMillis()
+            try {
+                refreshDashboard(forceRefresh = true)
+                when (activeTabName) {
+                    "SETTLEMENTS" -> loadHistory(date = _uiState.value.historyData?.selectedDate, forceRefresh = true)
+                    "HUB" -> refreshReferrals(forceRefresh = true)
+                }
+                val spent = System.currentTimeMillis() - startMs
+                if (spent < 450L) delay(450L - spent)
+            } finally {
+                _uiState.update { it.copy(isPullRefreshing = false) }
             }
         }
     }
@@ -272,6 +304,7 @@ class VendorViewModel(
         historyFetchedDate = ""
         historyFetchedAtMs = 0L
         referralsFetchedAtMs = 0L
+        lastManualRefreshMs = 0L
         _uiState.value = VendorUiState()
     }
 
@@ -539,14 +572,67 @@ class VendorViewModel(
         }
     }
 
+    fun pauseCounterOrders(paused: Boolean) {
+        val currentDash = _uiState.value.dashboard ?: return
+        if (!paused && currentDash.vendor.isPureVeg == null) {
+            AppToastBus.showError("Select Pure Veg (Yes / No) first before accepting orders.")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isMutating = true, error = null) }
+            if (!currentDash.vendor.isOpen && !paused) {
+                repository.toggleVendorOpenStatus(true)
+            }
+            when (
+                val res = repository.dailyToggleVendorMenu(
+                    mode = if (paused) "CLOSE_ALL" else "OPEN_ALL",
+                    isAvailableToday = !paused,
+                    resetStockToDefault = false,
+                )
+            ) {
+                is ApiResult.Success -> {
+                    _uiState.update { it.copy(isMutating = false) }
+                    AppToastBus.showSuccess(
+                        if (paused) "Orders paused — customers see Not Available" else "Orders resumed — counter is live!",
+                    )
+                    refreshDashboard(forceRefresh = true)
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(isMutating = false, error = res) }
+                    AppToastBus.showError(res.detail)
+                }
+            }
+        }
+    }
+
     fun dailyToggleMenu(
         mode: String,
         itemId: String? = null,
         isAvailableToday: Boolean? = null,
         resetStockToDefault: Boolean = false,
     ) {
+        val currentVendor = _uiState.value.dashboard?.vendor
+        if (mode == "OPEN_ALL" && currentVendor?.isPureVeg == null) {
+            AppToastBus.showError("Select Pure Veg (Yes / No) first before opening your counter for orders.")
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isMutating = true, error = null) }
+            if (mode == "OPEN_ALL") {
+                val statusRes = repository.toggleVendorOpenStatus(true)
+                if (statusRes is ApiResult.Error) {
+                    _uiState.update { it.copy(isMutating = false, error = statusRes) }
+                    AppToastBus.showError(statusRes.detail)
+                    return@launch
+                }
+            } else if (mode == "CLOSE_ALL") {
+                val statusRes = repository.toggleVendorOpenStatus(false)
+                if (statusRes is ApiResult.Error) {
+                    _uiState.update { it.copy(isMutating = false, error = statusRes) }
+                    AppToastBus.showError(statusRes.detail)
+                    return@launch
+                }
+            }
             when (
                 val res = repository.dailyToggleVendorMenu(
                     mode = mode,
@@ -557,8 +643,8 @@ class VendorViewModel(
             ) {
                 is ApiResult.Success -> {
                     val label = when (mode) {
-                        "OPEN_ALL" -> "All saved items opened for today!"
-                        "CLOSE_ALL" -> "All items paused for today."
+                        "OPEN_ALL" -> "Counter OPEN & all items opened for today!"
+                        "CLOSE_ALL" -> "Counter CLOSED — customers see Closed."
                         else -> if (isAvailableToday == true) "Item opened for today." else "Item paused for today."
                     }
                     _uiState.update { it.copy(isMutating = false) }
@@ -772,6 +858,31 @@ class VendorViewModel(
                 is ApiResult.Success -> {
                     _uiState.update { it.copy(isMutating = false) }
                     AppToastBus.showSuccess(res.data)
+                    refreshDashboard(forceRefresh = true)
+                }
+                is ApiResult.Error -> {
+                    _uiState.update { it.copy(isMutating = false, error = res) }
+                    AppToastBus.showError(res.detail)
+                }
+            }
+        }
+    }
+
+    fun closeFreshBatchAlert(alertId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isMutating = true, error = null) }
+            when (val res = repository.closeVendorFreshBatch(alertId)) {
+                is ApiResult.Success -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            isMutating = false,
+                            dashboard = state.dashboard?.copy(
+                                activeFreshBatches = state.dashboard.activeFreshBatches.filterNot { it.id == alertId },
+                            ),
+                        )
+                    }
+                    AppToastBus.showSuccess("Fresh batch alert closed for customers.")
+                    refreshDashboard(forceRefresh = true)
                 }
                 is ApiResult.Error -> {
                     _uiState.update { it.copy(isMutating = false, error = res) }
@@ -789,8 +900,16 @@ class VendorViewModel(
         _uiState.update { it.copy(actionBanner = null) }
     }
 
+    fun syncPushToken(fcmToken: String, role: String = "VENDOR") {
+        if (fcmToken.isBlank()) return
+        viewModelScope.launch {
+            repository.registerDevicePushToken(fcmToken, role)
+        }
+    }
+
     companion object {
         private const val DASHBOARD_TTL_MS = 90_000L
+        private const val MANUAL_REFRESH_COOLDOWN_MS = 60_000L
     }
 
     class Factory(private val repository: ChahSamosaRepository) : ViewModelProvider.Factory {

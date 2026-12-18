@@ -376,6 +376,7 @@ export async function processServedOrderMilestonesAndReferrals(
             .run();
 
           if (lockUser.meta.changes && lockUser.meta.changes > 0) {
+            const vendorReferralCostPaise = commissionRebate + cashbackPaise;
             await env.DB.batch([
               env.DB.prepare(
                 `INSERT INTO referral_rewards
@@ -408,6 +409,13 @@ export async function processServedOrderMilestonesAndReferrals(
                 totalVendorDelta,
                 now,
               ),
+              env.DB.prepare(
+                `UPDATE orders
+                 SET referral_cost_paise = referral_cost_paise + ?,
+                     platform_net_profit_paise = platform_net_profit_paise - ?,
+                     updated_at = ?
+                 WHERE id = ?`,
+              ).bind(vendorReferralCostPaise, vendorReferralCostPaise, now, order.id),
             ]);
             referralRewardSettled = true;
             referralSummary = `Vendor referral credited: 0% commission + ₹${(cashbackPaise / 100).toFixed(2)} cashback`;
@@ -428,6 +436,8 @@ export async function processServedOrderMilestonesAndReferrals(
           .run();
 
         if (lockUser.meta.changes && lockUser.meta.changes > 0) {
+          const coinValuePaise = Math.max(10, Number(rules.chahcoin_value_paise ?? '100'));
+          const customerReferralCostPaise = coinsAwarded * coinValuePaise;
           await env.DB.batch([
             env.DB.prepare(
               `INSERT INTO referral_rewards
@@ -447,16 +457,24 @@ export async function processServedOrderMilestonesAndReferrals(
               `UPDATE wallets SET chahcoins_balance = chahcoins_balance + ?, updated_at = ? WHERE user_id = ?`,
             ).bind(coinsAwarded, now, customer.referred_by_user_id),
             env.DB.prepare(
-              `INSERT INTO wallet_ledger_entries (id, user_id, entry_type, amount_paise, chahcoins_delta, reference_id, note, created_at)
-               VALUES (?, ?, 'REFERRAL_REWARD', 0, ?, ?, ?, ?)`,
+              `INSERT INTO wallet_ledger_entries (id, user_id, idempotency_key, entry_type, delta_paise, delta_chahcoins, reference_id, description, created_at)
+               VALUES (?, ?, ?, 'REFERRAL_REWARD', 0, ?, ?, ?, ?)`,
             ).bind(
               `wle_${crypto.randomUUID().slice(0, 12)}`,
               customer.referred_by_user_id,
+              `ref_${rewardId}`,
               coinsAwarded,
               order.id,
               `Referral reward (+${coinsAwarded} ChahCoins) from friend's first ₹${(Number(order.gross_paise) / 100).toFixed(0)} order`,
               now,
             ),
+            env.DB.prepare(
+              `UPDATE orders
+               SET referral_cost_paise = referral_cost_paise + ?,
+                   platform_net_profit_paise = platform_net_profit_paise - ?,
+                   updated_at = ?
+               WHERE id = ?`,
+            ).bind(customerReferralCostPaise, customerReferralCostPaise, now, order.id),
           ]);
           referralRewardSettled = true;
           referralSummary = `Customer referral credited: +${coinsAwarded} ChahCoins`;

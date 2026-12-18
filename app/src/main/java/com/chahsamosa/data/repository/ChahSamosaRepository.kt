@@ -57,6 +57,7 @@ import com.chahsamosa.domain.model.GoogleSignInOutcome
 import com.chahsamosa.domain.model.LeaderboardEntry
 import com.chahsamosa.domain.model.MenuItem
 import com.chahsamosa.domain.model.MicroZone
+import com.chahsamosa.data.remote.PushTokenRegisterRequestDto
 import com.chahsamosa.data.remote.DailyMenuToggleRequestDto
 import com.chahsamosa.data.remote.OpsEodRunRequestDto
 import com.chahsamosa.data.remote.OpsManualSettleRequestDto
@@ -70,7 +71,9 @@ import com.chahsamosa.domain.model.OpsAuditLogItem
 import com.chahsamosa.domain.model.OpsEodBatchItem
 import com.chahsamosa.domain.model.OpsEodDashboardData
 import com.chahsamosa.domain.model.OpsEodRunLog
+import com.chahsamosa.domain.model.OpsOrderProfitRow
 import com.chahsamosa.domain.model.OpsPendingEodVendor
+import com.chahsamosa.domain.model.OpsProfitLossSummary
 import com.chahsamosa.domain.model.OpsTracesBundle
 import com.chahsamosa.domain.model.OpsTracesSummary24h
 import com.chahsamosa.domain.model.OpsVendorDirectoryItem
@@ -435,7 +438,46 @@ class ChahSamosaRepository(
         )
     }
 
+    suspend fun registerDevicePushToken(fcmToken: String, role: String) {
+        val clean = fcmToken.trim()
+        if (clean.isBlank()) return
+        sessionStore.saveFcmToken(clean)
+        if (!isOnlineNow()) return
+        runCatching {
+            api.registerPushToken(PushTokenRegisterRequestDto(fcmToken = clean, role = role))
+        }.onFailure { err ->
+            Log.w("ChahPush", "Failed to register push token: ${err.message}")
+        }
+    }
+
+    suspend fun syncSavedPushTokenIfLoggedIn(newToken: String) {
+        val clean = newToken.trim()
+        if (clean.isBlank()) return
+        sessionStore.saveFcmToken(clean)
+        val access = sessionStore.getAccessToken()
+        if (access.isNullOrBlank()) return
+        val session = runCatching {
+            // Read active workspace role from api/me or stored roles; fallback via sessionFlow not needed if passed on UI launch
+            api.getMe()
+        }.getOrNull()?.body() ?: return
+        val role = when {
+            "OPS_ADMIN" in session.roles -> "OPS_ADMIN"
+            "VENDOR" in session.roles -> "VENDOR"
+            else -> "CUSTOMER"
+        }
+        runCatching {
+            api.registerPushToken(PushTokenRegisterRequestDto(fcmToken = clean, role = role))
+        }
+    }
+
+    suspend fun unregisterDevicePushToken() {
+        val savedToken = sessionStore.getFcmToken()
+        runCatching { api.unregisterPushToken(savedToken) }
+        sessionStore.clearFcmToken()
+    }
+
     suspend fun logout() {
+        unregisterDevicePushToken()
         runCatching { api.logout() }
         webSocketClient.disconnect()
         sessionStore.clearSession()
@@ -445,6 +487,7 @@ class ChahSamosaRepository(
     }
 
     suspend fun deleteMyAccount(): ApiResult<String> {
+        unregisterDevicePushToken()
         val result = executeCall(
             call = { api.deleteMyAccount() },
             mapper = { it.message.ifBlank { "Account deleted." } },
@@ -477,8 +520,15 @@ class ChahSamosaRepository(
     suspend fun fetchZoneVendors(
         zoneId: String,
         pincode: String? = null,
+        forceFresh: Boolean = false,
     ): ApiResult<ZoneVendorsBundle> = executeCall(
-        call = { api.getZoneVendors(zoneId = zoneId, pincode = pincode?.takeIf { it.length == 6 }) },
+        call = {
+            api.getZoneVendors(
+                zoneId = zoneId,
+                pincode = pincode?.takeIf { it.length == 6 },
+                fresh = if (forceFresh) 1 else null,
+            )
+        },
         mapper = { dto ->
             val now = System.currentTimeMillis()
             val vendors = dto.vendors.map { it.toDomain(now) }
@@ -556,8 +606,11 @@ class ChahSamosaRepository(
         },
     )
 
-    suspend fun fetchVendorMenu(vendorId: String): ApiResult<Pair<TapriVendor, List<MenuItem>>> = executeCall(
-        call = { api.getVendorMenu(vendorId) },
+    suspend fun fetchVendorMenu(
+        vendorId: String,
+        forceFresh: Boolean = false,
+    ): ApiResult<Pair<TapriVendor, List<MenuItem>>> = executeCall(
+        call = { api.getVendorMenu(vendorId = vendorId, fresh = if (forceFresh) 1 else null) },
         mapper = { dto ->
             val vendor = dto.vendor.toDomain(System.currentTimeMillis())
             val items = dto.items.map { it.toDomain() }
@@ -847,9 +900,12 @@ class ChahSamosaRepository(
         return snap.summary to snap.ledger
     }
 
-    suspend fun fetchLeaderboard(zoneId: String): ApiResult<Triple<String, List<LeaderboardEntry>, List<VendorLeaderboardEntry>>> =
+    suspend fun fetchLeaderboard(
+        zoneId: String,
+        forceFresh: Boolean = false,
+    ): ApiResult<Triple<String, List<LeaderboardEntry>, List<VendorLeaderboardEntry>>> =
         executeCall(
-            call = { api.getLeaderboard(zoneId) },
+            call = { api.getLeaderboard(zoneId = zoneId, fresh = if (forceFresh) 1 else null) },
             mapper = { dto ->
                 val customers = dto.topCustomers.map {
                     LeaderboardEntry(it.userId, it.displayName, it.verifiedOrders, it.streakDays, it.points)
@@ -980,6 +1036,17 @@ class ChahSamosaRepository(
                     payoutVpa = vendor.payoutVpa,
                     kycStatus = vendor.kycStatus,
                 ),
+                activeFreshBatches = dto.activeFreshBatches.map { fb ->
+                    FreshBatchAlert(
+                        id = fb.id,
+                        vendorId = fb.vendorId,
+                        vendorName = fb.vendorName.ifBlank { vendor.name },
+                        itemName = fb.itemName,
+                        batchQty = fb.batchQty,
+                        message = fb.message,
+                        createdAt = fb.createdAt,
+                    )
+                },
             )
             writeSnapshot("vendor_dashboard:$userId", userId, data, VendorDashboardData::class.java)
             data
@@ -1304,6 +1371,11 @@ class ChahSamosaRepository(
         mapper = { it.result?.alertMessage ?: "Fresh batch alert broadcasted!" },
     )
 
+    suspend fun closeVendorFreshBatch(alertId: String): ApiResult<Unit> = executeCall(
+        call = { api.closeFreshBatch(alertId) },
+        mapper = {},
+    )
+
     // --- Ops Pipeline & Anti-Bypass Console ---
     suspend fun fetchOpsPipelines(): ApiResult<Pair<List<PipelineTrigger>, List<PipelineStep>>> = executeCall(
         call = { api.getOpsPipelines() },
@@ -1525,6 +1597,41 @@ class ChahSamosaRepository(
                         severity = it.severity,
                         summary = it.summary,
                         createdAt = it.createdAt,
+                    )
+                },
+                profitLossSummary = dto.profitLossSummary?.let { pl ->
+                    OpsProfitLossSummary(
+                        totalOrders = pl.totalOrders,
+                        servedOrders = pl.servedOrders,
+                        cancelledOrders = pl.cancelledOrders,
+                        customerPaidPaise = pl.customerPaidPaise,
+                        vendorGrossPaise = pl.vendorGrossPaise,
+                        vendorNetPayablePaise = pl.vendorNetPayablePaise,
+                        platformFeesPaise = pl.platformFeesPaise,
+                        promoCostPaise = pl.promoCostPaise,
+                        coinsCostPaise = pl.coinsCostPaise,
+                        referralCostPaise = pl.referralCostPaise,
+                        netProfitPaise = pl.netProfitPaise,
+                    )
+                } ?: OpsProfitLossSummary(),
+                orderProfitLedger = dto.orderProfitLedger.map { row ->
+                    OpsOrderProfitRow(
+                        id = row.id,
+                        tokenCode = row.tokenCode,
+                        vendorName = row.vendorName,
+                        status = row.status,
+                        paymentStatus = row.paymentStatus,
+                        customerPaidPaise = row.customerPaidPaise,
+                        grossPaise = row.grossPaise,
+                        instantPromoPaise = row.instantPromoPaise,
+                        chahCoinsDiscountPaise = row.chahCoinsDiscountPaise,
+                        commissionPaise = row.commissionPaise,
+                        gstOnCommissionPaise = row.gstOnCommissionPaise,
+                        vendorNetPayablePaise = row.vendorNetPayablePaise,
+                        referralCostPaise = row.referralCostPaise,
+                        platformNetProfitPaise = row.platformNetProfitPaise,
+                        cancelReason = row.cancelReason,
+                        createdAt = row.createdAt,
                     )
                 },
             )
@@ -1859,6 +1966,7 @@ class ChahSamosaRepository(
         freshnessRating = freshnessRating,
         ratedAt = ratedAt,
         pickupSlotMinutes = pickupSlotMinutes,
+        cancelReason = cancelReason,
         items = items.map {
             OrderItemLine(
                 menuItemId = it.menuItemId,

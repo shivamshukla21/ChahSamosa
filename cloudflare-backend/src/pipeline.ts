@@ -2,6 +2,7 @@ import { constantTimeEqual, getIstDateKey, getIstMonthKey, haversineMeters, hmac
 import { runVendorEodSettlement } from './eod';
 import { createUnifiedRefund, type PaymentProviderName } from './paymentProvider';
 import { createRazorpayRefund, ensureRazorpayPaymentCaptured } from './razorpay';
+import { sendFcmPushToUser } from './push';
 import { processServedOrderMilestonesAndReferrals } from './referrals';
 import {
   AppHttpError,
@@ -377,6 +378,8 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       ctx.state.pricing = {
         grossPaise,
         instantDiscountPaise,
+        instantPromoPaise: Math.min(instantDiscountPaise, instantPromoPaise),
+        chahCoinsDiscountPaise: Math.min(instantDiscountPaise, chahCoinsDiscountPaise),
         chahCoinsRedeemed,
         payableByCustomerPaise,
         chahCoinsEarned,
@@ -456,19 +459,11 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
 
       if (chargedPaise >= 100 && grossPaise > 0 && chargedPaise <= grossPaise) {
         const reconciledDiscountPaise = Math.max(0, grossPaise - chargedPaise);
-        pricing.payableByCustomerPaise = chargedPaise;
-        pricing.instantDiscountPaise = reconciledDiscountPaise;
-        pricing.platformNetProfitPaise =
-          Number(pricing.commissionPaise ?? 0) -
-          reconciledDiscountPaise -
-          Number(pricing.rewardPoolPaise ?? 0) -
-          Number(pricing.gatewayFeePaise ?? 0);
-
+        const coinVal = Math.max(10, Number(ctx.rules.chahcoin_value_paise ?? '100'));
         if (effectiveCoinsRedeemed === 0 && reconciledDiscountPaise > 0 && pendingCheckout?.payload_json) {
           try {
             const savedIntent = JSON.parse(pendingCheckout.payload_json) as Record<string, unknown>;
             const expectedCoins = Math.max(0, Math.floor(Number(savedIntent.expectedCoinsRedeemed ?? 0)));
-            const coinVal = Math.max(10, Number(ctx.rules.chahcoin_value_paise ?? '100'));
             const wantRedeem = Boolean(ctx.payload.redeemChahCoins ?? savedIntent.redeemChahCoins);
             if (wantRedeem && expectedCoins > 0) {
               effectiveCoinsRedeemed = Math.min(expectedCoins, Math.floor(reconciledDiscountPaise / coinVal));
@@ -478,6 +473,18 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
             // ignore malformed JSON
           }
         }
+        const reconciledCoinsDiscPaise = Math.min(reconciledDiscountPaise, effectiveCoinsRedeemed * coinVal);
+        const reconciledPromoPaise = Math.max(0, reconciledDiscountPaise - reconciledCoinsDiscPaise);
+        pricing.payableByCustomerPaise = chargedPaise;
+        pricing.instantDiscountPaise = reconciledDiscountPaise;
+        pricing.chahCoinsDiscountPaise = reconciledCoinsDiscPaise;
+        pricing.instantPromoPaise = reconciledPromoPaise;
+        pricing.platformNetProfitPaise =
+          Number(pricing.commissionPaise ?? 0) -
+          reconciledPromoPaise -
+          reconciledCoinsDiscPaise -
+          Number(pricing.rewardPoolPaise ?? 0) -
+          Number(pricing.gatewayFeePaise ?? 0);
       }
 
       if (effectiveCoinsRedeemed > 0) {
@@ -535,11 +542,12 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
           `INSERT INTO orders
            (id, idempotency_key, customer_id, vendor_id, zone_id, order_mode, pickup_slot_minutes, token_code, status,
             payment_method, payment_status, razorpay_order_id, razorpay_payment_id, customer_vpa,
-            gross_paise, instant_discount_paise, chahcoins_earned, chahcoins_redeemed, commission_slab_bps,
+            gross_paise, instant_discount_paise, customer_paid_paise, instant_promo_paise, chahcoins_discount_paise,
+            referral_cost_paise, chahcoins_earned, chahcoins_redeemed, commission_slab_bps,
             commission_paise, gst_on_commission_paise, reward_pool_paise, gateway_fee_paise,
             vendor_net_payable_paise, platform_net_profit_paise, settlement_date,
             pickup_lat, pickup_lng, pickup_address, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'NEW', ?, 'PAID', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'NEW', ?, 'PAID', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).bind(
           orderId,
           ctx.idempotencyKey,
@@ -555,6 +563,9 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
           String(ctx.payload.customerVpa ?? '') || null,
           Number(pricing.grossPaise),
           Number(pricing.instantDiscountPaise),
+          Number(pricing.payableByCustomerPaise ?? Math.max(0, Number(pricing.grossPaise) - Number(pricing.instantDiscountPaise))),
+          Number(pricing.instantPromoPaise ?? 0),
+          Number(pricing.chahCoinsDiscountPaise ?? 0),
           Number(pricing.chahCoinsEarned),
           Number(pricing.chahCoinsRedeemed ?? 0),
           Number(pricing.commissionSlabBps),
@@ -591,6 +602,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       await ctx.env.DB.batch(statements);
       ctx.state.orderId = orderId;
       ctx.state.tokenCode = tokenCode;
+      ctx.state.itemsSummary = lockedLines.map((l) => `${l.qty}x ${l.name}`).join(', ').slice(0, 120);
     },
     async compensate(ctx) {
       const orderId = ctx.state.orderId as string | undefined;
@@ -674,22 +686,36 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         )
         .run();
 
-      // Non-blocking WebSocket push + KV menu & vendor list invalidation
-      // Receipt emails are now ON-DEMAND via POST /api/v1/orders/:id/email-receipt to preserve free Brevo/Resend quota!
+      // Non-blocking WebSocket push, high-priority FCM background push for vendor, and KV invalidation
+      const grossPaise = Number(pricing.grossPaise ?? 0);
+      const itemsSummary = String(ctx.state.itemsSummary ?? 'New Prepaid Order');
+      const ownerUserId = String(vendor.owner_user_id ?? '');
       ctx.executionCtx.waitUntil(
-        (async () => {
-          await ctx.env.CACHE_KV.delete(`menu:${String(vendor.id)}`);
-          await broadcastToVendorBoard(ctx.env, String(vendor.id), {
+        Promise.all([
+          ctx.env.CACHE_KV.delete(`menu:${String(vendor.id)}`),
+          broadcastToVendorBoard(ctx.env, String(vendor.id), {
             type: 'NEW_ORDER_TOKEN',
             orderId,
             tokenCode,
             status: 'NEW',
             customerName: ctx.userName.split(' ')[0] || 'Customer',
-            grossPaise: Number(pricing.grossPaise),
-            paidPaise: Number(pricing.payableByCustomerPaise ?? pricing.grossPaise),
+            grossPaise,
             createdAt: now,
-          });
-        })(),
+          }),
+          ownerUserId
+            ? sendFcmPushToUser(ctx.env, ownerUserId, 'VENDOR', {
+                title: `New Order #${tokenCode} • ₹${(grossPaise / 100).toFixed(grossPaise % 100 === 0 ? 0 : 2)}`,
+                body: `${itemsSummary} • Tap to prepare`,
+                channelId: 'chah_vendor_orders',
+                type: 'NEW_ORDER',
+                orderId,
+                tokenCode,
+                status: 'NEW',
+                vendorId: String(vendor.id),
+                amountPaise: grossPaise,
+              })
+            : Promise.resolve(),
+        ]),
       );
     },
   },
@@ -791,7 +817,7 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         throw new AppHttpError(400, 'ORDER_ID_REQUIRED', 'Order Required', 'Provide orderId to cancel.');
       }
       const order = await ctx.env.DB.prepare(
-        `SELECT o.*, v.owner_user_id
+        `SELECT o.*, v.owner_user_id, v.name AS vendor_name
          FROM orders o JOIN vendors v ON v.id = o.vendor_id
          WHERE o.id = ? LIMIT 1`,
       )
@@ -855,9 +881,24 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         .bind(orderId)
         .all<{ menu_item_id: string; qty: number }>();
 
+      const isVendorCancel = Boolean(ctx.state.cancelByVendor);
+      const cancelReason = isVendorCancel ? 'Cancelled by vendor' : 'Cancelled by customer';
       const stmts: D1PreparedStatement[] = [
-        ctx.env.DB.prepare(`UPDATE orders SET status = 'CANCELLED', payment_status = 'REFUNDED', refund_id = ?, updated_at = ? WHERE id = ?`)
-          .bind(refundId, now, orderId),
+        ctx.env.DB.prepare(
+          `UPDATE orders
+           SET status = 'CANCELLED',
+               payment_status = 'REFUNDED',
+               refund_id = ?,
+               commission_paise = 0,
+               gst_on_commission_paise = 0,
+               vendor_net_payable_paise = 0,
+               reward_pool_paise = 0,
+               referral_cost_paise = 0,
+               platform_net_profit_paise = -COALESCE(gateway_fee_paise, 0),
+               cancel_reason = COALESCE(cancel_reason, ?),
+               updated_at = ?
+           WHERE id = ?`,
+        ).bind(refundId, cancelReason, now, orderId),
         ctx.env.DB.prepare(`UPDATE vendor_settlement_ledger SET settlement_status = 'VOIDED' WHERE order_id = ?`)
           .bind(orderId),
       ];
@@ -902,16 +943,44 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
     async execute(ctx) {
       const order = ctx.state.cancelOrder as Record<string, unknown>;
       const now = Number(ctx.state.cancelledAt ?? Date.now());
+      const tokenCode = String(order.token_code ?? '');
+      const vendorName = String(order.vendor_name ?? 'Tapri Counter');
+      const isByVendor = Boolean(ctx.state.cancelByVendor);
+      const refundId = (ctx.state.refundId as string | null) ?? null;
       ctx.executionCtx.waitUntil(
         Promise.all([
           ctx.env.CACHE_KV.delete(`menu:${String(order.vendor_id)}`),
           broadcastToVendorBoard(ctx.env, String(order.vendor_id), {
             type: 'ORDER_STATUS_CHANGED',
             orderId: String(order.id),
-            tokenCode: String(order.token_code ?? ''),
+            tokenCode,
             status: 'CANCELLED',
             updatedAt: now,
           }),
+          sendFcmPushToUser(ctx.env, String(order.customer_id), 'CUSTOMER', {
+            title: isByVendor ? `Order #${tokenCode} Cancelled by Tapri` : `Order #${tokenCode} Cancelled`,
+            body: refundId
+              ? `${vendorName} • Instant refund (${refundId}) initiated to your UPI account.`
+              : `${vendorName} • Order cancelled & coins/refund updated.`,
+            channelId: 'chah_customer_updates',
+            type: 'ORDER_CANCELLED_REFUND',
+            orderId: String(order.id),
+            tokenCode,
+            status: 'CANCELLED',
+            vendorId: String(order.vendor_id),
+          }),
+          !isByVendor && order.owner_user_id
+            ? sendFcmPushToUser(ctx.env, String(order.owner_user_id), 'VENDOR', {
+                title: `Order #${tokenCode} Cancelled by Customer`,
+                body: `Stock has been restored to your counter.`,
+                channelId: 'chah_vendor_orders',
+                type: 'ORDER_STATUS',
+                orderId: String(order.id),
+                tokenCode,
+                status: 'CANCELLED',
+                vendorId: String(order.vendor_id),
+              })
+            : Promise.resolve(),
         ]),
       );
     },
@@ -1018,12 +1087,12 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
         throw new AppHttpError(400, 'ORDER_ID_REQUIRED', 'Order Required', 'Provide orderId to serve.');
       }
       const order = await ctx.env.DB.prepare(
-        `SELECT o.id, o.vendor_id, o.token_code, v.owner_user_id
+        `SELECT o.id, o.customer_id, o.vendor_id, o.token_code, v.owner_user_id, v.name AS vendor_name
          FROM orders o JOIN vendors v ON v.id = o.vendor_id
          WHERE o.id = ? LIMIT 1`,
       )
         .bind(orderId)
-        .first<{ id: string; vendor_id: string; token_code: string; owner_user_id: string }>();
+        .first<{ id: string; customer_id: string; vendor_id: string; token_code: string; owner_user_id: string; vendor_name: string }>();
 
       if (!order || (order.owner_user_id !== ctx.userId && !ctx.roles.includes('OPS_ADMIN'))) {
         throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot modify this order.');
@@ -1040,6 +1109,8 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
       ctx.state.orderId = order.id;
       ctx.state.tokenCode = order.token_code;
       ctx.state.servedVendorId = order.vendor_id;
+      ctx.state.servedCustomerId = order.customer_id;
+      ctx.state.servedVendorName = order.vendor_name;
       ctx.state.servedAt = now;
 
       if (serveRes.meta.changes && serveRes.meta.changes > 0) {
@@ -1059,14 +1130,32 @@ const SERVICE_HANDLERS: Record<string, ServiceHandler> = {
     async execute(ctx) {
       const vendorId = String(ctx.state.servedVendorId ?? '');
       if (!vendorId) return;
+      const orderId = String(ctx.state.orderId ?? '');
+      const tokenCode = String(ctx.state.tokenCode ?? '');
+      const customerId = String(ctx.state.servedCustomerId ?? '');
+      const vendorName = String(ctx.state.servedVendorName ?? 'Tapri');
       ctx.executionCtx.waitUntil(
-        broadcastToVendorBoard(ctx.env, vendorId, {
-          type: 'ORDER_STATUS_CHANGED',
-          orderId: String(ctx.state.orderId ?? ''),
-          tokenCode: String(ctx.state.tokenCode ?? ''),
-          status: 'SERVED',
-          updatedAt: Number(ctx.state.servedAt ?? Date.now()),
-        }),
+        Promise.all([
+          broadcastToVendorBoard(ctx.env, vendorId, {
+            type: 'ORDER_STATUS_CHANGED',
+            orderId,
+            tokenCode,
+            status: 'SERVED',
+            updatedAt: Number(ctx.state.servedAt ?? Date.now()),
+          }),
+          customerId
+            ? sendFcmPushToUser(ctx.env, customerId, 'CUSTOMER', {
+                title: `Order #${tokenCode} Served`,
+                body: `Enjoy your order from ${vendorName}! Rate food & hygiene in Orders.`,
+                channelId: 'chah_customer_updates',
+                type: 'ORDER_STATUS',
+                orderId,
+                tokenCode,
+                status: 'SERVED',
+                vendorId,
+              })
+            : Promise.resolve(),
+        ]),
       );
     },
   },

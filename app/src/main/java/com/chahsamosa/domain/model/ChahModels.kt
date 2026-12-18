@@ -250,6 +250,7 @@ data class OrderToken(
     val freshnessRating: Int? = null,
     val ratedAt: Long? = null,
     val pickupSlotMinutes: Int = 0,
+    val cancelReason: String? = null,
     val items: List<OrderItemLine> = emptyList(),
     val createdAt: Long,
 ) {
@@ -423,6 +424,7 @@ data class VendorDashboardData(
     val monthlyCupProgress: VendorMonthlyCupProgress = VendorMonthlyCupProgress(),
     val referralCode: String = "",
     val kyc: VendorKycInfo = VendorKycInfo(vendorId = vendor.id, payoutVpa = vendor.payoutVpa, kycStatus = vendor.kycStatus),
+    val activeFreshBatches: List<FreshBatchAlert> = emptyList(),
 )
 
 data class PipelineTrigger(
@@ -555,6 +557,39 @@ data class OpsEodBatchItem(
     val createdAt: Long,
 )
 
+data class OpsProfitLossSummary(
+    val totalOrders: Int = 0,
+    val servedOrders: Int = 0,
+    val cancelledOrders: Int = 0,
+    val customerPaidPaise: Int = 0,
+    val vendorGrossPaise: Int = 0,
+    val vendorNetPayablePaise: Int = 0,
+    val platformFeesPaise: Int = 0,
+    val promoCostPaise: Int = 0,
+    val coinsCostPaise: Int = 0,
+    val referralCostPaise: Int = 0,
+    val netProfitPaise: Int = 0,
+)
+
+data class OpsOrderProfitRow(
+    val id: String,
+    val tokenCode: String,
+    val vendorName: String,
+    val status: String,
+    val paymentStatus: String,
+    val customerPaidPaise: Int,
+    val grossPaise: Int,
+    val instantPromoPaise: Int,
+    val chahCoinsDiscountPaise: Int,
+    val commissionPaise: Int,
+    val gstOnCommissionPaise: Int,
+    val vendorNetPayablePaise: Int,
+    val referralCostPaise: Int,
+    val platformNetProfitPaise: Int,
+    val cancelReason: String? = null,
+    val createdAt: Long = 0L,
+)
+
 data class OpsEodDashboardData(
     val todayIst: String = "",
     val runs: List<OpsEodRunLog> = emptyList(),
@@ -562,6 +597,8 @@ data class OpsEodDashboardData(
     val pendingVendors: List<OpsPendingEodVendor> = emptyList(),
     val vendors: List<OpsVendorDirectoryItem> = emptyList(),
     val auditLogs: List<OpsAuditLogItem> = emptyList(),
+    val profitLossSummary: OpsProfitLossSummary = OpsProfitLossSummary(),
+    val orderProfitLedger: List<OpsOrderProfitRow> = emptyList(),
 )
 
 data class VendorHistoryItemLine(

@@ -33,6 +33,8 @@ export interface Env {
   CASHFREE_PG_APP_ID?: string;
   CASHFREE_PG_SECRET?: string;
   CASHFREE_PG_BASE_URL?: string;
+  // Firebase Cloud Messaging (HTTP v1 Service Account JSON for app-closed background push)
+  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
 }
 
 export type AppRole = 'CUSTOMER' | 'VENDOR' | 'OPS_ADMIN';

@@ -21,4 +21,12 @@
     <string name="cd_back">Navigate back</string>
     <string name="cd_close">Close</string>
     <string name="error_generic_retry">Unable to reach ChahSamosa backend. Check your connection or Worker URL in Secrets and retry.</string>
+    <string name="notif_channel_vendor_orders_name">New Counter Orders</string>
+    <string name="notif_channel_vendor_orders_desc">Alerts vendors immediately with sound when a new prepaid order arrives</string>
+    <string name="notif_channel_customer_ready_name">Order Ready Pickup Alerts</string>
+    <string name="notif_channel_customer_ready_desc">High-priority chime and heads-up alert when your order is ready for pickup</string>
+    <string name="notif_channel_customer_updates_name">Order Status Updates</string>
+    <string name="notif_channel_customer_updates_desc">Live order preparation and refund updates</string>
+    <string name="referral_rewards_label">Rewards</string>
+    <string name="vendor_close_fresh_batch_alert">Close Alert</string>
 </resources>

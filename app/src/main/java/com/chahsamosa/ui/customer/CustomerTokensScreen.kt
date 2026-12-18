@@ -1,6 +1,7 @@
 package com.chahsamosa.ui.customer
 
 import android.content.Intent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,6 +37,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,6 +48,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -81,6 +84,7 @@ import com.chahsamosa.ui.viewmodel.CustomerUiState
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CustomerTokensScreen(
     state: CustomerUiState,
@@ -98,36 +102,50 @@ fun CustomerTokensScreen(
     val readyTokens = activeTokens.filter { it.status == "READY" }
     val pastOrders = state.orders.filter { it.status !in listOf("NEW", "FRYING", "PREPARING", "READY") }
 
-    LazyColumn(
+    PullToRefreshBox(
+        isRefreshing = state.isPullRefreshingOrders,
+        onRefresh = onRefresh,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Orders & Live Tokens", style = MaterialTheme.typography.headlineMedium)
-                    Text(
-                        "Your Order Number is your Pickup Token • Tap QR to enlarge",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = "orders_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = state.isPullRefreshingOrders) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Syncing Order Tokens",
+                        subtitle = "Fetching live status, receipts & refunds",
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                RotatingRefreshIconButton(
-                    isRefreshing = state.ordersLoading,
-                    onClick = onRefresh,
-                    contentDescription = stringResource(R.string.cd_refresh),
-                    modifier = Modifier.testTag("tokens_refresh_button"),
-                )
             }
-        }
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Orders & Live Tokens", style = MaterialTheme.typography.headlineMedium)
+                        Text(
+                            "Your Order Number is your Pickup Token • Tap QR to enlarge",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    RotatingRefreshIconButton(
+                        isRefreshing = state.ordersLoading || state.isPullRefreshingOrders,
+                        onClick = onRefresh,
+                        contentDescription = stringResource(R.string.cd_refresh),
+                        modifier = Modifier.testTag("tokens_refresh_button"),
+                    )
+                }
+            }
 
         if (state.ordersError != null) {
             item { ProblemErrorCard(error = state.ordersError, onRetry = onRefresh) }
@@ -217,6 +235,7 @@ fun CustomerTokensScreen(
                 )
             }
         }
+        }
     }
 
     receiptOrder?.let { selectedOrder ->
@@ -277,6 +296,9 @@ fun CustomerTokensScreen(
                             label = "Refund Status",
                             value = if (!order.refundId.isNullOrBlank()) "Initiated (${order.refundId})" else "Initiated (3–5d)",
                         )
+                        if (!order.cancelReason.isNullOrBlank()) {
+                            ReceiptRow("Reason", order.cancelReason)
+                        }
                     }
                     ReceiptRow("Email Receipt", if (order.receiptEmailed) "Emailed" else "On-Demand (Free)")
                     Spacer(Modifier.height(4.dp))
@@ -534,24 +556,36 @@ private fun PastOrderCard(
                 }
             }
 
-            // Customer-only Refund Status Badge for Cancelled Orders
+            // Customer-only Refund Status Badge for Cancelled Orders (including Stock-Race Auto-Refunds)
             if (isCancelled) {
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = if (!order.refundId.isNullOrBlank()) {
-                            "Refund Initiated (${formatRupees(order.paidPaise)}) • Ref: ${order.refundId}"
-                        } else {
-                            "Refund Initiated (${formatRupees(order.paidPaise)}) • Credits to original UPI in 3–5 working days"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        fontWeight = FontWeight.SemiBold,
+                    Column(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                    )
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        if (!order.cancelReason.isNullOrBlank()) {
+                            Text(
+                                text = order.cancelReason,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Text(
+                            text = if (!order.refundId.isNullOrBlank()) {
+                                "Refund Initiated (${formatRupees(order.paidPaise)}) • Ref: ${order.refundId}"
+                            } else {
+                                "Refund Initiated (${formatRupees(order.paidPaise)}) • Credits to original UPI in 3–5 working days"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             }
 

@@ -34,6 +34,7 @@ class SessionDataStore(private val context: Context) {
         val BOOTSTRAP_JSON = stringPreferencesKey("bootstrap_json")
         val SUPPORT_CHAT_JSON = stringPreferencesKey("support_chat_json")
         val PENDING_PAYMENT_RECOVERY_JSON = stringPreferencesKey("pending_payment_recovery_json")
+        val FCM_TOKEN = stringPreferencesKey("fcm_token")
     }
 
     val sessionFlow: Flow<UserSessionProfile?> = context.chahDataStore.data.map { prefs ->
@@ -178,6 +179,20 @@ class SessionDataStore(private val context: Context) {
     suspend fun clearPendingPaymentRecoveryJson() {
         context.chahDataStore.edit { prefs ->
             prefs.remove(Keys.PENDING_PAYMENT_RECOVERY_JSON)
+        }
+    }
+
+    suspend fun getFcmToken(): String? = context.chahDataStore.data.first()[Keys.FCM_TOKEN]
+
+    suspend fun saveFcmToken(token: String) {
+        context.chahDataStore.edit { prefs ->
+            prefs[Keys.FCM_TOKEN] = token
+        }
+    }
+
+    suspend fun clearFcmToken() {
+        context.chahDataStore.edit { prefs ->
+            prefs.remove(Keys.FCM_TOKEN)
         }
     }
 

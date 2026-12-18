@@ -520,6 +520,7 @@ data class OrderDto(
     @Json(name = "freshness_rating") val freshnessRating: Int? = null,
     @Json(name = "rated_at") val ratedAt: Long? = null,
     @Json(name = "pickup_slot_minutes") val pickupSlotMinutes: Int = 0,
+    @Json(name = "cancel_reason") val cancelReason: String? = null,
     val items: List<OrderItemLineDto> = emptyList(),
     @Json(name = "created_at") val createdAt: Long = 0L,
 )
@@ -643,6 +644,7 @@ data class VendorDashboardResponseDto(
     val monthlyCupProgress: VendorMonthlyCupProgressDto? = null,
     val referralCode: String = "",
     val kyc: VendorKycDto? = null,
+    val activeFreshBatches: List<FreshBatchDto> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)
@@ -1010,6 +1012,41 @@ data class OpsAuditLogDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class OpsProfitLossSummaryDto(
+    val totalOrders: Int = 0,
+    val servedOrders: Int = 0,
+    val cancelledOrders: Int = 0,
+    val customerPaidPaise: Int = 0,
+    val vendorGrossPaise: Int = 0,
+    val vendorNetPayablePaise: Int = 0,
+    val platformFeesPaise: Int = 0,
+    val promoCostPaise: Int = 0,
+    val coinsCostPaise: Int = 0,
+    val referralCostPaise: Int = 0,
+    val netProfitPaise: Int = 0,
+)
+
+@JsonClass(generateAdapter = true)
+data class OpsOrderProfitRowDto(
+    val id: String = "",
+    @Json(name = "token_code") val tokenCode: String = "",
+    @Json(name = "vendor_name") val vendorName: String = "",
+    val status: String = "",
+    @Json(name = "payment_status") val paymentStatus: String = "PAID",
+    @Json(name = "customer_paid_paise") val customerPaidPaise: Int = 0,
+    @Json(name = "gross_paise") val grossPaise: Int = 0,
+    @Json(name = "instant_promo_paise") val instantPromoPaise: Int = 0,
+    @Json(name = "chahcoins_discount_paise") val chahCoinsDiscountPaise: Int = 0,
+    @Json(name = "commission_paise") val commissionPaise: Int = 0,
+    @Json(name = "gst_on_commission_paise") val gstOnCommissionPaise: Int = 0,
+    @Json(name = "vendor_net_payable_paise") val vendorNetPayablePaise: Int = 0,
+    @Json(name = "referral_cost_paise") val referralCostPaise: Int = 0,
+    @Json(name = "platform_net_profit_paise") val platformNetProfitPaise: Int = 0,
+    @Json(name = "cancel_reason") val cancelReason: String? = null,
+    @Json(name = "created_at") val createdAt: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
 data class OpsEodDashboardResponseDto(
     val todayIst: String = "",
     val runs: List<OpsEodRunLogDto> = emptyList(),
@@ -1017,6 +1054,8 @@ data class OpsEodDashboardResponseDto(
     val pendingVendors: List<OpsPendingEodVendorDto> = emptyList(),
     val vendors: List<OpsVendorDirectoryDto> = emptyList(),
     val auditLogs: List<OpsAuditLogDto> = emptyList(),
+    val profitLossSummary: OpsProfitLossSummaryDto? = null,
+    val orderProfitLedger: List<OpsOrderProfitRowDto> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)
@@ -1155,4 +1194,11 @@ data class SupportChatResponseDto(
     val reply: String,
     val model: String = "",
     val timestamp: Long = 0L,
+)
+
+@JsonClass(generateAdapter = true)
+data class PushTokenRegisterRequestDto(
+    val fcmToken: String,
+    val role: String,
+    val platform: String = "ANDROID",
 )

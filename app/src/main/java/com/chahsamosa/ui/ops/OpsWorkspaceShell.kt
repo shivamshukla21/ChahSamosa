@@ -2,6 +2,7 @@ package com.chahsamosa.ui.ops
 
 import android.annotation.SuppressLint
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -53,6 +54,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -71,6 +73,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -96,6 +99,7 @@ import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
 import com.chahsamosa.ui.common.ConnectivityStatusBanner
 import com.chahsamosa.ui.common.EmptyStateCard
 import com.chahsamosa.ui.common.ProblemErrorCard
+import com.chahsamosa.ui.common.RotatingRefreshIconButton
 import com.chahsamosa.ui.common.WorkspaceSwitcherChip
 import com.chahsamosa.ui.theme.JetBrainsMonoFontFamily
 import com.chahsamosa.ui.viewmodel.OpsUiState
@@ -248,9 +252,12 @@ fun OpsWorkspaceShell(
                                 availableRoles = session.roles,
                                 onSelectRole = onSwitchWorkspace,
                             )
-                            IconButton(onClick = { opsViewModel.refreshTab(currentTab.name, forceRefresh = true) }) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = stringResource(R.string.cd_refresh))
-                            }
+                            RotatingRefreshIconButton(
+                                isRefreshing = state.isPullRefreshing,
+                                onClick = { opsViewModel.manualRefreshTab(currentTab.name) },
+                                contentDescription = stringResource(R.string.cd_refresh),
+                                modifier = Modifier.testTag("ops_topbar_refresh_button"),
+                            )
                             IconButton(
                                 onClick = onLogout,
                                 modifier = Modifier.testTag("ops_topbar_logout_button"),
@@ -268,12 +275,12 @@ fun OpsWorkspaceShell(
                         isOnline = isOnline,
                         isSyncing = state.isReconnectingSync,
                         hasCachedData = state.triggers.isNotEmpty() || state.rules.isNotEmpty() || state.eodDashboard.vendors.isNotEmpty() || state.traces.isNotEmpty(),
-                        onRetry = { opsViewModel.refreshTab(currentTab.name, forceRefresh = true) },
+                        onRetry = { opsViewModel.manualRefreshTab(currentTab.name) },
                     )
 
                     if (state.error != null) {
                         Box(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                            ProblemErrorCard(error = state.error!!, onRetry = { opsViewModel.refreshTab(currentTab.name, forceRefresh = true) })
+                            ProblemErrorCard(error = state.error!!, onRetry = { opsViewModel.manualRefreshTab(currentTab.name) })
                         }
                     }
 
@@ -291,27 +298,31 @@ fun OpsWorkspaceShell(
                                 onToggleStep = opsViewModel::toggleStepEnabled,
                                 onMoveStep = opsViewModel::moveStep,
                                 onCommit = opsViewModel::commitActivePipeline,
+                                onManualRefresh = { opsViewModel.manualRefreshTab(OpsTab.PIPELINES.name) },
                             )
                             OpsTab.EOD -> OpsEodAndAuditTab(
                                 state = state,
                                 onRunEodNow = opsViewModel::runEodNow,
                                 onManualSettleVendor = opsViewModel::manualSettleVendor,
                                 onUpdateVendorRouteAndKyc = opsViewModel::updateVendorRouteAndKyc,
+                                onManualRefresh = { opsViewModel.manualRefreshTab(OpsTab.EOD.name) },
                             )
                             OpsTab.RULES -> OpsRulesAndBypassTab(
                                 state = state,
                                 onUpdateRule = opsViewModel::updateRule,
+                                onManualRefresh = { opsViewModel.manualRefreshTab(OpsTab.RULES.name) },
                             )
                             OpsTab.TRACES -> OpsTracesTab(
                                 state = state,
                                 onSelectFilter = opsViewModel::setTraceFilter,
                                 onReplayTrace = opsViewModel::replayTrace,
                                 onDismissTrace = opsViewModel::dismissTrace,
+                                onManualRefresh = { opsViewModel.manualRefreshTab(OpsTab.TRACES.name) },
                             )
                             OpsTab.PROFILE -> OpsProfileTab(
                                 session = session,
                                 state = state,
-                                onRefresh = { opsViewModel.refreshAll(forceRefresh = true) },
+                                onRefresh = { opsViewModel.manualRefreshTab(OpsTab.PROFILE.name) },
                                 onLogout = onLogout,
                             )
                         }
@@ -331,6 +342,7 @@ private fun samplePayloadForTrigger(triggerCode: String): String = when (trigger
     else -> """{"vendorId":"vnd_...","orderMode":"WALK_IN","paymentMethod":"RAZORPAY","items":[]}"""
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun OpsPipelinesTab(
     state: OpsUiState,
@@ -340,6 +352,7 @@ private fun OpsPipelinesTab(
     onToggleStep: (String) -> Unit,
     onMoveStep: (String, Int) -> Unit,
     onCommit: () -> Unit,
+    onManualRefresh: () -> Unit,
 ) {
     var showManualRunDialog by remember { mutableStateOf(false) }
     val activeTrigger = state.activeTrigger
@@ -347,11 +360,25 @@ private fun OpsPipelinesTab(
         com.chahsamosa.ui.viewmodel.sortOpsTriggers(state.triggers)
     }
 
-    LazyColumn(
+    PullToRefreshBox(
+        isRefreshing = state.isPullRefreshing,
+        onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "ops_pipelines_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = state.isPullRefreshing) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Refreshing Saga Pipelines",
+                        subtitle = "Fetching latest triggers & orchestration state",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
         if (orderedTriggers.isNotEmpty()) {
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -543,6 +570,7 @@ private fun OpsPipelinesTab(
                 }
             }
         }
+        }
     }
 
     if (showManualRunDialog && activeTrigger != null) {
@@ -586,20 +614,36 @@ private fun OpsPipelinesTab(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun OpsRulesAndBypassTab(
     state: OpsUiState,
     onUpdateRule: (ruleKey: String, newValue: String) -> Unit,
+    onManualRefresh: () -> Unit,
 ) {
     val safeBypassAlerts = remember(state.bypassAlerts) { state.bypassAlerts.distinctBy { it.vendorId } }
     val safeRules = remember(state.rules) { state.rules.distinctBy { it.ruleKey } }
     var editingRule by remember { mutableStateOf<com.chahsamosa.domain.model.PlatformRuleItem?>(null) }
 
-    LazyColumn(
+    PullToRefreshBox(
+        isRefreshing = state.isPullRefreshing,
+        onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "ops_rules_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = state.isPullRefreshing) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Refreshing Platform Rules",
+                        subtitle = "Fetching latest rules & leakage alerts",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
         item(key = "header_bypass") {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.error)
@@ -727,6 +771,7 @@ private fun OpsRulesAndBypassTab(
                 }
             }
         }
+        }
     }
 
     editingRule?.let { rule ->
@@ -780,12 +825,14 @@ private fun OpsRulesAndBypassTab(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun OpsTracesTab(
     state: OpsUiState,
     onSelectFilter: (String) -> Unit,
     onReplayTrace: (String) -> Unit,
     onDismissTrace: (String) -> Unit,
+    onManualRefresh: () -> Unit,
 ) {
     val summary = state.tracesSummary24h
     val timeFmt = remember { SimpleDateFormat("dd MMM, hh:mm:ss a", Locale.getDefault()) }
@@ -794,11 +841,25 @@ private fun OpsTracesTab(
     val safeTraces = remember(state.traces) { state.traces.distinctBy { it.execId } }
     val safeAuditLogs = remember(state.eodDashboard.auditLogs) { state.eodDashboard.auditLogs.distinctBy { it.id } }
 
-    LazyColumn(
+    PullToRefreshBox(
+        isRefreshing = state.isPullRefreshing,
+        onRefresh = onManualRefresh,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "ops_traces_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = state.isPullRefreshing) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Refreshing Traces & Audit Logs",
+                        subtitle = "Fetching latest Saga execution telemetry",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
         // Section Switcher: Trigger Traces vs Ops Audit Logs
         item(key = "logs_section_switcher") {
             Row(
@@ -1053,6 +1114,7 @@ private fun OpsTracesTab(
                 }
             }
         }
+        }
     }
 }
 
@@ -1078,6 +1140,7 @@ private fun SeverityStatPill(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun OpsProfileTab(
     session: UserSessionProfile,
@@ -1085,10 +1148,25 @@ private fun OpsProfileTab(
     onRefresh: () -> Unit,
     onLogout: () -> Unit,
 ) {
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+    PullToRefreshBox(
+        isRefreshing = state.isPullRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize(),
     ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = "ops_profile_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = state.isPullRefreshing) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Refreshing Control Plane",
+                        subtitle = "Syncing Ops summary from server",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -1267,6 +1345,7 @@ private fun OpsProfileTab(
                 Spacer(Modifier.width(8.dp))
                 Text("Sign Out", maxLines = 1, softWrap = false)
             }
+        }
         }
     }
 }

@@ -46,17 +46,21 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.CardGiftcard
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -69,6 +73,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.res.stringResource
+import com.chahsamosa.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -596,6 +604,7 @@ fun RoleReferralProgramCard(
     val context = LocalContext.current
     val myCode = overview?.myReferralCode?.takeIf { it.isNotBlank() } ?: fallbackCode
     var inputCode by remember { mutableStateOf("") }
+    var showRewardsBreakdown by remember { mutableStateOf(false) }
     val validityFormatter = remember { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
     val validityLabel = remember(overview?.myReferralCodeExpiresAt) {
         val exp = overview?.myReferralCodeExpiresAt ?: 0L
@@ -784,18 +793,36 @@ fun RoleReferralProgramCard(
                         }
                     }
                     Surface(
-                        modifier = Modifier.weight(1f),
+                        onClick = { showRewardsBreakdown = true },
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .testTag("referral_rewards_tile"),
                         color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)),
                         shape = RoundedCornerShape(10.dp),
                     ) {
-                        Column(Modifier.padding(10.dp)) {
-                            Text(
-                                if (isVendor) "Cashback + Rebates" else "Coins Earned",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (isVendor) stringResource(R.string.referral_rewards_label) else "Coins Earned",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.Info,
+                                    contentDescription = "View referral rewards breakdown",
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
                             Text(
                                 text = if (isVendor) {
                                     formatRupees(overview.totalCashbackPaise + overview.totalCommissionRebatedPaise)
@@ -805,6 +832,13 @@ fun RoleReferralProgramCard(
                                 style = CurrencyMonoStyle,
                                 color = MaterialTheme.colorScheme.tertiary,
                                 fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Text(
+                                text = "Tap for breakdown",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = MaterialTheme.colorScheme.tertiary,
                                 maxLines = 1,
                                 softWrap = false,
                             )
@@ -877,6 +911,154 @@ fun RoleReferralProgramCard(
                 }
             }
         }
+    }
+
+    if (showRewardsBreakdown && overview != null) {
+        val totalVendorRewards = overview.totalCashbackPaise + overview.totalCommissionRebatedPaise
+        val rewardDateFmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
+        AlertDialog(
+            onDismissRequest = { showRewardsBreakdown = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.CardGiftcard,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            },
+            title = {
+                Text(
+                    text = if (isVendor) "Vendor Referral Rewards" else "Referral Coins Breakdown",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = if (isVendor) {
+                                "How it's calculated: ${overview.vendorCashbackBps / 100}% cashback (max ${formatRupees(overview.vendorMaxCashbackPaise)}) + 0% fee (platform commission & 18% GST rebated) on each referred user's 1st SERVED order ≥ ${formatRupees(overview.minOrderPaise)} within ${overview.windowDays} days."
+                            } else {
+                                "How it's calculated: ${overview.customerCoinsBps / 100}% in ChahCoins (up to ${overview.customerMaxCoins} coins) on your friend's 1st SERVED order ≥ ${formatRupees(overview.minOrderPaise)} within ${overview.windowDays} days."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Referred Users (Qualified)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("${overview.totalReferredUsers} (${overview.qualifiedReferralsCount} paid)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    }
+
+                    if (isVendor) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Cashback Bonus (Up to 5%)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(formatRupees(overview.totalCashbackPaise), style = CurrencyMonoStyle, color = MaterialTheme.colorScheme.primary)
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Commission + GST Rebated", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(formatRupees(overview.totalCommissionRebatedPaise), style = CurrencyMonoStyle, color = MaterialTheme.colorScheme.tertiary)
+                        }
+                        HorizontalDivider()
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Total Rewards", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text(formatRupees(totalVendorRewards), style = CurrencyMonoStyle, color = MaterialTheme.colorScheme.tertiary, fontWeight = FontWeight.ExtraBold)
+                        }
+                    } else {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Total ChahCoins Earned", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text("+${overview.totalCoinsEarned} Coins", style = CurrencyMonoStyle, color = MaterialTheme.colorScheme.tertiary, fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+
+                    HorizontalDivider()
+                    Text(
+                        text = "Referral Redeemed Orders (${overview.recentRewards.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+
+                    if (overview.recentRewards.isEmpty()) {
+                        Text(
+                            text = "No qualified referral orders yet. Rewards credit automatically as soon as a referred user completes a SERVED order ≥ ${formatRupees(overview.minOrderPaise)}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        overview.recentRewards.forEach { rec ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = rec.refereeName.ifBlank { "Referred Customer" },
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = if (isVendor) {
+                                                "+${formatRupees(rec.cashbackPaise + rec.commissionRebatedPaise + rec.gstRebatedPaise)}"
+                                            } else {
+                                                "+${rec.coinsAwarded} Coins"
+                                            },
+                                            style = CurrencyMonoStyle,
+                                            color = MaterialTheme.colorScheme.tertiary,
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isVendor) {
+                                            "Order ${formatRupees(rec.orderGrossPaise)} • Cashback ${formatRupees(rec.cashbackPaise)} • Fee Rebate ${formatRupees(rec.commissionRebatedPaise)} • GST ${formatRupees(rec.gstRebatedPaise)}"
+                                        } else {
+                                            "Order ${formatRupees(rec.orderGrossPaise)} • +${rec.coinsAwarded} ChahCoins"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = "${rec.status} • ${rewardDateFmt.format(Date(rec.createdAt))}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showRewardsBreakdown = false },
+                    modifier = Modifier.testTag("close_referral_breakdown_button"),
+                ) {
+                    Text("Close", maxLines = 1, softWrap = false)
+                }
+            },
+        )
     }
 }
 

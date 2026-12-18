@@ -28,12 +28,14 @@ import {
 } from './middleware';
 import { isValidNcrCoordinate, validateNcrPincode } from './ncrPincodes';
 import {
+  createUnifiedRefund,
   createUnifiedUpiCheckout,
   resolveActivePaymentProvider,
   verifyUnifiedPaymentStatus,
   type PaymentProviderName,
 } from './paymentProvider';
 import { executeTriggerPipeline, loadDynamicRules, replayTriggerExecution } from './pipeline';
+import { sendFcmPushToUser } from './push';
 import {
   applyReferralCodeForUser,
   ensureUserReferralCode,
@@ -969,10 +971,13 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
   const zoneId = c.req.param('zoneId');
   const rawPincode = (c.req.query('pincode') ?? '').replace(/\D/g, '');
   const selectedPincode = /^\d{6}$/.test(rawPincode) ? rawPincode : '';
+  const forceFresh = c.req.query('fresh') === '1' || c.req.header('X-Force-Refresh') === '1';
   const kvKey = selectedPincode ? `vendors:${zoneId}:${selectedPincode}` : `vendors:${zoneId}`;
-  const cached = await c.env.CACHE_KV.get(kvKey);
-  if (cached) {
-    return new Response(cached, { headers: { 'Content-Type': 'application/json', 'X-Cache': 'HIT' } });
+  if (!forceFresh) {
+    const cached = await c.env.CACHE_KV.get(kvKey);
+    if (cached) {
+      return new Response(cached, { headers: { 'Content-Type': 'application/json', 'X-Cache': 'HIT' } });
+    }
   }
 
   const now = Date.now();
@@ -1026,7 +1031,7 @@ app.get('/api/v1/zones/:zoneId/vendors', rateLimitMiddleware(120, 'discovery'), 
       `SELECT f.*, v.name AS vendor_name
        FROM fresh_batch_alerts f
        JOIN vendors v ON v.id = f.vendor_id
-       WHERE f.zone_id = ? AND f.expires_at > ?
+       WHERE f.zone_id = ? AND COALESCE(f.is_active, 1) = 1 AND f.expires_at > ?
        ORDER BY f.created_at DESC LIMIT 10`,
     )
       .bind(zoneId, now)
@@ -1112,10 +1117,13 @@ app.get('/api/v1/vendors/:vendorId/banner', async (c) => {
 
 app.get('/api/v1/vendors/:vendorId/menu', rateLimitMiddleware(120, 'menu'), async (c) => {
   const vendorId = c.req.param('vendorId');
+  const forceFresh = c.req.query('fresh') === '1' || c.req.header('X-Force-Refresh') === '1';
   const kvKey = `menu:${vendorId}`;
-  const cached = await c.env.CACHE_KV.get(kvKey);
-  if (cached) {
-    return new Response(cached, { headers: { 'Content-Type': 'application/json', 'X-Cache': 'HIT' } });
+  if (!forceFresh) {
+    const cached = await c.env.CACHE_KV.get(kvKey);
+    if (cached) {
+      return new Response(cached, { headers: { 'Content-Type': 'application/json', 'X-Cache': 'HIT' } });
+    }
   }
 
   const [vendor, itemsRes] = await Promise.all([
@@ -1297,16 +1305,22 @@ app.post('/api/v1/payments/upi/verify-status', authGuardMiddleware, async (c) =>
   if (pending.status === 'COMPLETED') {
     return c.json({ paid: true, status: 'COMPLETED', orderId: pending.recovered_order_id });
   }
+  if (pending.status === 'FAILED_REFUNDED') {
+    return c.json({ paid: false, status: 'FAILED_REFUNDED', orderId: pending.recovered_order_id });
+  }
 
   const provider = (pending.payment_provider || 'RAZORPAY_UPI_INTENT') as PaymentProviderName;
   const check = await verifyUnifiedPaymentStatus(c.env, provider, gatewayOrderId);
   if (check.paid && check.paymentId) {
     await recoverPendingCheckoutForRazorpayOrder(c.env, c.executionCtx, gatewayOrderId, check.paymentId, check.vpa);
     const updated = await c.env.DB.prepare(
-      `SELECT recovered_order_id FROM pending_razorpay_checkouts WHERE razorpay_order_id = ? LIMIT 1`,
+      `SELECT status, recovered_order_id FROM pending_razorpay_checkouts WHERE razorpay_order_id = ? LIMIT 1`,
     )
       .bind(gatewayOrderId)
-      .first<{ recovered_order_id: string | null }>();
+      .first<{ status: string; recovered_order_id: string | null }>();
+    if (updated?.status === 'FAILED_REFUNDED') {
+      return c.json({ paid: false, status: 'FAILED_REFUNDED', paymentId: check.paymentId, orderId: updated.recovered_order_id ?? null });
+    }
     return c.json({ paid: true, status: 'COMPLETED', paymentId: check.paymentId, orderId: updated?.recovered_order_id ?? null });
   }
   return c.json({ paid: false, status: check.status });
@@ -1498,6 +1512,240 @@ app.post('/api/v1/orders/:orderId/rate', authGuardMiddleware, async (c) => {
   });
 });
 
+const CHECKOUT_STALE_WINDOW_MS = 15 * 60 * 1000;
+
+async function handleFailedPaidCheckoutAutoCancel(params: {
+  env: Env;
+  executionCtx: ExecutionContext;
+  userId: string;
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  customerVpa?: string | null;
+  savedPayload: Record<string, unknown>;
+  vendorIdFallback?: string;
+  provider?: PaymentProviderName;
+  amountPaiseFallback?: number;
+  cancelReason: string;
+}): Promise<{ orderId: string; tokenCode: string; refundId: string | null; refundedPaise: number }> {
+  const { env, executionCtx, userId, razorpayOrderId, razorpayPaymentId, customerVpa, savedPayload, cancelReason } = params;
+  const now = Date.now();
+
+  const existingOrder = await env.DB.prepare(
+    `SELECT id, token_code, refund_id, customer_paid_paise, gross_paise, instant_discount_paise
+     FROM orders
+     WHERE (razorpay_order_id IS NOT NULL AND razorpay_order_id = ?) OR (razorpay_payment_id IS NOT NULL AND razorpay_payment_id = ?)
+     LIMIT 1`,
+  )
+    .bind(razorpayOrderId || '__none__', razorpayPaymentId || '__none__')
+    .first<{
+      id: string;
+      token_code: string;
+      refund_id: string | null;
+      customer_paid_paise: number;
+      gross_paise: number;
+      instant_discount_paise: number;
+    }>()
+    .catch(() => null);
+
+  if (existingOrder) {
+    if (razorpayOrderId) {
+      await env.DB.prepare(
+        `UPDATE pending_razorpay_checkouts SET status = 'FAILED_REFUNDED', recovered_order_id = ?, updated_at = ?
+         WHERE razorpay_order_id = ? AND status = 'PENDING'`,
+      )
+        .bind(existingOrder.id, now, razorpayOrderId)
+        .run()
+        .catch(() => null);
+    }
+    const existingPaid = Number(existingOrder.customer_paid_paise ?? 0) ||
+      Math.max(0, Number(existingOrder.gross_paise ?? 0) - Number(existingOrder.instant_discount_paise ?? 0));
+    return {
+      orderId: existingOrder.id,
+      tokenCode: existingOrder.token_code,
+      refundId: existingOrder.refund_id,
+      refundedPaise: existingPaid,
+    };
+  }
+
+  const pendingRow = razorpayOrderId
+    ? await env.DB.prepare(
+        `SELECT vendor_id, amount_paise, payment_provider, payload_json, idempotency_key
+         FROM pending_razorpay_checkouts WHERE razorpay_order_id = ? LIMIT 1`,
+      )
+        .bind(razorpayOrderId)
+        .first<{
+          vendor_id: string | null;
+          amount_paise: number;
+          payment_provider: string | null;
+          payload_json: string | null;
+          idempotency_key: string;
+        }>()
+        .catch(() => null)
+    : null;
+
+  let mergedPayload = savedPayload;
+  if ((!mergedPayload.items || !Array.isArray(mergedPayload.items)) && pendingRow?.payload_json) {
+    try {
+      mergedPayload = { ...(JSON.parse(pendingRow.payload_json) as Record<string, unknown>), ...savedPayload };
+    } catch {
+      // ignore parse issue
+    }
+  }
+
+  const vendorId = String(mergedPayload.vendorId ?? params.vendorIdFallback ?? pendingRow?.vendor_id ?? '').trim();
+  const vendor = vendorId
+    ? await env.DB.prepare(`SELECT id, zone_id, name, address, lat, lng FROM vendors WHERE id = ? LIMIT 1`)
+        .bind(vendorId)
+        .first<{ id: string; zone_id: string; name: string; address: string; lat: number; lng: number }>()
+        .catch(() => null)
+    : null;
+
+  const rawItems = Array.isArray(mergedPayload.items) ? (mergedPayload.items as Array<Record<string, unknown>>) : [];
+  const itemIds = rawItems.map((i) => String(i.menuItemId ?? '').trim()).filter(Boolean);
+  const menuMetaMap = new Map<string, { name: string; price_paise: number }>();
+  if (itemIds.length > 0) {
+    const placeholders = itemIds.map(() => '?').join(',');
+    const menuRows = await env.DB.prepare(`SELECT id, name, price_paise FROM menu_items WHERE id IN (${placeholders})`)
+      .bind(...itemIds)
+      .all<{ id: string; name: string; price_paise: number }>()
+      .catch(() => ({ results: [] as Array<{ id: string; name: string; price_paise: number }> }));
+    for (const r of menuRows.results ?? []) {
+      menuMetaMap.set(r.id, { name: r.name, price_paise: r.price_paise });
+    }
+  }
+
+  let grossPaise = 0;
+  const orderItemLines: Array<{ menuItemId: string; name: string; qty: number; unitPricePaise: number; lineTotalPaise: number }> = [];
+  for (const item of rawItems) {
+    const menuItemId = String(item.menuItemId ?? '').trim();
+    const qty = Math.max(1, Math.floor(Number(item.qty ?? 1)));
+    const meta = menuMetaMap.get(menuItemId);
+    const unitPrice = meta?.price_paise ?? 0;
+    const lineTotal = unitPrice * qty;
+    grossPaise += lineTotal;
+    if (menuItemId) {
+      orderItemLines.push({
+        menuItemId,
+        name: meta?.name ?? 'Menu Item',
+        qty,
+        unitPricePaise: unitPrice,
+        lineTotalPaise: lineTotal,
+      });
+    }
+  }
+
+  const paidPaise =
+    Number(pendingRow?.amount_paise ?? 0) ||
+    Number(mergedPayload.expectedPaidPaise ?? 0) ||
+    Number(params.amountPaiseFallback ?? 0) ||
+    grossPaise;
+  if (grossPaise <= 0) grossPaise = paidPaise;
+  const instantDiscountPaise = Math.max(0, grossPaise - paidPaise);
+  const coinsRedeemed = Math.max(0, Math.floor(Number(mergedPayload.expectedCoinsRedeemed ?? 0)));
+  const coinsDiscPaise = Math.min(instantDiscountPaise, coinsRedeemed * 100);
+  const promoDiscPaise = Math.max(0, instantDiscountPaise - coinsDiscPaise);
+
+  const provider = (pendingRow?.payment_provider || params.provider || 'RAZORPAY_UPI_INTENT') as PaymentProviderName;
+  let refundId: string | null = null;
+  let refundedPaise = paidPaise;
+  if (razorpayPaymentId && paidPaise > 0) {
+    const refundRes = await createUnifiedRefund(
+      env,
+      provider,
+      razorpayOrderId || razorpayPaymentId,
+      razorpayPaymentId,
+      paidPaise,
+      cancelReason,
+    ).catch((refundErr) => {
+      console.error('Auto-cancel unified refund error:', razorpayOrderId, refundErr);
+      return null;
+    });
+    if (refundRes) {
+      refundId = refundRes.refundId;
+      refundedPaise = refundRes.refundedPaise;
+    }
+  }
+
+  const orderId = `ord_fail_${crypto.randomUUID().slice(0, 10)}`;
+  const tokenCode = `X${String(Math.floor(10 + Math.random() * 89))}`;
+  const todayIst = getIstDateKey(now);
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `INSERT INTO orders
+       (id, idempotency_key, customer_id, vendor_id, zone_id, order_mode, pickup_slot_minutes, token_code, status,
+        payment_method, payment_status, razorpay_order_id, razorpay_payment_id, refund_id, customer_vpa,
+        gross_paise, instant_discount_paise, customer_paid_paise, instant_promo_paise, chahcoins_discount_paise,
+        referral_cost_paise, chahcoins_earned, chahcoins_redeemed, commission_slab_bps,
+        commission_paise, gst_on_commission_paise, reward_pool_paise, gateway_fee_paise,
+        vendor_net_payable_paise, platform_net_profit_paise, settlement_date,
+        pickup_lat, pickup_lng, pickup_address, cancel_reason, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CANCELLED', 'RAZORPAY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      orderId,
+      `autocancel_${razorpayOrderId || razorpayPaymentId || crypto.randomUUID().slice(0, 10)}`,
+      userId,
+      vendor?.id ?? vendorId,
+      vendor?.zone_id ?? 'zone_delhi',
+      String(mergedPayload.orderMode ?? 'PREORDER'),
+      Number(mergedPayload.pickupSlotMinutes ?? 0),
+      tokenCode,
+      refundId ? 'REFUNDED' : 'REFUND_PENDING',
+      razorpayOrderId || null,
+      razorpayPaymentId || null,
+      refundId,
+      customerVpa ?? null,
+      grossPaise,
+      instantDiscountPaise,
+      paidPaise,
+      promoDiscPaise,
+      coinsDiscPaise,
+      todayIst,
+      vendor?.lat ?? 0,
+      vendor?.lng ?? 0,
+      vendor?.address ?? '',
+      cancelReason.slice(0, 220),
+      now,
+      now,
+    ),
+  ];
+
+  for (const line of orderItemLines) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO order_items (id, order_id, menu_item_id, item_name, qty, unit_price_paise, line_total_paise)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(`oi_${crypto.randomUUID().slice(0, 12)}`, orderId, line.menuItemId, line.name, line.qty, line.unitPricePaise, line.lineTotalPaise),
+    );
+  }
+
+  if (razorpayOrderId) {
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE pending_razorpay_checkouts SET status = 'FAILED_REFUNDED', recovered_order_id = ?, updated_at = ?
+         WHERE razorpay_order_id = ?`,
+      ).bind(orderId, now, razorpayOrderId),
+    );
+  }
+
+  await env.DB.batch(stmts);
+
+  executionCtx.waitUntil(
+    sendFcmPushToUser(env, userId, 'CUSTOMER', {
+      title: `Order #${tokenCode} Auto-Cancelled & Refunded`,
+      body: `${vendor?.name ?? 'Tapri'} stock ran out right before confirmation. ${refundId ? `Refund ${refundId}` : 'Instant refund'} initiated for ₹${(refundedPaise / 100).toFixed(0)}.`,
+      channelId: 'chah_customer_updates',
+      type: 'ORDER_CANCELLED_REFUND',
+      orderId,
+      tokenCode,
+      status: 'CANCELLED',
+      vendorId: vendor?.id ?? vendorId,
+      amountPaise: refundedPaise,
+    }),
+  );
+
+  return { orderId, tokenCode, refundId, refundedPaise };
+}
+
 async function recoverPendingCheckoutForRazorpayOrder(
   env: Env,
   executionCtx: ExecutionContext,
@@ -1516,6 +1764,9 @@ async function recoverPendingCheckoutForRazorpayOrder(
       vendor_id: string | null;
       idempotency_key: string;
       payload_json: string;
+      amount_paise: number;
+      payment_provider: string | null;
+      created_at: number;
     }>()
     .catch(() => null);
 
@@ -1545,6 +1796,24 @@ async function recoverPendingCheckoutForRazorpayOrder(
   const savedPayload = JSON.parse(pending.payload_json || '{}') as Record<string, unknown>;
   const rules = await loadDynamicRules(env);
   const roles = normalizeStrictSingleRole(user.roles_json);
+
+  // Never silently replay a stale ORDER checkout hours or a day later when vendor restocks!
+  if (pending.purpose !== 'CHAHPASS' && Date.now() - Number(pending.created_at ?? 0) > CHECKOUT_STALE_WINDOW_MS) {
+    await handleFailedPaidCheckoutAutoCancel({
+      env,
+      executionCtx,
+      userId: user.id,
+      razorpayOrderId,
+      razorpayPaymentId,
+      customerVpa,
+      savedPayload,
+      vendorIdFallback: pending.vendor_id ?? undefined,
+      provider: (pending.payment_provider || 'RAZORPAY_UPI_INTENT') as PaymentProviderName,
+      amountPaiseFallback: pending.amount_paise,
+      cancelReason: 'Checkout expired before confirmation — auto-refunded cleanly',
+    });
+    return false;
+  }
 
   try {
     if (pending.purpose === 'CHAHPASS') {
@@ -1622,6 +1891,25 @@ async function recoverPendingCheckoutForRazorpayOrder(
         .catch(() => null);
       return true;
     }
+
+    if (pending.purpose !== 'CHAHPASS') {
+      const reason = err instanceof AppHttpError ? `${err.code}: ${err.detail}` : 'Auto-cancelled after stock/counter failure';
+      await handleFailedPaidCheckoutAutoCancel({
+        env,
+        executionCtx,
+        userId: user.id,
+        razorpayOrderId,
+        razorpayPaymentId,
+        customerVpa,
+        savedPayload,
+        vendorIdFallback: pending.vendor_id ?? undefined,
+        provider: (pending.payment_provider || 'RAZORPAY_UPI_INTENT') as PaymentProviderName,
+        amountPaiseFallback: pending.amount_paise,
+        cancelReason: reason,
+      }).catch((autoErr) => console.error('Auto-cancel recovery error:', razorpayOrderId, autoErr));
+      return false;
+    }
+
     console.error('Pending checkout recovery error:', razorpayOrderId, err);
     return false;
   }
@@ -1632,13 +1920,13 @@ async function reconcilePendingCheckoutsForUser(
   executionCtx: ExecutionContext,
   userId: string,
 ): Promise<void> {
-  const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+  const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
   const pendingRows = await env.DB.prepare(
     `SELECT razorpay_order_id, payment_provider FROM pending_razorpay_checkouts
      WHERE user_id = ? AND status = 'PENDING' AND created_at >= ?
-     ORDER BY created_at DESC LIMIT 3`,
+     ORDER BY created_at DESC LIMIT 5`,
   )
-    .bind(userId, twoHoursAgo)
+    .bind(userId, oneDayAgo)
     .all<{ razorpay_order_id: string; payment_provider: string | null }>()
     .catch(() => ({ results: [] as Array<{ razorpay_order_id: string; payment_provider: string | null }> }));
 
@@ -1681,7 +1969,6 @@ app.post('/api/v1/webhooks/razorpay', async (c) => {
         .run();
 
       if (!updateRes.meta.changes || updateRes.meta.changes === 0) {
-        // Customer closed app or pressed Back right after UPI succeeded — auto-create order server-side!
         await recoverPendingCheckoutForRazorpayOrder(c.env, c.executionCtx, entity.order_id, entity.id, entity.vpa);
       } else {
         await c.env.DB.prepare(
@@ -1712,7 +1999,7 @@ app.post('/api/v1/triggers/execute', authGuardMiddleware, rateLimitMiddleware(40
     const rzpPayId = String(body.payload?.razorpayPaymentId ?? '').trim();
     const rzpOrdId = String(body.payload?.razorpayOrderId ?? '').trim();
     const existing = await c.env.DB.prepare(
-      `SELECT id, token_code, status, gross_paise, instant_discount_paise, chahcoins_earned, chahcoins_redeemed
+      `SELECT id, token_code, status, payment_status, refund_id, gross_paise, instant_discount_paise, chahcoins_earned, chahcoins_redeemed
        FROM orders
        WHERE customer_id = ? AND (idempotency_key = ? OR (razorpay_payment_id IS NOT NULL AND razorpay_payment_id = ?) OR (razorpay_order_id IS NOT NULL AND razorpay_order_id = ?))
        LIMIT 1`,
@@ -1720,6 +2007,14 @@ app.post('/api/v1/triggers/execute', authGuardMiddleware, rateLimitMiddleware(40
       .bind(auth.sub, idempotencyKey, rzpPayId || '__none__', rzpOrdId || '__none__')
       .first<Record<string, unknown>>();
     if (existing) {
+      if (String(existing.status ?? '') === 'CANCELLED') {
+        throw new AppHttpError(
+          409,
+          'STOCK_FAILED_AUTO_REFUNDED',
+          'Order Auto-Cancelled & Refunded',
+          `Item stock ran out before confirmation. Order #${String(existing.token_code ?? '')} is in your Order History as Cancelled with refund ${String(existing.refund_id ?? 'initiated')}.`,
+        );
+      }
       if (rzpOrdId) {
         await c.env.DB.prepare(
           `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', recovered_order_id = ?, updated_at = ? WHERE razorpay_order_id = ?`,
@@ -1749,34 +2044,75 @@ app.post('/api/v1/triggers/execute', authGuardMiddleware, rateLimitMiddleware(40
   }
 
   const rules = await loadDynamicRules(c.env);
-  const execution = await executeTriggerPipeline({
-    env: c.env,
-    executionCtx: c.executionCtx,
-    execId: `exec_${crypto.randomUUID().slice(0, 12)}`,
-    triggerCode,
-    idempotencyKey,
-    userId: auth.sub,
-    userEmail: verifiedContact.email || auth.email,
-    userName: auth.name,
-    roles: auth.roles,
-    payload: body.payload ?? {},
-    rules,
-    state: {},
-  });
+  try {
+    const execution = await executeTriggerPipeline({
+      env: c.env,
+      executionCtx: c.executionCtx,
+      execId: `exec_${crypto.randomUUID().slice(0, 12)}`,
+      triggerCode,
+      idempotencyKey,
+      userId: auth.sub,
+      userEmail: verifiedContact.email || auth.email,
+      userName: auth.name,
+      roles: auth.roles,
+      payload: body.payload ?? {},
+      rules,
+      state: {},
+    });
 
-  if (triggerCode === 'TRG_WALKIN_ORDER_PAY') {
-    const rzpOrdId = String(body.payload?.razorpayOrderId ?? '').trim();
-    if (rzpOrdId) {
-      await c.env.DB.prepare(
-        `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', recovered_order_id = ?, updated_at = ? WHERE razorpay_order_id = ?`,
-      )
-        .bind(String(execution.result.orderId ?? ''), Date.now(), rzpOrdId)
-        .run()
-        .catch(() => null);
+    if (triggerCode === 'TRG_WALKIN_ORDER_PAY') {
+      const rzpOrdId = String(body.payload?.razorpayOrderId ?? '').trim();
+      if (rzpOrdId) {
+        await c.env.DB.prepare(
+          `UPDATE pending_razorpay_checkouts SET status = 'COMPLETED', recovered_order_id = ?, updated_at = ? WHERE razorpay_order_id = ?`,
+        )
+          .bind(String(execution.result.orderId ?? ''), Date.now(), rzpOrdId)
+          .run()
+          .catch(() => null);
+      }
     }
-  }
 
-  return c.json(execution, 200);
+    return c.json(execution, 200);
+  } catch (err) {
+    if (triggerCode === 'TRG_WALKIN_ORDER_PAY' && err instanceof AppHttpError) {
+      const rzpOrdId = String(body.payload?.razorpayOrderId ?? '').trim();
+      const rzpPayId = String(body.payload?.razorpayPaymentId ?? '').trim();
+      const rzpSig = String(body.payload?.razorpaySignature ?? '').trim();
+      const refundableCodes = new Set([
+        'INSUFFICIENT_STOCK',
+        'ITEM_NOT_FOUND',
+        'VENDOR_UNAVAILABLE',
+        'PREORDERS_DISABLED',
+        'OUTSIDE_TAPRI_RADIUS',
+        'INSUFFICIENT_CHAHCOINS',
+      ]);
+      if (rzpOrdId && rzpPayId && refundableCodes.has(err.code)) {
+        const secret = c.env.RAZORPAY_KEY_SECRET ?? '';
+        const sigValid = secret && rzpSig
+          ? constantTimeEqual(await hmacSha256Hex(secret, `${rzpOrdId}|${rzpPayId}`), rzpSig)
+          : false;
+        if (sigValid) {
+          const cancelled = await handleFailedPaidCheckoutAutoCancel({
+            env: c.env,
+            executionCtx: c.executionCtx,
+            userId: auth.sub,
+            razorpayOrderId: rzpOrdId,
+            razorpayPaymentId: rzpPayId,
+            savedPayload: body.payload ?? {},
+            vendorIdFallback: String(body.payload?.vendorId ?? ''),
+            cancelReason: `${err.code}: ${err.detail}`,
+          });
+          throw new AppHttpError(
+            409,
+            'STOCK_FAILED_AUTO_REFUNDED',
+            'Item Out of Stock — Refund Initiated',
+            `${err.detail} Your paid order (#${cancelled.tokenCode}) was auto-cancelled and ₹${(cancelled.refundedPaise / 100).toFixed(0)} ${cancelled.refundId ? `(Refund ${cancelled.refundId}) ` : ''}has been initiated to your UPI account.`,
+          );
+        }
+      }
+    }
+    throw err;
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1994,9 +2330,10 @@ app.get('/api/v1/wallet/me', authGuardMiddleware, async (c) => {
 // KV-cached 60s Leaderboard with ETag/304 to eliminate repeated D1 reads on tab switches
 app.get('/api/v1/leaderboard/:zoneId', rateLimitMiddleware(60, 'leaderboard'), async (c) => {
   const zoneId = c.req.param('zoneId');
+  const forceFresh = c.req.query('fresh') === '1' || c.req.header('X-Force-Refresh') === '1';
   const monthKey = getIstMonthKey();
   const kvKey = `leaderboard:${monthKey}:${zoneId}`;
-  let bodyJson = await c.env.CACHE_KV.get(kvKey);
+  let bodyJson = forceFresh ? null : await c.env.CACHE_KV.get(kvKey);
   if (!bodyJson) {
     const [customers, vendors] = await Promise.all([
       c.env.DB.prepare(
@@ -2026,12 +2363,12 @@ app.get('/api/v1/leaderboard/:zoneId', rateLimitMiddleware(60, 'leaderboard'), a
   }
 
   const etag = `"${(await sha256Hex(bodyJson)).slice(0, 16)}"`;
-  if (c.req.header('If-None-Match') === etag) {
+  if (!forceFresh && c.req.header('If-None-Match') === etag) {
     return new Response(null, { status: 304, headers: { ETag: etag, 'Cache-Control': 'public, max-age=45' } });
   }
   return new Response(bodyJson, {
     status: 200,
-    headers: { 'Content-Type': 'application/json', ETag: etag, 'Cache-Control': 'public, max-age=45' },
+    headers: { 'Content-Type': 'application/json', ETag: etag, 'Cache-Control': forceFresh ? 'no-store' : 'public, max-age=45' },
   });
 });
 
@@ -2055,9 +2392,12 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
   const highValueTarget = Math.max(1, Number(rules.kulhad_monthly_high_value_orders_target ?? '100'));
   const highValueMinPaise = Math.max(1000, Number(rules.kulhad_high_value_min_paise ?? '10000'));
 
-  const [queueRes, menuRes, ledgerAggRes, batchesRes, kycRow, monthlyCupRes, cupAwardRow, vendorRefCode] = await Promise.all([
+  const [queueRes, menuRes, ledgerAggRes, batchesRes, kycRow, monthlyCupRes, cupAwardRow, vendorRefCode, activeBatchesRes] = await Promise.all([
     c.env.DB.prepare(
-      `SELECT o.*, u.full_name AS customer_name
+      `SELECT o.id, o.vendor_id, o.order_mode, o.pickup_slot_minutes, o.token_code, o.status,
+              o.payment_method, o.payment_status, o.gross_paise, 0 AS instant_discount_paise,
+              o.commission_slab_bps, o.vendor_net_payable_paise, o.created_at,
+              u.full_name AS customer_name
        FROM orders o
        JOIN users u ON u.id = o.customer_id
        WHERE o.vendor_id = ? AND o.status IN ('NEW', 'FRYING', 'READY')
@@ -2113,6 +2453,15 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
       .bind(monthKey, vendorId)
       .first<{ cup_milestone_awarded: number }>(),
     ensureUserReferralCode(c.env, auth.sub, 'VENDOR'),
+    c.env.DB.prepare(
+      `SELECT f.id, f.vendor_id, v.name AS vendor_name, f.item_name, f.batch_qty, f.message, f.created_at, f.expires_at
+       FROM fresh_batch_alerts f
+       JOIN vendors v ON v.id = f.vendor_id
+       WHERE f.vendor_id = ? AND COALESCE(f.is_active, 1) = 1 AND f.expires_at > ?
+       ORDER BY f.created_at DESC LIMIT 10`,
+    )
+      .bind(vendorId, Date.now())
+      .all(),
   ]);
 
   const queueRows = (queueRes.results ?? []) as Array<Record<string, unknown>>;
@@ -2142,6 +2491,7 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
     vendor,
     queue: enrichedQueue,
     menuItems: menuRes.results ?? [],
+    activeFreshBatches: activeBatchesRes.results ?? [],
     todaySettlement: ledgerAggRes
       ? {
           gross_paise: ledgerAggRes.gross_paise,
@@ -2174,6 +2524,7 @@ app.get('/api/v1/vendor/dashboard', authGuardMiddleware, requireRole('VENDOR', '
 });
 
 // Vendor Daily Transaction History (with full item details) + 30-Day Daily EOD Income + Lifetime Earnings
+// Strictly omits customer net discounts & ChahSamosa unit economics
 app.get('/api/v1/vendor/history', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
   const auth = c.get('auth')!;
   const vendor = await c.env.DB.prepare(`SELECT id, name FROM vendors WHERE owner_user_id = ? LIMIT 1`)
@@ -2190,17 +2541,12 @@ app.get('/api/v1/vendor/history', authGuardMiddleware, requireRole('VENDOR', 'OP
   const [dayOrdersRes, monthlyIncomeRes, lifetimeRes] = await Promise.all([
     c.env.DB.prepare(
       `SELECT o.id, o.token_code, o.status, o.payment_status, o.order_mode, o.gross_paise,
-              CASE
-                WHEN o.instant_discount_paise > 0 THEN o.instant_discount_paise
-                WHEN p.amount_paise BETWEEN 100 AND o.gross_paise THEN (o.gross_paise - p.amount_paise)
-                ELSE 0
-              END AS instant_discount_paise,
+              0 AS instant_discount_paise,
               o.commission_paise, o.gst_on_commission_paise,
               o.vendor_net_payable_paise, o.settlement_date, o.created_at,
               u.full_name AS customer_name
        FROM orders o
        JOIN users u ON u.id = o.customer_id
-       LEFT JOIN pending_razorpay_checkouts p ON p.razorpay_order_id = o.razorpay_order_id
        WHERE o.vendor_id = ? AND o.settlement_date = ?
        ORDER BY o.created_at DESC
        LIMIT 100`,
@@ -2903,12 +3249,12 @@ app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireR
   }
 
   const order = await c.env.DB.prepare(
-    `SELECT o.id, o.vendor_id, o.token_code, v.owner_user_id
+    `SELECT o.id, o.customer_id, o.vendor_id, o.token_code, v.owner_user_id, v.name AS vendor_name
      FROM orders o JOIN vendors v ON v.id = o.vendor_id
      WHERE o.id = ?`,
   )
     .bind(orderId)
-    .first<{ id: string; vendor_id: string; token_code: string; owner_user_id: string }>();
+    .first<{ id: string; customer_id: string; vendor_id: string; token_code: string; owner_user_id: string; vendor_name: string }>();
 
   if (!order || (order.owner_user_id !== auth.sub && !auth.roles.includes('OPS_ADMIN'))) {
     throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot modify this order.');
@@ -2917,20 +3263,111 @@ app.patch('/api/v1/vendor/orders/:orderId/status', authGuardMiddleware, requireR
   const now = Date.now();
   await c.env.DB.prepare(`UPDATE orders SET status = ?, updated_at = ? WHERE id = ?`).bind(nextStatus, now, orderId).run();
 
+  const isReady = nextStatus === 'READY';
   c.executionCtx.waitUntil(
-    c.env.VENDOR_BOARD_DO.get(c.env.VENDOR_BOARD_DO.idFromName(order.vendor_id)).fetch('https://vendor-board.internal/broadcast', {
-      method: 'POST',
-      body: JSON.stringify({
-        type: 'ORDER_STATUS_CHANGED',
+    Promise.all([
+      c.env.VENDOR_BOARD_DO.get(c.env.VENDOR_BOARD_DO.idFromName(order.vendor_id)).fetch('https://vendor-board.internal/broadcast', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'ORDER_STATUS_CHANGED',
+          orderId,
+          tokenCode: order.token_code,
+          status: nextStatus,
+          updatedAt: now,
+        }),
+      }),
+      sendFcmPushToUser(c.env, order.customer_id, 'CUSTOMER', {
+        title: isReady ? `Order #${order.token_code} is Ready!` : `Order #${order.token_code} is Preparing`,
+        body: isReady
+          ? `${order.vendor_name} — Your hot order is ready for pickup at the counter!`
+          : `${order.vendor_name} started preparing your fresh batch.`,
+        channelId: isReady ? 'chah_customer_ready' : 'chah_customer_updates',
+        type: isReady ? 'ORDER_READY' : 'ORDER_STATUS',
         orderId,
         tokenCode: order.token_code,
         status: nextStatus,
-        updatedAt: now,
+        vendorId: order.vendor_id,
       }),
-    }),
+    ]),
   );
 
   return c.json({ orderId, status: nextStatus, tokenCode: order.token_code });
+});
+
+// 1-Tap Close Active Fresh Batch Alert (immediately hides alert from customer Discover)
+app.post('/api/v1/vendor/fresh-batch/:alertId/close', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
+  const auth = c.get('auth')!;
+  const alertId = c.req.param('alertId');
+  const alertRow = await c.env.DB.prepare(
+    `SELECT f.id, f.vendor_id, f.zone_id, v.owner_user_id, v.pincode
+     FROM fresh_batch_alerts f
+     JOIN vendors v ON v.id = f.vendor_id
+     WHERE f.id = ? LIMIT 1`,
+  )
+    .bind(alertId)
+    .first<{ id: string; vendor_id: string; zone_id: string; owner_user_id: string; pincode: string }>();
+
+  if (!alertRow || (alertRow.owner_user_id !== auth.sub && !auth.roles.includes('OPS_ADMIN'))) {
+    throw new AppHttpError(403, 'FORBIDDEN', 'Forbidden', 'You cannot close this fresh batch alert.');
+  }
+
+  const now = Date.now();
+  await c.env.DB.prepare(`UPDATE fresh_batch_alerts SET is_active = 0, expires_at = ? WHERE id = ?`)
+    .bind(now, alertId)
+    .run();
+
+  c.executionCtx.waitUntil(
+    Promise.all([
+      c.env.CACHE_KV.delete(`vendors:${alertRow.zone_id}`),
+      alertRow.pincode ? c.env.CACHE_KV.delete(`vendors:${alertRow.zone_id}:${alertRow.pincode}`) : Promise.resolve(),
+      c.env.VENDOR_BOARD_DO.get(c.env.VENDOR_BOARD_DO.idFromName(alertRow.vendor_id)).fetch('https://vendor-board.internal/broadcast', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'FRESH_BATCH_CLOSED',
+          alertId,
+          vendorId: alertRow.vendor_id,
+          updatedAt: now,
+        }),
+      }),
+    ]),
+  );
+
+  return c.json({ closed: true, alertId });
+});
+
+// Background FCM Device Push Token Registration (delivered even when app closed / screen off)
+app.post('/api/v1/devices/push-token', authGuardMiddleware, async (c) => {
+  const auth = c.get('auth')!;
+  const body = (await c.req.json()) as { fcmToken?: string; role?: string; platform?: string };
+  const fcmToken = String(body.fcmToken ?? '').trim();
+  const role = String(body.role ?? auth.roles[0] ?? 'CUSTOMER').toUpperCase();
+  const normalizedRole = role === 'VENDOR' ? 'VENDOR' : role === 'OPS_ADMIN' ? 'OPS_ADMIN' : 'CUSTOMER';
+  if (fcmToken.length < 20 || fcmToken.length > 512) {
+    throw new AppHttpError(400, 'INVALID_FCM_TOKEN', 'Bad Request', 'Valid FCM device token is required.');
+  }
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `INSERT INTO device_push_tokens (id, user_id, role, fcm_token, platform, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, fcm_token) DO UPDATE SET role = excluded.role, updated_at = excluded.updated_at`,
+  )
+    .bind(`dpt_${crypto.randomUUID().slice(0, 12)}`, auth.sub, normalizedRole, fcmToken, 'ANDROID', now)
+    .run();
+
+  return c.json({ registered: true, role: normalizedRole });
+});
+
+app.delete('/api/v1/devices/push-token', authGuardMiddleware, async (c) => {
+  const auth = c.get('auth')!;
+  const fcmToken = String(c.req.query('fcmToken') ?? '').trim();
+  if (fcmToken) {
+    await c.env.DB.prepare(`DELETE FROM device_push_tokens WHERE user_id = ? AND fcm_token = ?`)
+      .bind(auth.sub, fcmToken)
+      .run();
+  } else {
+    await c.env.DB.prepare(`DELETE FROM device_push_tokens WHERE user_id = ?`).bind(auth.sub).run();
+  }
+  return c.json({ removed: true });
 });
 
 app.patch('/api/v1/vendor/menu/:itemId/stock', authGuardMiddleware, requireRole('VENDOR', 'OPS_ADMIN'), async (c) => {
@@ -3432,10 +3869,10 @@ app.get('/api/v1/ops/bypass-alerts', authGuardMiddleware, requireRole('OPS_ADMIN
   return c.json({ vendors: rows.results ?? [] });
 });
 
-// Ops EOD Settlement Dashboard: Cron/Manual run history + Payout Batches + Pending Vendor Queue + Vendor KYC/Route directory
+// Ops EOD Settlement Dashboard + Per-Order Platform Profit/Loss Ledger (strictly OPS_ADMIN only)
 app.get('/api/v1/ops/eod', authGuardMiddleware, requireRole('OPS_ADMIN'), async (c) => {
   const todayIst = getIstDateKey();
-  const [runsRes, batchesRes, pendingRes, vendorsRes, auditRes] = await Promise.all([
+  const [runsRes, batchesRes, pendingRes, vendorsRes, auditRes, pnlAggRow, orderLedgerRes] = await Promise.all([
     c.env.DB.prepare(`SELECT * FROM eod_run_logs ORDER BY created_at DESC LIMIT 15`).all(),
     c.env.DB.prepare(
       `SELECT b.*, v.name AS vendor_name
@@ -3467,6 +3904,37 @@ app.get('/api/v1/ops/eod', authGuardMiddleware, requireRole('OPS_ADMIN'), async 
        FROM vendors ORDER BY created_at DESC LIMIT 50`,
     ).all(),
     c.env.DB.prepare(`SELECT * FROM ops_audit_logs ORDER BY created_at DESC LIMIT 35`).all(),
+    c.env.DB.prepare(
+      `SELECT COUNT(*) AS total_orders,
+              COALESCE(SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS cancelled_orders,
+              COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN (CASE WHEN customer_paid_paise > 0 THEN customer_paid_paise ELSE MAX(0, gross_paise - instant_discount_paise) END) ELSE 0 END), 0) AS total_customer_paid_paise,
+              COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN gross_paise ELSE 0 END), 0) AS total_gross_paise,
+              COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN vendor_net_payable_paise ELSE 0 END), 0) AS total_vendor_payable_paise,
+              COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN commission_paise ELSE 0 END), 0) AS total_commission_paise,
+              COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN gst_on_commission_paise ELSE 0 END), 0) AS total_gst_paise,
+              COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN instant_discount_paise ELSE 0 END), 0) AS total_discounts_paise,
+              COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN reward_pool_paise ELSE 0 END), 0) AS total_reward_pool_paise,
+              COALESCE(SUM(gateway_fee_paise), 0) AS total_gateway_fee_paise,
+              COALESCE(SUM(CASE WHEN status != 'CANCELLED' THEN COALESCE(referral_cost_paise, 0) ELSE 0 END), 0) AS total_referral_cost_paise,
+              COALESCE(SUM(platform_net_profit_paise), 0) AS net_platform_profit_paise
+       FROM orders
+       WHERE settlement_date = ?`,
+    )
+      .bind(todayIst)
+      .first<Record<string, unknown>>(),
+    c.env.DB.prepare(
+      `SELECT o.id AS order_id, o.token_code, v.name AS vendor_name, o.status, o.payment_status,
+              o.gross_paise,
+              (CASE WHEN o.customer_paid_paise > 0 THEN o.customer_paid_paise ELSE MAX(0, o.gross_paise - o.instant_discount_paise) END) AS customer_paid_paise,
+              o.instant_discount_paise,
+              o.commission_paise, o.gst_on_commission_paise, o.vendor_net_payable_paise,
+              o.reward_pool_paise, o.gateway_fee_paise, COALESCE(o.referral_cost_paise, 0) AS referral_cost_paise,
+              o.platform_net_profit_paise, o.cancel_reason, o.settlement_date, o.created_at
+       FROM orders o
+       JOIN vendors v ON v.id = o.vendor_id
+       ORDER BY o.created_at DESC
+       LIMIT 40`,
+    ).all<Record<string, unknown>>(),
   ]);
 
   const pendingVendors = (pendingRes.results ?? []).map((row) => {
@@ -3485,6 +3953,21 @@ app.get('/api/v1/ops/eod', authGuardMiddleware, requireRole('OPS_ADMIN'), async 
     pendingVendors,
     vendors: vendorsRes.results ?? [],
     auditLogs: auditRes.results ?? [],
+    profitLossSummary: {
+      totalOrders: Number(pnlAggRow?.total_orders ?? 0),
+      cancelledOrders: Number(pnlAggRow?.cancelled_orders ?? 0),
+      totalCustomerPaidPaise: Number(pnlAggRow?.total_customer_paid_paise ?? 0),
+      totalGrossPaise: Number(pnlAggRow?.total_gross_paise ?? 0),
+      totalVendorPayablePaise: Number(pnlAggRow?.total_vendor_payable_paise ?? 0),
+      totalCommissionPaise: Number(pnlAggRow?.total_commission_paise ?? 0),
+      totalGstPaise: Number(pnlAggRow?.total_gst_paise ?? 0),
+      totalDiscountsPaise: Number(pnlAggRow?.total_discounts_paise ?? 0),
+      totalRewardPoolPaise: Number(pnlAggRow?.total_reward_pool_paise ?? 0),
+      totalGatewayFeePaise: Number(pnlAggRow?.total_gateway_fee_paise ?? 0),
+      totalReferralCostPaise: Number(pnlAggRow?.total_referral_cost_paise ?? 0),
+      netPlatformProfitPaise: Number(pnlAggRow?.net_platform_profit_paise ?? 0),
+    },
+    orderProfitLedger: orderLedgerRes.results ?? [],
   });
 });
 

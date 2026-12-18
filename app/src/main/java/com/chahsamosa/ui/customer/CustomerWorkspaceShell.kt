@@ -1,10 +1,15 @@
 package com.chahsamosa.ui.customer
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -56,6 +61,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -66,6 +72,7 @@ import com.chahsamosa.domain.model.AppRole
 import com.chahsamosa.domain.model.BootstrapConfig
 import com.chahsamosa.domain.model.TapriVendor
 import com.chahsamosa.domain.model.UserSessionProfile
+import com.chahsamosa.notifications.ChahNotificationManager
 import com.chahsamosa.ui.common.ChahDiscountCelebrationOverlay
 import com.chahsamosa.ui.common.ChahExpressiveScreenTransition
 import com.chahsamosa.ui.common.ConnectivityStatusBanner
@@ -112,6 +119,7 @@ fun CustomerWorkspaceShell(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var currentTab by rememberSaveable { mutableStateOf(CustomerTab.DISCOVER) }
+    var notifPermissionRequested by rememberSaveable { mutableStateOf(false) }
     val state by customerViewModel.uiState.collectAsStateWithLifecycle()
     val isOnline by customerViewModel.isOnline.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -121,7 +129,31 @@ fun CustomerWorkspaceShell(
         lastOpenedVendor = state.activeVendor
     }
 
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            ChahNotificationManager.fetchFcmTokenIfConfigured(context) { token ->
+                customerViewModel.syncPushToken(token, session.activeWorkspace.wireValue)
+            }
+        }
+    }
+
     LaunchedEffect(session.userId, selectedZoneId) {
+        ChahNotificationManager.createChannels(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted && !notifPermissionRequested) {
+                notifPermissionRequested = true
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        ChahNotificationManager.fetchFcmTokenIfConfigured(context) { token ->
+            customerViewModel.syncPushToken(token, session.activeWorkspace.wireValue)
+        }
         customerViewModel.bindCustomerContext(session.userId, selectedZoneId)
     }
 
@@ -320,12 +352,12 @@ fun CustomerWorkspaceShell(
                                 onScanRegisteredVendorQr = customerViewModel::openVendorFromRegisteredQr,
                                 onRepeatOrder = customerViewModel::repeatOrder,
                                 onNavigateToProfile = { currentTab = CustomerTab.PROFILE },
-                                onRefresh = { customerViewModel.refreshDiscovery(selectedZoneId, forceRefresh = true) },
+                                onRefresh = customerViewModel::manualRefreshDiscovery,
                                 onSwitchWorkspace = onSwitchWorkspace,
                             )
                             CustomerTab.TOKENS -> CustomerTokensScreen(
                                 state = state,
-                                onRefresh = { customerViewModel.refreshOrders(forceRefresh = true) },
+                                onRefresh = customerViewModel::manualRefreshOrders,
                                 onRepeatOrder = customerViewModel::repeatOrder,
                                 onCancelOrder = customerViewModel::cancelOrder,
                                 onEmailReceipt = customerViewModel::emailOrderReceipt,
@@ -336,11 +368,7 @@ fun CustomerWorkspaceShell(
                             CustomerTab.WALLET -> CustomerWalletAndRankScreen(
                                 state = state,
                                 isDualVerified = session.isDualVerified,
-                                onRefresh = {
-                                    customerViewModel.refreshWallet(forceRefresh = true)
-                                    customerViewModel.refreshLeaderboard(selectedZoneId, forceRefresh = true)
-                                    customerViewModel.refreshReferrals(forceRefresh = true)
-                                },
+                                onRefresh = { customerViewModel.manualRefreshWallet(selectedZoneId) },
                                 onActivateChahPass = customerViewModel::startChahPassPurchase,
                                 onApplyReferralCode = customerViewModel::applyReferralCode,
                             )
@@ -392,6 +420,7 @@ fun CustomerWorkspaceShell(
                                 onSelectPickupSlot = customerViewModel::setPickupSlotMinutes,
                                 onToggleRedeemChahCoins = customerViewModel::setRedeemChahCoins,
                                 onPlaceOrder = customerViewModel::placeOrder,
+                                onRefreshMenu = { customerViewModel.manualRefreshVendorMenu(menuVendor.id) },
                             )
                         }
                     }
@@ -410,15 +439,11 @@ fun CustomerWorkspaceShell(
                         onRetry = {
                             when {
                                 state.activeVendor != null -> state.activeVendor?.let {
-                                    customerViewModel.openVendorMenu(it.id, state.orderMode)
+                                    customerViewModel.manualRefreshVendorMenu(it.id)
                                 }
-                                currentTab == CustomerTab.DISCOVER -> customerViewModel.refreshDiscovery(selectedZoneId, forceRefresh = true)
-                                currentTab == CustomerTab.TOKENS -> customerViewModel.refreshOrders(forceRefresh = true)
-                                currentTab == CustomerTab.WALLET -> {
-                                    customerViewModel.refreshWallet(forceRefresh = true)
-                                    customerViewModel.refreshLeaderboard(selectedZoneId, forceRefresh = true)
-                                    customerViewModel.refreshReferrals(forceRefresh = true)
-                                }
+                                currentTab == CustomerTab.DISCOVER -> customerViewModel.manualRefreshDiscovery()
+                                currentTab == CustomerTab.TOKENS -> customerViewModel.manualRefreshOrders()
+                                currentTab == CustomerTab.WALLET -> customerViewModel.manualRefreshWallet(selectedZoneId)
                                 else -> customerViewModel.refreshActiveTabOnReconnect(currentTab.name, selectedZoneId)
                             }
                         },

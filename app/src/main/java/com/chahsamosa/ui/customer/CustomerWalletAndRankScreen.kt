@@ -1,5 +1,6 @@
 package com.chahsamosa.ui.customer
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -29,10 +30,12 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -58,6 +61,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CustomerWalletAndRankScreen(
     state: CustomerUiState,
@@ -70,36 +74,50 @@ fun CustomerWalletAndRankScreen(
     val passActive = state.wallet.isChahPassActive
     val expiryLabel = if (passActive) dateFormatter.format(Date(state.wallet.chahPassExpiresAt)) else null
 
-    LazyColumn(
+    PullToRefreshBox(
+        isRefreshing = state.isPullRefreshingWallet,
+        onRefresh = onRefresh,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("ChahPass & Zone Ranks", style = MaterialTheme.typography.headlineMedium)
-                    Text(
-                        "1 ChahCoin = ${formatRupees(state.chahCoinValuePaise)} • Direct UPI rewards",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = "wallet_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = state.isPullRefreshingWallet) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Syncing ChahPass & Ranks",
+                        subtitle = "Fetching ChahCoins, referrals & leaderboards",
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                RotatingRefreshIconButton(
-                    isRefreshing = state.walletLoading,
-                    onClick = onRefresh,
-                    contentDescription = stringResource(R.string.cd_refresh),
-                    modifier = Modifier.testTag("wallet_refresh_button"),
-                )
             }
-        }
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("ChahPass & Zone Ranks", style = MaterialTheme.typography.headlineMedium)
+                        Text(
+                            "1 ChahCoin = ${formatRupees(state.chahCoinValuePaise)} • Direct UPI rewards",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    RotatingRefreshIconButton(
+                        isRefreshing = state.walletLoading || state.isPullRefreshingWallet,
+                        onClick = onRefresh,
+                        contentDescription = stringResource(R.string.cd_refresh),
+                        modifier = Modifier.testTag("wallet_refresh_button"),
+                    )
+                }
+            }
 
         if (state.walletError != null) {
             item { ProblemErrorCard(error = state.walletError, onRetry = onRefresh) }
@@ -419,6 +437,7 @@ fun CustomerWalletAndRankScreen(
                     }
                 }
             }
+        }
         }
         }
     }

@@ -1,7 +1,13 @@
 package com.chahsamosa.ui.vendor
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -39,6 +45,7 @@ import androidx.compose.material.icons.outlined.Storefront
 import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ConfirmationNumber
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
@@ -68,6 +75,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -87,6 +95,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -104,6 +113,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.chahsamosa.R
 import com.chahsamosa.domain.model.AppRole
@@ -113,6 +123,7 @@ import com.chahsamosa.domain.model.OrderToken
 import com.chahsamosa.domain.model.UserSessionProfile
 import com.chahsamosa.domain.model.VendorDashboardData
 import com.chahsamosa.domain.model.formatRupees
+import com.chahsamosa.notifications.ChahNotificationManager
 import com.chahsamosa.ui.common.AccountVerificationCard
 import com.chahsamosa.ui.common.ChahExpressiveScreenTransition
 import com.chahsamosa.ui.common.ChahFoodFirstLoadAnimation
@@ -159,15 +170,41 @@ fun VendorWorkspaceShell(
     onLogout: () -> Unit,
     onDeleteAccount: () -> Unit,
 ) {
+    val context = LocalContext.current
     var currentTab by rememberSaveable { mutableStateOf(VendorTab.QUEUE) }
     var soundboxEnabled by rememberSaveable { mutableStateOf(true) }
     var soundboxLanguage by rememberSaveable { mutableStateOf(SoundboxLanguage.HINDI) }
+    var notifPermissionRequested by rememberSaveable { mutableStateOf(false) }
     val state by vendorViewModel.uiState.collectAsStateWithLifecycle()
     val isOnline by vendorViewModel.isOnline.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val soundbox = rememberVendorSoundboxController()
 
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            ChahNotificationManager.fetchFcmTokenIfConfigured(context) { token ->
+                vendorViewModel.syncPushToken(token, session.activeWorkspace.wireValue)
+            }
+        }
+    }
+
     LaunchedEffect(session.userId) {
+        ChahNotificationManager.createChannels(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted && !notifPermissionRequested) {
+                notifPermissionRequested = true
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        ChahNotificationManager.fetchFcmTokenIfConfigured(context) { token ->
+            vendorViewModel.syncPushToken(token, session.activeWorkspace.wireValue)
+        }
         vendorViewModel.refreshDashboard(forceRefresh = false, userId = session.userId)
     }
 
@@ -317,8 +354,11 @@ fun VendorWorkspaceShell(
                                 )
                             }
                             RotatingRefreshIconButton(
-                                isRefreshing = state.isLoading,
-                                onClick = { vendorViewModel.refreshDashboard(forceRefresh = true) },
+                                isRefreshing = state.isLoading || state.isPullRefreshing,
+                                onClick = {
+                                    if (state.dashboard == null) vendorViewModel.refreshDashboard(forceRefresh = true)
+                                    else vendorViewModel.manualRefresh(currentTab.name)
+                                },
                                 contentDescription = stringResource(R.string.cd_refresh),
                             )
                         }
@@ -328,7 +368,10 @@ fun VendorWorkspaceShell(
                         isOnline = isOnline,
                         isSyncing = state.isReconnectingSync,
                         hasCachedData = state.dashboard != null,
-                        onRetry = { vendorViewModel.refreshDashboard(forceRefresh = true) },
+                        onRetry = {
+                            if (state.dashboard == null) vendorViewModel.refreshDashboard(forceRefresh = true)
+                            else vendorViewModel.manualRefresh(currentTab.name)
+                        },
                     )
 
                     if (!session.isDualVerified && state.dashboard != null) {
@@ -342,7 +385,13 @@ fun VendorWorkspaceShell(
 
                     if (state.error != null && state.error?.code != "VENDOR_PROFILE_NOT_FOUND") {
                         Box(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                            ProblemErrorCard(error = state.error!!, onRetry = { vendorViewModel.refreshDashboard(forceRefresh = true) })
+                            ProblemErrorCard(
+                                error = state.error!!,
+                                onRetry = {
+                                    if (state.dashboard == null) vendorViewModel.refreshDashboard(forceRefresh = true)
+                                    else vendorViewModel.manualRefresh(currentTab.name)
+                                },
+                            )
                         }
                     }
 
@@ -445,9 +494,11 @@ fun VendorWorkspaceShell(
                                 VendorTab.QUEUE -> VendorQueueTab(
                                     dashboard = dashboard,
                                     isMutating = state.isMutating,
+                                    isPullRefreshing = state.isPullRefreshing,
                                     soundboxEnabled = soundboxEnabled,
                                     soundboxLanguage = soundboxLanguage,
-                                    onToggleAcceptingOrders = vendorViewModel::toggleAcceptingOrders,
+                                    onManualRefresh = { vendorViewModel.manualRefresh(VendorTab.QUEUE.name) },
+                                    onPauseCounterOrders = vendorViewModel::pauseCounterOrders,
                                     onUpdatePreferences = vendorViewModel::updatePreferences,
                                     onSelectSoundboxLanguage = { soundboxLanguage = it },
                                     onTestSoundbox = {
@@ -464,10 +515,13 @@ fun VendorWorkspaceShell(
                                 VendorTab.BATCH -> VendorBatchAndStockTab(
                                     dashboard = dashboard,
                                     isMutating = state.isMutating,
+                                    isPullRefreshing = state.isPullRefreshing,
+                                    onManualRefresh = { vendorViewModel.manualRefresh(VendorTab.BATCH.name) },
                                     onUpdateStock = { itemId, delta, setQty, isAutoStock ->
                                         vendorViewModel.updateStock(itemId, delta = delta, setQty = setQty, isAutoStock = isAutoStock)
                                     },
                                     onAnnounceBatch = vendorViewModel::announceFreshBatch,
+                                    onCloseFreshBatch = vendorViewModel::closeFreshBatchAlert,
                                     onDailyToggleMenu = vendorViewModel::dailyToggleMenu,
                                     onAddMenuItem = { name, cat, desc, priceRs, qty, defaultQty, isCombo, savingsRs, isAuto ->
                                         vendorViewModel.addMenuItem(name, cat, desc, priceRs, qty, isCombo, savingsRs, defaultQty, true, isAuto)
@@ -480,6 +534,8 @@ fun VendorWorkspaceShell(
                                 VendorTab.SETTLEMENTS -> VendorSettlementTab(
                                     dashboard = dashboard,
                                     state = state,
+                                    isPullRefreshing = state.isPullRefreshing,
+                                    onManualRefresh = { vendorViewModel.manualRefresh(VendorTab.SETTLEMENTS.name) },
                                     onOpenKyc = { currentTab = VendorTab.HUB },
                                     onSelectHistoryDate = { date -> vendorViewModel.loadHistory(date = date, forceRefresh = true) },
                                     onRefreshHistory = { vendorViewModel.loadHistory(date = state.historyData?.selectedDate, forceRefresh = true) },
@@ -490,6 +546,8 @@ fun VendorWorkspaceShell(
                                     zones = zones,
                                     state = state,
                                     dashboard = dashboard,
+                                    isPullRefreshing = state.isPullRefreshing,
+                                    onManualRefresh = { vendorViewModel.manualRefresh(VendorTab.HUB.name) },
                                     configuredBaseUrl = vendorViewModel.configuredBaseUrl,
                                     soundboxEnabled = soundboxEnabled,
                                     soundboxLanguage = soundboxLanguage,
@@ -529,13 +587,16 @@ fun VendorWorkspaceShell(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VendorQueueTab(
     dashboard: VendorDashboardData,
     isMutating: Boolean,
+    isPullRefreshing: Boolean,
     soundboxEnabled: Boolean,
     soundboxLanguage: SoundboxLanguage,
-    onToggleAcceptingOrders: (Boolean) -> Unit,
+    onManualRefresh: () -> Unit,
+    onPauseCounterOrders: (paused: Boolean) -> Unit,
     onUpdatePreferences: (acceptsPreorders: Boolean?, isPureVeg: Boolean?) -> Unit,
     onSelectSoundboxLanguage: (SoundboxLanguage) -> Unit,
     onTestSoundbox: () -> Unit,
@@ -547,109 +608,150 @@ private fun VendorQueueTab(
     var enteredToken by remember { mutableStateOf("") }
     val vendor = dashboard.vendor
     val isOpen = vendor.isOpen
+    val isPausedByMenu = isOpen && dashboard.menuItems.isNotEmpty() && dashboard.menuItems.none { it.isAvailableToday }
+    val isAcceptingLive = isOpen && !isPausedByMenu
     val lowStockItems = remember(dashboard.menuItems) {
         dashboard.menuItems.filter { it.isAvailableToday && !it.isAutoStock && it.stockQty <= 3 }
     }
 
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+    PullToRefreshBox(
+        isRefreshing = isPullRefreshing,
+        onRefresh = onManualRefresh,
+        modifier = Modifier.fillMaxSize(),
     ) {
-        // Mandatory Pure Veg Selection Banner (if not yet set on existing tapri)
-        if (vendor.isPureVeg == null) {
-            item {
-                Card(
-                    modifier = Modifier.fillMaxWidth().testTag("vendor_mandatory_pure_veg_card"),
-                    shape = MaterialTheme.shapes.large,
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                    border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
-                ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Action Required: Is your counter Pure Veg?",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                        Text(
-                            text = "Choose Yes or No before accepting orders. Pure Veg counters display a green Pure Veg badge to customers.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { onUpdatePreferences(null, true) },
-                                enabled = !isMutating,
-                                modifier = Modifier.weight(1f).height(44.dp).testTag("vendor_queue_pure_veg_yes"),
-                            ) { Text("Pure Veg (Yes)", maxLines = 1, softWrap = false) }
-                            OutlinedButton(
-                                onClick = { onUpdatePreferences(null, false) },
-                                enabled = !isMutating,
-                                modifier = Modifier.weight(1f).height(44.dp).testTag("vendor_queue_pure_veg_no"),
-                            ) { Text("No (Veg + Non-Veg)", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 1-Tap Accepting Orders / Closed Switch
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth().testTag("vendor_accepting_orders_card"),
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(
-                    containerColor = if (isOpen) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.errorContainer,
-                ),
-                border = BorderStroke(
-                    width = 1.2.dp,
-                    color = if (isOpen) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f) else MaterialTheme.colorScheme.error.copy(alpha = 0.55f),
-                ),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f).padding(end = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = if (isOpen) Icons.Rounded.PowerSettingsNew else Icons.Rounded.PauseCircle,
-                            contentDescription = null,
-                            tint = if (isOpen) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
-                        )
-                        Column {
-                            Text(
-                                text = if (isOpen) "Accepting Orders (OPEN)" else "Counter CLOSED",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                color = if (isOpen) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onErrorContainer,
-                            )
-                            Text(
-                                text = if (isOpen) "Customers can order live from Discover & QR" else "Customers see Closed — buttons are disabled",
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                color = if (isOpen) MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
-                            )
-                        }
-                    }
-                    Switch(
-                        checked = isOpen,
-                        onCheckedChange = onToggleAcceptingOrders,
-                        enabled = !isMutating,
-                        modifier = Modifier.testTag("vendor_queue_open_switch"),
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "vendor_queue_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = isPullRefreshing) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Refreshing Live Counter",
+                        subtitle = "Fetching latest orders & stock from server",
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
-        }
+
+            // Mandatory Pure Veg Selection Banner (if not yet set on existing tapri)
+            if (vendor.isPureVeg == null) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth().testTag("vendor_mandatory_pure_veg_card"),
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Action Required: Is your counter Pure Veg?",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Text(
+                                text = "Choose Yes or No before accepting orders. Pure Veg counters display a green Pure Veg badge to customers.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { onUpdatePreferences(null, true) },
+                                    enabled = !isMutating,
+                                    modifier = Modifier.weight(1f).height(44.dp).testTag("vendor_queue_pure_veg_yes"),
+                                ) { Text("Pure Veg (Yes)", maxLines = 1, softWrap = false) }
+                                OutlinedButton(
+                                    onClick = { onUpdatePreferences(null, false) },
+                                    enabled = !isMutating,
+                                    modifier = Modifier.weight(1f).height(44.dp).testTag("vendor_queue_pure_veg_no"),
+                                ) { Text("No (Veg + Non-Veg)", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1-Tap Pause Counter Orders Switch (shows Not Available on Discover; Batch Close All shows Closed)
+            item {
+                val cardBg = when {
+                    !isOpen -> MaterialTheme.colorScheme.errorContainer
+                    isPausedByMenu -> MaterialTheme.colorScheme.secondaryContainer
+                    else -> MaterialTheme.colorScheme.tertiaryContainer
+                }
+                val cardBorder = when {
+                    !isOpen -> MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+                    isPausedByMenu -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
+                    else -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)
+                }
+                val cardTextColor = when {
+                    !isOpen -> MaterialTheme.colorScheme.onErrorContainer
+                    isPausedByMenu -> MaterialTheme.colorScheme.onSecondaryContainer
+                    else -> MaterialTheme.colorScheme.onTertiaryContainer
+                }
+                val iconTint = when {
+                    !isOpen -> MaterialTheme.colorScheme.error
+                    isPausedByMenu -> MaterialTheme.colorScheme.secondary
+                    else -> MaterialTheme.colorScheme.tertiary
+                }
+                Card(
+                    modifier = Modifier.fillMaxWidth().testTag("vendor_accepting_orders_card"),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = cardBg),
+                    border = BorderStroke(width = 1.2.dp, color = cardBorder),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f).padding(end = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (isAcceptingLive) Icons.Rounded.PowerSettingsNew else Icons.Rounded.PauseCircle,
+                                contentDescription = null,
+                                tint = iconTint,
+                            )
+                            Column {
+                                Text(
+                                    text = when {
+                                        !isOpen -> "Counter CLOSED (Batch)"
+                                        isPausedByMenu -> "Orders Paused (Not Available)"
+                                        else -> "Accepting Orders (LIVE)"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = cardTextColor,
+                                )
+                                Text(
+                                    text = when {
+                                        !isOpen -> "Tap Open All Today in Batch tab to reopen"
+                                        isPausedByMenu -> "Customers see Not Available — tap switch to resume"
+                                        else -> "Customers can order live from Discover & QR"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = cardTextColor.copy(alpha = 0.85f),
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = isAcceptingLive,
+                            onCheckedChange = { checked -> onPauseCounterOrders(!checked) },
+                            enabled = !isMutating && isOpen,
+                            modifier = Modifier.testTag("vendor_queue_open_switch"),
+                        )
+                    }
+                }
+            }
 
         // Order Preference Toggle: Both (Walk-In + Pre-Order) OR Walk-In Only (never Pre-Order Only)
         item {
@@ -806,7 +908,7 @@ private fun VendorQueueTab(
                                 )
                                 Text("Order #${order.tokenCode}", style = TokenDisplayStyle, color = ctaColor, maxLines = 1, softWrap = false)
                                 Text(
-                                    "${order.customerName.ifBlank { "Customer" }} • PAID ${formatRupees(order.paidPaise)}",
+                                    "${order.customerName.ifBlank { "Customer" }} • Order ${formatRupees(order.grossPaise)}",
                                     style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -887,6 +989,7 @@ private fun VendorQueueTab(
                 }
             }
         }
+        }
     }
 
     verifyServeOrder?.let { target ->
@@ -919,12 +1022,16 @@ private fun VendorQueueTab(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VendorBatchAndStockTab(
     dashboard: VendorDashboardData,
     isMutating: Boolean,
+    isPullRefreshing: Boolean,
+    onManualRefresh: () -> Unit,
     onUpdateStock: (itemId: String, delta: Int?, setQty: Int?, isAutoStock: Boolean?) -> Unit,
     onAnnounceBatch: (itemName: String, qty: Int) -> Unit,
+    onCloseFreshBatch: (alertId: String) -> Unit,
     onDailyToggleMenu: (mode: String, itemId: String?, isAvailableToday: Boolean?, resetStockToDefault: Boolean) -> Unit,
     onAddMenuItem: (name: String, category: String, description: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean, comboSavingsRupees: Int, isAutoStock: Boolean) -> Unit,
     onUpdateMenuItem: (itemId: String, name: String, category: String, description: String, priceRupees: Int, stockQty: Int, defaultDailyQty: Int, isCombo: Boolean, comboSavingsRupees: Int, isAutoStock: Boolean) -> Unit,
@@ -938,96 +1045,182 @@ private fun VendorBatchAndStockTab(
     val openTodayCount = dashboard.menuItems.count { it.isAvailableToday }
     val totalSavedCount = dashboard.menuItems.size
 
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+    PullToRefreshBox(
+        isRefreshing = isPullRefreshing,
+        onRefresh = onManualRefresh,
+        modifier = Modifier.fillMaxSize(),
     ) {
-        // Daily Master Menu Quick Selector Card
-        if (totalSavedCount > 0) {
-            item {
-                Card(
-                    modifier = Modifier.fillMaxWidth().testTag("vendor_daily_master_menu_card"),
-                    shape = MaterialTheme.shapes.large,
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
-                ) {
-                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Daily Master Menu", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Text(
-                                    "$openTodayCount of $totalSavedCount saved items open today",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Button(
-                                onClick = { onDailyToggleMenu("OPEN_ALL", null, true, true) },
-                                enabled = !isMutating,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier.weight(1f).height(48.dp).testTag("vendor_open_all_today_button"),
-                            ) {
-                                Icon(Icons.Rounded.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Open All Today", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
-                            }
-                            OutlinedButton(
-                                onClick = { onDailyToggleMenu("CLOSE_ALL", null, false, false) },
-                                enabled = !isMutating && openTodayCount > 0,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier.weight(1f).height(48.dp).testTag("vendor_close_all_today_button"),
-                            ) {
-                                Text("Close All", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-            ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Rounded.Whatshot, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("1-Tap Fresh Batch Blast", style = MaterialTheme.typography.titleMedium)
-                    }
-                    Text(
-                        "Alert nearby Delhi NCR customers when a fresh hot batch is ready at your counter.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    OutlinedTextField(
-                        value = batchItemName,
-                        onValueChange = { batchItemName = it },
-                        label = { Text("Fresh Batch Item Name") },
-                        singleLine = true,
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = "vendor_batch_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = isPullRefreshing) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Syncing Batch & Stock",
+                        subtitle = "Fetching fresh stock & active alerts",
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Button(
-                        onClick = { onAnnounceBatch(batchItemName, 25) },
-                        enabled = !isMutating && batchItemName.isNotBlank(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
-                        modifier = Modifier.fillMaxWidth().height(52.dp).testTag("vendor_fresh_batch_button"),
+                }
+            }
+
+            // Daily Master Menu Quick Selector Card
+            if (totalSavedCount > 0) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth().testTag("vendor_daily_master_menu_card"),
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
                     ) {
-                        Icon(Icons.Rounded.LocalFireDepartment, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Announce 25 Hot Pieces", maxLines = 1, softWrap = false)
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Daily Master Menu", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "$openTodayCount of $totalSavedCount saved items open today",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Button(
+                                    onClick = { onDailyToggleMenu("OPEN_ALL", null, true, true) },
+                                    enabled = !isMutating,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp).testTag("vendor_open_all_today_button"),
+                                ) {
+                                    Icon(Icons.Rounded.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Open All Today", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                                }
+                                OutlinedButton(
+                                    onClick = { onDailyToggleMenu("CLOSE_ALL", null, false, false) },
+                                    enabled = !isMutating && (dashboard.vendor.isOpen || openTodayCount > 0),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(48.dp).testTag("vendor_close_all_today_button"),
+                                ) {
+                                    Text("Close All", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
+
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                ) {
+                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Rounded.Whatshot, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text("1-Tap Fresh Batch Blast", style = MaterialTheme.typography.titleMedium)
+                        }
+                        Text(
+                            "Alert nearby Delhi NCR customers when a fresh hot batch is ready at your counter.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        OutlinedTextField(
+                            value = batchItemName,
+                            onValueChange = { batchItemName = it },
+                            label = { Text("Fresh Batch Item Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            onClick = { onAnnounceBatch(batchItemName, 25) },
+                            enabled = !isMutating && batchItemName.isNotBlank(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                            modifier = Modifier.fillMaxWidth().height(52.dp).testTag("vendor_fresh_batch_button"),
+                        ) {
+                            Icon(Icons.Rounded.LocalFireDepartment, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Announce 25 Hot Pieces", maxLines = 1, softWrap = false)
+                        }
+
+                        if (dashboard.activeFreshBatches.isNotEmpty()) {
+                            HorizontalDivider(modifier = Modifier.padding(top = 4.dp))
+                            Text(
+                                text = "Live Customer Alerts (${dashboard.activeFreshBatches.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            dashboard.activeFreshBatches.forEach { alert ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                text = "${alert.batchQty} pcs • ${alert.itemName}",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = alert.message,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = { onCloseFreshBatch(alert.id) },
+                                            enabled = !isMutating,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("close_fresh_batch_${alert.id}"),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                text = stringResource(R.string.vendor_close_fresh_batch_alert),
+                                                color = MaterialTheme.colorScheme.error,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
         item {
             Row(
@@ -1203,6 +1396,7 @@ private fun VendorBatchAndStockTab(
                 }
             }
         }
+        }
     }
 
     if (showAddDialog) {
@@ -1247,10 +1441,13 @@ private fun VendorBatchAndStockTab(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VendorSettlementTab(
     dashboard: VendorDashboardData,
     state: VendorUiState,
+    isPullRefreshing: Boolean,
+    onManualRefresh: () -> Unit,
     onOpenKyc: () -> Unit,
     onSelectHistoryDate: (String) -> Unit,
     onRefreshHistory: () -> Unit,
@@ -1265,11 +1462,26 @@ private fun VendorSettlementTab(
     val s = dashboard.todaySettlement
     val kycVerified = dashboard.kyc.isVerified
 
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+    PullToRefreshBox(
+        isRefreshing = isPullRefreshing,
+        onRefresh = onManualRefresh,
+        modifier = Modifier.fillMaxSize(),
     ) {
-        // Pending e-KYC Payout Hold Banner (earnings are shown transparently while held!)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = "vendor_settlements_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = isPullRefreshing) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Syncing EOD & Earnings",
+                        subtitle = "Fetching latest settlement & payout batches",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            // Pending e-KYC Payout Hold Banner (earnings are shown transparently while held!)
         if (!kycVerified) {
             item {
                 Card(
@@ -1430,9 +1642,11 @@ private fun VendorSettlementTab(
                 onRefresh = onRefreshHistory,
             )
         }
+        }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun VendorGrowthHubTab(
     session: UserSessionProfile,
@@ -1440,6 +1654,8 @@ private fun VendorGrowthHubTab(
     zones: List<MicroZone>,
     state: VendorUiState,
     dashboard: VendorDashboardData,
+    isPullRefreshing: Boolean,
+    onManualRefresh: () -> Unit,
     configuredBaseUrl: String,
     soundboxEnabled: Boolean,
     soundboxLanguage: SoundboxLanguage,
@@ -1477,11 +1693,26 @@ private fun VendorGrowthHubTab(
         label = "kulhad_high_value_progress",
     )
 
-    LazyColumn(
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+    PullToRefreshBox(
+        isRefreshing = isPullRefreshing,
+        onRefresh = onManualRefresh,
+        modifier = Modifier.fillMaxSize(),
     ) {
-        // 1. Account Identity + Dual Verification (expanded only when verification is pending)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item(key = "vendor_hub_pull_food_anim") {
+                androidx.compose.animation.AnimatedVisibility(visible = isPullRefreshing) {
+                    ChahFoodFirstLoadAnimation(
+                        title = "Refreshing Tapri Hub",
+                        subtitle = "Syncing KYC, referrals & income summary",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            // 1. Account Identity + Dual Verification (expanded only when verification is pending)
         item(key = "hub_section_verification") {
             CollapsibleSectionCard(
                 title = "Account Verification",
@@ -1827,6 +2058,7 @@ private fun VendorGrowthHubTab(
                 Spacer(Modifier.width(8.dp))
                 Text("Sign Out", maxLines = 1, softWrap = false)
             }
+        }
         }
     }
 

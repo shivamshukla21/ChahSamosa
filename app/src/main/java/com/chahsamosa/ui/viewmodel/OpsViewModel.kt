@@ -39,6 +39,7 @@ data class OpsUiState(
     val bannerMessage: String? = null,
     val error: ApiResult.Error? = null,
     val isReconnectingSync: Boolean = false,
+    val isPullRefreshing: Boolean = false,
 ) {
     val activeTrigger: PipelineTrigger?
         get() = triggers.firstOrNull { it.triggerCode == selectedTriggerCode }
@@ -66,6 +67,34 @@ class OpsViewModel(
     private var eodFetchedAtMs: Long = 0L
     private var rulesFetchedAtMs: Long = 0L
     private var tracesFetchedAtMs: Long = 0L
+    private var lastManualRefreshMs: Long = 0L
+
+    fun manualRefreshTab(tabName: String) {
+        if (!repository.isOnlineNow()) {
+            AppToastBus.showError("No internet connection — showing saved console.")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastManualRefreshMs
+        if (lastManualRefreshMs > 0L && elapsed < MANUAL_REFRESH_COOLDOWN_MS) {
+            val remSec = ((MANUAL_REFRESH_COOLDOWN_MS - elapsed + 999L) / 1000L).coerceAtLeast(1L)
+            AppToastBus.showSuccess("Synced recently — next manual refresh in ${remSec}s")
+            return
+        }
+        lastManualRefreshMs = now
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPullRefreshing = true) }
+            val startMs = System.currentTimeMillis()
+            try {
+                refreshTab(tabName = tabName, forceRefresh = true)
+                tabJob?.join()
+                val spent = System.currentTimeMillis() - startMs
+                if (spent < 450L) delay(450L - spent)
+            } finally {
+                _uiState.update { it.copy(isPullRefreshing = false) }
+            }
+        }
+    }
 
     fun bindAndLoadTab(tabName: String, userId: String) {
         viewModelScope.launch {
@@ -300,6 +329,7 @@ class OpsViewModel(
         eodFetchedAtMs = 0L
         rulesFetchedAtMs = 0L
         tracesFetchedAtMs = 0L
+        lastManualRefreshMs = 0L
         _uiState.value = OpsUiState()
     }
 
@@ -536,6 +566,7 @@ class OpsViewModel(
 
     companion object {
         private const val OPS_TTL_MS = 45_000L
+        private const val MANUAL_REFRESH_COOLDOWN_MS = 60_000L
     }
 
     class Factory(private val repository: ChahSamosaRepository) : ViewModelProvider.Factory {

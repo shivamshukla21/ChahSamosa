@@ -122,6 +122,9 @@ data class CustomerUiState(
     val chatError: ApiResult.Error? = null,
     // Reconnect Sync & Celebratory Discount Overlay
     val isReconnectingSync: Boolean = false,
+    val isPullRefreshingDiscovery: Boolean = false,
+    val isPullRefreshingOrders: Boolean = false,
+    val isPullRefreshingWallet: Boolean = false,
     val discountCelebration: DiscountCelebrationData? = null,
 ) {
     val cartSubtotalPaise: Int get() = cart.values.sumOf { it.lineTotalPaise }
@@ -213,6 +216,10 @@ class CustomerViewModel(
 
     private var currentZoneId: String = "zone_delhi"
     private var currentUserId: String = ""
+    private var lastManualDiscoveryRefreshMs: Long = 0L
+    private var lastManualOrdersRefreshMs: Long = 0L
+    private var lastManualWalletRefreshMs: Long = 0L
+    private var lastManualMenuRefreshMs: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -232,8 +239,17 @@ class CustomerViewModel(
                     "FRESH_BATCH_ALERT" -> {
                         if (!event.message.isNullOrBlank()) {
                             _uiState.update { it.copy(liveWebSocketBanner = event.message) }
-                            refreshDiscovery(currentZoneId, forceRefresh = true)
+                            refreshDiscovery(currentZoneId, forceRefresh = true, serverBypassCache = true)
                         }
+                    }
+                    "FRESH_BATCH_CLOSED" -> {
+                        val closedId = event.alertId
+                        if (!closedId.isNullOrBlank()) {
+                            _uiState.update { state ->
+                                state.copy(freshBatches = state.freshBatches.filterNot { it.id == closedId })
+                            }
+                        }
+                        refreshDiscovery(currentZoneId, forceRefresh = true, serverBypassCache = true)
                     }
                 }
             }
@@ -396,6 +412,10 @@ class CustomerViewModel(
         leaderboardFetchedAtMs = 0L
         referralsFetchedUserId = ""
         referralsFetchedAtMs = 0L
+        lastManualDiscoveryRefreshMs = 0L
+        lastManualOrdersRefreshMs = 0L
+        lastManualWalletRefreshMs = 0L
+        lastManualMenuRefreshMs = 0L
         menuCache.clear()
         _uiState.value = CustomerUiState()
     }
@@ -477,10 +497,116 @@ class CustomerViewModel(
         AppToastBus.showSuccess("Sorted nearby tapris closest to your location!")
     }
 
+    fun manualRefreshDiscovery() {
+        if (!repository.isOnlineNow()) {
+            AppToastBus.showError("No internet connection — showing saved tapris.")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastManualDiscoveryRefreshMs
+        if (lastManualDiscoveryRefreshMs > 0L && elapsed < MANUAL_REFRESH_COOLDOWN_MS) {
+            val remSec = ((MANUAL_REFRESH_COOLDOWN_MS - elapsed + 999L) / 1000L).coerceAtLeast(1L)
+            AppToastBus.showSuccess("Synced recently — next manual refresh in ${remSec}s")
+            return
+        }
+        lastManualDiscoveryRefreshMs = now
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPullRefreshingDiscovery = true) }
+            val startMs = System.currentTimeMillis()
+            try {
+                refreshDiscovery(
+                    zoneId = currentZoneId,
+                    pincode = _uiState.value.selectedPincode,
+                    forceRefresh = true,
+                    serverBypassCache = true,
+                )
+                discoveryJob?.join()
+                val spent = System.currentTimeMillis() - startMs
+                if (spent < 450L) delay(450L - spent)
+            } finally {
+                _uiState.update { it.copy(isPullRefreshingDiscovery = false) }
+            }
+        }
+    }
+
+    fun manualRefreshOrders() {
+        if (!repository.isOnlineNow()) {
+            AppToastBus.showError("No internet connection — showing saved orders.")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastManualOrdersRefreshMs
+        if (lastManualOrdersRefreshMs > 0L && elapsed < MANUAL_REFRESH_COOLDOWN_MS) {
+            val remSec = ((MANUAL_REFRESH_COOLDOWN_MS - elapsed + 999L) / 1000L).coerceAtLeast(1L)
+            AppToastBus.showSuccess("Synced recently — next manual refresh in ${remSec}s")
+            return
+        }
+        lastManualOrdersRefreshMs = now
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPullRefreshingOrders = true) }
+            val startMs = System.currentTimeMillis()
+            try {
+                refreshOrders(forceRefresh = true)
+                ordersJob?.join()
+                val spent = System.currentTimeMillis() - startMs
+                if (spent < 450L) delay(450L - spent)
+            } finally {
+                _uiState.update { it.copy(isPullRefreshingOrders = false) }
+            }
+        }
+    }
+
+    fun manualRefreshWallet(zoneId: String = currentZoneId) {
+        if (!repository.isOnlineNow()) {
+            AppToastBus.showError("No internet connection — showing saved ChahPass.")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastManualWalletRefreshMs
+        if (lastManualWalletRefreshMs > 0L && elapsed < MANUAL_REFRESH_COOLDOWN_MS) {
+            val remSec = ((MANUAL_REFRESH_COOLDOWN_MS - elapsed + 999L) / 1000L).coerceAtLeast(1L)
+            AppToastBus.showSuccess("Synced recently — next manual refresh in ${remSec}s")
+            return
+        }
+        lastManualWalletRefreshMs = now
+        viewModelScope.launch {
+            _uiState.update { it.copy(isPullRefreshingWallet = true) }
+            val startMs = System.currentTimeMillis()
+            try {
+                refreshWallet(forceRefresh = true)
+                refreshLeaderboard(zoneId, forceRefresh = true, serverBypassCache = true)
+                refreshReferrals(forceRefresh = true)
+                walletJob?.join()
+                leaderboardJob?.join()
+                val spent = System.currentTimeMillis() - startMs
+                if (spent < 450L) delay(450L - spent)
+            } finally {
+                _uiState.update { it.copy(isPullRefreshingWallet = false) }
+            }
+        }
+    }
+
+    fun manualRefreshVendorMenu(vendorId: String) {
+        if (!repository.isOnlineNow()) {
+            AppToastBus.showError("No internet connection — showing saved menu.")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastManualMenuRefreshMs
+        if (lastManualMenuRefreshMs > 0L && elapsed < MANUAL_REFRESH_COOLDOWN_MS) {
+            val remSec = ((MANUAL_REFRESH_COOLDOWN_MS - elapsed + 999L) / 1000L).coerceAtLeast(1L)
+            AppToastBus.showSuccess("Synced recently — next manual refresh in ${remSec}s")
+            return
+        }
+        lastManualMenuRefreshMs = now
+        openVendorMenu(vendorId, _uiState.value.orderMode, forceRefresh = true, serverBypassCache = true)
+    }
+
     fun refreshDiscovery(
         zoneId: String = currentZoneId,
         pincode: String? = _uiState.value.selectedPincode,
         forceRefresh: Boolean = true,
+        serverBypassCache: Boolean = false,
     ) {
         val cacheKey = "$zoneId:${pincode.orEmpty()}"
         val now = System.currentTimeMillis()
@@ -513,7 +639,7 @@ class CustomerViewModel(
         discoveryJob?.cancel()
         discoveryJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingDiscovery = true, discoveryError = null) }
-            when (val res = repository.fetchZoneVendors(zoneId, pincode)) {
+            when (val res = repository.fetchZoneVendors(zoneId, pincode, forceFresh = serverBypassCache)) {
                 is ApiResult.Success -> {
                     discoveryFetchedKey = cacheKey
                     discoveryFetchedAtMs = System.currentTimeMillis()
@@ -548,7 +674,12 @@ class CustomerViewModel(
         }
     }
 
-    fun openVendorMenu(vendorId: String, mode: String = "PREORDER", forceRefresh: Boolean = false) {
+    fun openVendorMenu(
+        vendorId: String,
+        mode: String = "PREORDER",
+        forceRefresh: Boolean = false,
+        serverBypassCache: Boolean = false,
+    ) {
         if (repository.isOnlineNow()) {
             viewModelScope.launch {
                 repository.recordEngagement(vendorId, if (mode == "WALKIN_QR") "QR_SCAN" else "MENU_VIEW", 40)
@@ -618,7 +749,7 @@ class CustomerViewModel(
                     cart = if (shouldClearCart) emptyMap() else state.cart,
                 )
             }
-            when (val res = repository.fetchVendorMenu(vendorId)) {
+            when (val res = repository.fetchVendorMenu(vendorId, forceFresh = forceRefresh || serverBypassCache)) {
                 is ApiResult.Success -> {
                     menuCache[vendorId] = System.currentTimeMillis() to res.data
                     val resolvedMode = if (mode == "PREORDER" && !res.data.first.acceptsPreorders) "WALKIN_QR" else mode
@@ -1185,22 +1316,42 @@ class CustomerViewModel(
                             refreshDiscovery(currentZoneId, forceRefresh = true)
                         }
                         is ApiResult.Error -> {
-                            if (res.code == "DUPLICATE_PAYMENT_PROOF") {
-                                repository.clearPendingPaymentRecoveryJson()
-                                _uiState.update {
-                                    it.copy(
-                                        checkoutLoading = false,
-                                        cart = emptyMap(),
-                                        redeemChahCoins = false,
-                                        activeVendor = null,
-                                    )
+                            when (res.code) {
+                                "DUPLICATE_PAYMENT_PROOF" -> {
+                                    repository.clearPendingPaymentRecoveryJson()
+                                    _uiState.update {
+                                        it.copy(
+                                            checkoutLoading = false,
+                                            cart = emptyMap(),
+                                            redeemChahCoins = false,
+                                            activeVendor = null,
+                                        )
+                                    }
+                                    AppToastBus.showSuccess("Order confirmed! Loading your live pickup token.")
+                                    refreshOrders(forceRefresh = true)
+                                    refreshWallet(forceRefresh = true)
                                 }
-                                AppToastBus.showSuccess("Order confirmed! Loading your live pickup token.")
-                                refreshOrders(forceRefresh = true)
-                                refreshWallet(forceRefresh = true)
-                            } else {
-                                AppToastBus.showError(res.detail)
-                                _uiState.update { it.copy(checkoutLoading = false, checkoutError = null) }
+                                "STOCK_FAILED_AUTO_REFUNDED" -> {
+                                    repository.clearPendingPaymentRecoveryJson()
+                                    menuCache.remove(vendorId)
+                                    _uiState.update {
+                                        it.copy(
+                                            checkoutLoading = false,
+                                            cart = emptyMap(),
+                                            redeemChahCoins = false,
+                                            activeVendor = null,
+                                            checkoutError = null,
+                                        )
+                                    }
+                                    AppToastBus.showError(res.detail)
+                                    refreshOrders(forceRefresh = true)
+                                    refreshWallet(forceRefresh = true)
+                                    refreshDiscovery(currentZoneId, forceRefresh = true, serverBypassCache = true)
+                                }
+                                else -> {
+                                    AppToastBus.showError(res.detail)
+                                    _uiState.update { it.copy(checkoutLoading = false, checkoutError = null) }
+                                }
                             }
                         }
                     }
@@ -1368,7 +1519,11 @@ class CustomerViewModel(
         }
     }
 
-    fun refreshLeaderboard(zoneId: String = currentZoneId, forceRefresh: Boolean = true) {
+    fun refreshLeaderboard(
+        zoneId: String = currentZoneId,
+        forceRefresh: Boolean = true,
+        serverBypassCache: Boolean = false,
+    ) {
         val now = System.currentTimeMillis()
         if (
             !forceRefresh &&
@@ -1381,7 +1536,7 @@ class CustomerViewModel(
         if (leaderboardJob?.isActive == true && !forceRefresh) return
         leaderboardJob?.cancel()
         leaderboardJob = viewModelScope.launch {
-            when (val res = repository.fetchLeaderboard(zoneId)) {
+            when (val res = repository.fetchLeaderboard(zoneId, forceFresh = serverBypassCache)) {
                 is ApiResult.Success -> {
                     leaderboardFetchedZoneId = zoneId
                     leaderboardFetchedAtMs = System.currentTimeMillis()
@@ -1452,12 +1607,20 @@ class CustomerViewModel(
         _uiState.update { it.copy(liveWebSocketBanner = null, walletActionMessage = null) }
     }
 
+    fun syncPushToken(fcmToken: String, role: String = "CUSTOMER") {
+        if (fcmToken.isBlank()) return
+        viewModelScope.launch {
+            repository.registerDevicePushToken(fcmToken, role)
+        }
+    }
+
     companion object {
         private const val DISCOVERY_TTL_MS = 120_000L
         private const val ORDERS_TTL_MS = 120_000L
         private const val WALLET_TTL_MS = 120_000L
         private const val LEADERBOARD_TTL_MS = 180_000L
         private const val MENU_TTL_MS = 120_000L
+        private const val MANUAL_REFRESH_COOLDOWN_MS = 60_000L
     }
 
     class Factory(private val repository: ChahSamosaRepository) : ViewModelProvider.Factory {
