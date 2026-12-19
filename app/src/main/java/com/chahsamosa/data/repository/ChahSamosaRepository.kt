@@ -1819,23 +1819,24 @@ class ChahSamosaRepository(
         value: T,
         clazz: Class<T>,
     ) {
+        val versionedKey = "v2:$cacheKey"
         runCatching {
             val json = moshi.adapter(clazz).toJson(value)
             cacheDao.upsertSnapshot(
                 CachedSnapshotEntity(
-                    cacheKey = cacheKey,
+                    cacheKey = versionedKey,
                     userId = userId,
                     jsonPayload = json,
                     updatedAt = System.currentTimeMillis(),
                 ),
             )
         }.onFailure { e ->
-            Log.w("ChahCache", "Snapshot write failed for $cacheKey: ${e.message}")
+            Log.w("ChahCache", "Snapshot write failed for $versionedKey: ${e.message}")
         }
     }
 
     private suspend fun <T> readSnapshot(cacheKey: String, clazz: Class<T>): T? = runCatching {
-        val row = cacheDao.getSnapshot(cacheKey) ?: return@runCatching null
+        val row = cacheDao.getSnapshot("v2:$cacheKey") ?: return@runCatching null
         moshi.adapter(clazz).fromJson(row.jsonPayload)
     }.getOrNull()
 

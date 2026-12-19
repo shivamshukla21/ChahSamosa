@@ -916,7 +916,12 @@ private fun OpsConditionalSectionHeader(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
+                    Icon(
+                        icon,
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(20.dp)
+                    )
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleMedium,
@@ -955,4 +960,3 @@ private fun OpsConditionalSectionHeader(
         }
     }
 }
-

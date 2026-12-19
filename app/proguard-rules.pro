@@ -7,12 +7,21 @@
 -keepattributes SourceFile, LineNumberTable
 -keep class kotlin.Metadata { *; }
 
-# Keep all Moshi DTOs & generated adapters (used by Retrofit + KSP Moshi codegen & reflection fallback)
+# Keep all Moshi DTOs, domain models, snapshot wrappers & adapters (R8 Full Mode safe)
 -keep class com.chahsamosa.data.remote.** { *; }
+-keep class com.chahsamosa.domain.model.** { *; }
+-keep class com.chahsamosa.data.repository.Cached* { *; }
+-keep class kotlin.jvm.internal.DefaultConstructorMarker
 -keep @com.squareup.moshi.JsonClass class * { *; }
 -keepclassmembers class * {
     @com.squareup.moshi.Json <fields>;
     @com.squareup.moshi.Json <methods>;
+    @com.squareup.moshi.FromJson <methods>;
+    @com.squareup.moshi.ToJson <methods>;
+}
+-keepclassmembers enum * {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
 }
 -keep class * extends com.squareup.moshi.JsonAdapter {
     public <init>(com.squareup.moshi.Moshi);
